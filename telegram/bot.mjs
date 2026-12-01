@@ -93,13 +93,27 @@ function sleepAbortable(ms, signal) {
       clearTimeout(timer);
       resolve();
     };
+    // Keep this timer ref'd: during poll/startup backoff there may be no other
+    // active handle in Node's event loop, so unref() causes a clean exit(0)
+    // right after macOS sleep/wake timeouts. stop() aborts the signal and
+    // clears it immediately.
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
-    timer.unref?.();
     signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+function isTransientTelegramStartupError(error) {
+  return (
+    error instanceof TelegramApiError &&
+    (error.code === "network" ||
+      error.code === "timeout" ||
+      error.status === null ||
+      error.status === 429 ||
+      error.status >= 500)
+  );
 }
 
 function parseCommand(text) {
@@ -238,11 +252,42 @@ export class TelegramBotRunner {
       this.#offset = savedLastUpdateId + 1;
     }
 
-    await this.#api.deleteWebhook({
-      drop_pending_updates: false,
-      signal: this.#abortController.signal,
-    });
-    const me = await this.#api.getMe({ signal: this.#abortController.signal });
+    let webhookDeleted = false;
+    let me = null;
+    let backoffMs = this.#retryDelayMs;
+    while (!this.#stopped) {
+      try {
+        if (!webhookDeleted) {
+          await this.#api.deleteWebhook({
+            drop_pending_updates: false,
+            signal: this.#abortController.signal,
+          });
+          webhookDeleted = true;
+        }
+        me = await this.#api.getMe({ signal: this.#abortController.signal });
+        break;
+      } catch (error) {
+        if (this.#stopped || error?.name === "AbortError") {
+          return null;
+        }
+        if (!isTransientTelegramStartupError(error)) {
+          throw error;
+        }
+        this.#logger(
+          `[telegram] startup retry: ${error?.message ?? String(error)}`,
+        );
+        const waitMs =
+          error instanceof TelegramApiError && error.retryAfterSeconds
+            ? Math.min(error.retryAfterSeconds * 1000, 30_000)
+            : backoffMs;
+        backoffMs = Math.min(Math.max(backoffMs * 2, 1), 30_000);
+        await sleepAbortable(waitMs, this.#abortController.signal);
+      }
+    }
+    if (this.#stopped || !me) {
+      return null;
+    }
+
     const botHandle = me?.username ? `@${me.username}` : "bot";
     this.#logger(
       `[telegram] started ${botHandle} (${this.#allowedUserIds.size} allowed user(s), model=${this.#config.codexModel}, effort=${this.#config.codexEffort}, tier=${this.#config.codexServiceTier})`,
