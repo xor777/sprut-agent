@@ -284,7 +284,7 @@ export class TelegramBotRunner {
         await sleepAbortable(waitMs, this.#abortController.signal);
       }
     }
-    if (this.#stopped || !me) {
+    if (this.#stopped) {
       return null;
     }
 

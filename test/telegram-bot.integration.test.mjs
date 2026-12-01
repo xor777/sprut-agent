@@ -3166,6 +3166,7 @@ test("bot process survives transient startup and post-sleep poll errors without 
     retryDelayMs: 50,
     logger: () => {},
   });
+  harness.onCleanup(() => failingRunner.stop());
   await assert.rejects(
     () => failingRunner.start(),
     (err) => err?.status === 401,
@@ -3248,11 +3249,18 @@ test("bot process survives transient startup and post-sleep poll errors without 
 
   // Clean SIGTERM shutdown must exit promptly with code 0.
   child.kill("SIGTERM");
+  let shutdownTimer;
   const finalExit = await Promise.race([
     exited,
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new Error("SIGTERM shutdown hung")), 4000),
-    ),
-  ]);
+    new Promise((_, reject) => {
+      shutdownTimer = setTimeout(
+        () => reject(new Error("SIGTERM shutdown hung")),
+        4000,
+      );
+      shutdownTimer.unref?.();
+    }),
+  ]).finally(() => {
+    clearTimeout(shutdownTimer);
+  });
   assert.equal(finalExit.code, 0);
 });
