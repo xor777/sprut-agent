@@ -3149,3 +3149,110 @@ test("splitTelegramHtmlChunks and TelegramApi never emit empty HTML chunks or ex
     }
   }
 });
+
+test("bot process survives transient startup and post-sleep poll errors without exiting 0, while failing fast on 401", async (t) => {
+  const { loadTelegramConfig, TelegramBotRunner } = await loadTelegramModules();
+  const harness = await createTestHarness(t, { allowedUserIds: "1001" });
+
+  // 1. Fatal 401 on startup fails immediately without looping.
+  harness.tg.failNext("deleteWebhook", {
+    status: 401,
+    description: "Unauthorized",
+  });
+  const config = await loadTelegramConfig({ env: harness.baseEnv });
+  const failingRunner = new TelegramBotRunner({
+    config,
+    env: harness.baseEnv,
+    retryDelayMs: 50,
+    logger: () => {},
+  });
+  await assert.rejects(
+    () => failingRunner.start(),
+    (err) => err?.status === 401,
+    "401 Unauthorized on startup must fail fast instead of retrying",
+  );
+  assert.equal(
+    harness.tg.calls.filter((c) => c.method === "deleteWebhook").length,
+    1,
+    "401 must not retry deleteWebhook",
+  );
+
+  // 2. Real child process survives transient startup error (503) AND post-sleep
+  //    poll error (502 -> backoff sleepAbortable) without exiting with code 0.
+  harness.tg.failNext("deleteWebhook", {
+    status: 503,
+    description: "Service Unavailable",
+  });
+  harness.tg.failNext("getUpdates", {
+    status: 502,
+    description: "Bad Gateway",
+  });
+
+  const child = spawn(process.execPath, [BOT_ENTRY], {
+    cwd: REPO_ROOT,
+    env: harness.baseEnv,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  let exitInfo = null;
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk;
+  });
+  const exited = new Promise((resolve) => {
+    child.once("exit", (code, signal) => {
+      exitInfo = { code, signal };
+      resolve(exitInfo);
+    });
+  });
+  harness.onCleanup(async () => {
+    if (exitInfo === null) {
+      child.kill("SIGKILL");
+      await exited;
+    }
+  });
+
+  // Bot must retry startup after 503, start polling, hit 502 poll error,
+  // stay alive through backoff sleep, and answer a subsequent /status command.
+  await waitFor(
+    () => {
+      if (exitInfo !== null) {
+        throw new Error(
+          `bot exited prematurely during startup/poll retry (code=${exitInfo.code}, signal=${exitInfo.signal}): ${stderr}`,
+        );
+      }
+      return stderr.includes("[telegram] poll error:");
+    },
+    { timeoutMs: 8000 },
+  );
+
+  harness.tg.pushUpdate(makePrivateMessageUpdate(901, 1001, "/status"));
+  await waitFor(
+    () => {
+      if (exitInfo !== null) {
+        throw new Error(
+          `bot exited prematurely after poll error (code=${exitInfo.code}, signal=${exitInfo.signal}): ${stderr}`,
+        );
+      }
+      return harness.tg
+        .sentMessages(1001)
+        .some((m) => m.text.includes("Состояние бота:"));
+    },
+    { timeoutMs: 8000 },
+  );
+  assert.equal(
+    exitInfo,
+    null,
+    "bot process must remain running after recovering from poll error",
+  );
+
+  // Clean SIGTERM shutdown must exit promptly with code 0.
+  child.kill("SIGTERM");
+  const finalExit = await Promise.race([
+    exited,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error("SIGTERM shutdown hung")), 4000),
+    ),
+  ]);
+  assert.equal(finalExit.code, 0);
+});
