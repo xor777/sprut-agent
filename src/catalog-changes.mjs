@@ -645,14 +645,11 @@ async function prepareCatalogTemplateDelete(ctx, input) {
     baseline_snapshot: catalogSnapshot(live),
     device_count: devCount,
     linked_accessory_count: accCount,
-    linked_names: [
-      ...new Set(
-        [...(live.devices ?? []), ...(live.accessories ?? [])]
-          .map((entry) => entry?.name)
-          .filter((name) => typeof name === "string" && name.trim() !== "")
-          .map((name) => sanitizeAgentOutput(name, ctx.secrets())),
-      ),
-    ],
+    // A device and its accessories are the same thing named twice.
+    linked_names: Array.from({ length: accCount || devCount }, (_, at) => {
+      const entry = (accCount > 0 ? live.accessories : live.devices)?.[at];
+      return sanitizeAgentOutput(String(entry?.name ?? ""), ctx.secrets());
+    }),
     requires_confirmation: linked,
     native_write_sent: false,
     native_acknowledged: false,

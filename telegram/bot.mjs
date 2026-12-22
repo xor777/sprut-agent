@@ -32,6 +32,7 @@ const NO_WORDS = /^(?:нет|не надо|не удаляй)[.!]?$/iu;
 // about pressing a button on the hub.
 const DELETE_WORDING = {
   yesLabel: "Удалить",
+  yesStyle: "danger",
   yesWords: /^(?:да|удаляй|удали)[.!]?$/iu,
   accept: "Удаляю.",
   decline: "Не удаляю.",
@@ -435,7 +436,11 @@ export class TelegramBotRunner {
         replyMarkup: {
           inline_keyboard: [
             [
-              { text: wording.yesLabel, callback_data: `${id}:yes` },
+              {
+                text: wording.yesLabel,
+                callback_data: `${id}:yes`,
+                style: wording.yesStyle,
+              },
               { text: NO_LABEL, callback_data: `${id}:no` },
             ],
           ],
@@ -502,7 +507,10 @@ export class TelegramBotRunner {
     if (open.length === 0) return false;
     // Passed on from somebody, or said to another message: not an answer.
     const repliedTo = msg.reply_to_message?.message_id ?? open[0].messageId;
-    const isAnswer = !msg.forward_origin && repliedTo === open[0].messageId;
+    const isAnswer =
+      !msg.forward_origin &&
+      !msg.external_reply &&
+      repliedTo === open[0].messageId;
     const words = isAnswer ? String(msg.text ?? "").trim() : "";
     if (open.length === 1 && open[0].wording.yesWords.test(words)) {
       open[0].settle("accept");

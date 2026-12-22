@@ -74,33 +74,30 @@ function questionLines(change) {
     case DASHBOARD_DELETE:
       return [
         `Удалить дашборд ${quoted(snapshot.name)}?`,
-        `Вместе с ним ${widgetsGo(snapshot.columns, change.widget_count)}`,
+        say(
+          snapshot.columns.flatMap(({ widgets }) => widgets),
+          "Вместе с ним уйд{ёт|ут} виджет{|ы:} %.",
+        ),
         "Потом можно вернуть.",
       ];
     case DASHBOARD_COLUMN_DELETE:
       return [
         `Удалить колонку ${quoted(snapshot.name)} с дашборда ${quoted(change.dashboard_name)}?`,
-        `Вместе с ней ${widgetsGo([snapshot], change.widget_count)}`,
+        say(snapshot.widgets, "Вместе с ней уйд{ёт|ут} виджет{|ы:} %."),
         "Потом можно вернуть.",
       ];
-    case CATALOG_TEMPLATE_DELETE: {
-      const count = Math.max(
-        change.device_count,
-        change.linked_accessory_count,
-      );
+    case CATALOG_TEMPLATE_DELETE:
       return [
         `Удалить шаблон устройства ${quoted(
           [snapshot.manufacturer, snapshot.model].filter(Boolean).join(" ") ||
             change.target.file,
         )}?`,
-        agree(
+        say(
+          change.linked_names?.map((name) => ({ name })),
           "По нему работа{ет|ют} устройств{о|а:} %. После перезагрузки хаба или нового подключения он{о|и} мо{жет|гут} работать иначе.",
-          count,
-          nameList(change.linked_names ?? [], count),
         ),
         "Потом можно вернуть.",
       ];
-    }
     default:
       return windowButtonLines(change);
   }
@@ -181,38 +178,33 @@ function dependencyLines(dependencies) {
   ];
 }
 
-function widgetsGo(columns, total) {
-  const named = columns
-    .flatMap(({ widgets }) => widgets.map(({ name }) => name))
-    .filter((name) => name.trim() !== "");
-  const isMixed = named.length > 0 && named.length < total;
-  const rest = isMixed && named.length <= MAX_NAMES ? " без названия" : "";
-  const list = nameList(named, total) + rest;
-  return agree("уйд{ёт|ут} виджет{|ы:} %.", total, list);
-}
-
-// A name met twice is one thing named twice; a LOGIC's assignment is named by
-// its device.
+// {one|several} in a line follows how many there are, % is their names. The
+// same ref met twice is one thing; a LOGIC's assignment stands for its device.
 function say(entries = [], line) {
-  const names = new Set(
-    entries.map((entry) => entry.name ?? entry.accessory ?? entry.service),
+  const things = new Map(
+    entries.map((entry) => [
+      entry.scenario_ref ??
+        entry.service_ref?.replace(/\/service\/.*/, "") ??
+        entry.ref ??
+        entry,
+      entry.name ?? entry.accessory ?? entry.service ?? "",
+    ]),
   );
-  return names.size > 0 && agree(line, names.size, nameList([...names]));
-}
-
-// {one|several} in a line follows the count, % is the names.
-function agree(line, count, list) {
+  if (things.size === 0) return null;
   return line
-    .replace(/\{(.*?)\|(.*?)\}/g, count === 1 ? "$1" : "$2")
-    .replace("%", () => list);
+    .replace(/\{(.*?)\|(.*?)\}/g, things.size === 1 ? "$1" : "$2")
+    .replace("%", () => nameList([...things.values()]));
 }
 
 // The first names and how many more.
-function nameList(names, total = names.length) {
-  const shown = names.slice(0, MAX_NAMES).map(quoted);
-  const rest = total - shown.length;
-  if (shown.length === 0) return `${rest > 1 ? `${rest} ` : ""}без названия`;
-  return `${shown.join(", ")}${rest > 0 ? ` и ещё ${rest}` : ""}`;
+function nameList(names) {
+  const named = names.filter((name) => name.trim() !== "");
+  const shown = named.slice(0, MAX_NAMES).map(quoted);
+  const rest = names.length - shown.length;
+  if (rest === 0) return shown.join(", ");
+  const nameless = named.length > MAX_NAMES ? "" : " без названия";
+  if (shown.length > 0) return `${shown.join(", ")} и ещё ${rest}${nameless}`;
+  return rest === 1 ? "без названия" : `${rest} без названия`;
 }
 
 function placed(name, room) {
@@ -247,13 +239,15 @@ export function withApplyAsking({ tell_owner: _, ...result }) {
 
 export function unconfirmedResult(result, action) {
   const declined = action === "decline";
-  const answer = declined ? "answered no" : "did not answer in time";
+  const answer = declined
+    ? "The owner was asked and answered no"
+    : "There was no yes from the owner";
   const isSent = result.native_write_sent && result.status !== "not_applied";
   return {
     ...result,
     owner_answer: declined ? "declined" : "none",
     message: isSent
-      ? `The owner was asked and ${answer}, but another call had already sent this change to the hub: tell the owner what its status says.`
-      : `The owner was asked and ${answer}. Nothing was sent to the hub. Do not apply this change again unless the owner asks for it anew.`,
+      ? `${answer}, but another call had already sent this change to the hub: tell the owner what its status says.`
+      : `${answer}. Nothing was sent to the hub. Do not apply this change again unless the owner asks for it anew.`,
   };
 }
