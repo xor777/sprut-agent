@@ -239,6 +239,8 @@ async function startMultiHomeAuthHub(t, { login, password, homes }) {
   const server = new WebSocketServer({ host: FAKE_HUB_HOST, port: 0 });
   await once(server, "listening");
   t.after(async () => {
+    // Before the client goes: it keeps its connection open.
+    for (const socket of server.clients) socket.terminate();
     await new Promise((resolve) => server.close(resolve));
   });
   server.on("connection", (socket) => {
