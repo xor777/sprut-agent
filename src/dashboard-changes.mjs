@@ -3603,11 +3603,8 @@ const DELETION_KINDS = new Set([
 // them, as the others are followed by them. A shortcut leads to a dashboard
 // from any other one, so what it leads to is followed in every change, and the
 // shortcuts a deletion took a dashboard out of are followed to where they are.
-function followRecreated(change, stored) {
+function followRecreated(change, { deletions, dashboards }) {
   if (change.native_write_sent !== true) return change;
-  const deletions = undoneDeletions(stored).filter(
-    ({ home_ref: homeRef }) => homeRef === change.home_ref,
-  );
   const followed = isUndoneDeletion(change)
     ? { ...change }
     : withFollowedIds(change, change, deletions);
@@ -3616,7 +3613,7 @@ function followRecreated(change, stored) {
       withFollowedIds(shortcut, change, deletions, "widget"),
     );
   }
-  return withShortcutsTo(followed, recreatedDashboards(deletions));
+  return withShortcutsTo(followed, dashboards);
 }
 
 // A change, or a part of it, with the ids that what it names has now.
@@ -3695,9 +3692,8 @@ async function returnShortcut(ctx, change, shortcut) {
   const read = async () => {
     const live = await ctx.client.getDashboardWidget(dashboardId, id);
     if (live === null) return { reason: "widget_missing" };
-    const widget = widgetSnapshot(live);
     const leadsTo = (ids) =>
-      widget.type === "shortcut" && isDeepStrictEqual(shortcutIds(widget), ids);
+      live.type === "shortcut" && isDeepStrictEqual(shortcutIds(live), ids);
     if (leadsTo(whole)) return {};
     return leadsTo(left) ? { live } : { reason: "changed_since" };
   };
@@ -3742,12 +3738,8 @@ const isInEffect = ({ native_write_sent: sent, status }) =>
 // The undo of a later deletion that has not put everything back yet, on a
 // dashboard of this change or with a shortcut there. It builds on what this
 // change did, so this one waits.
-function unfinishedUndoAfter(change, stored) {
+function unfinishedUndoAfter(change, { deletions, dashboards: now }) {
   if (!isInEffect(change)) return undefined;
-  const deletions = undoneDeletions(stored).filter(
-    ({ home_ref: homeRef }) => homeRef === change.home_ref,
-  );
-  const now = recreatedDashboards(deletions);
   const dashboardsOf = ({ removed_shortcuts: shortcuts = [], ...own }) =>
     [own.dashboard_id ?? own.created_dashboard_id]
       .concat(shortcuts.map(({ dashboard_id: id }) => id))
@@ -3771,10 +3763,9 @@ async function findShortcutRemoval(ctx, change) {
     change.kind === DASHBOARD_WIDGET_CREATE
       ? change.created_widget_id
       : change.widget_id;
-  const later = (await listFollowed(ctx)).filter(
+  const later = (await listFollowed(ctx, change)).filter(
     (other) =>
       other.kind === DASHBOARD_DELETE &&
-      other.home_ref === change.home_ref &&
       isInEffect(other) &&
       isAppliedAfter(other, change) &&
       other.removed_shortcuts?.some(
@@ -3788,9 +3779,9 @@ async function findShortcutRemoval(ctx, change) {
 // Brings a stored change to the ids its objects have now, and answers with the
 // unfinished undo it has to wait for, if there is one.
 async function followStored(ctx, change) {
-  const stored = await ctx.store.list();
-  Object.assign(change, followRecreated(change, stored));
-  return unfinishedUndoAfter(change, stored);
+  const undone = undoneDeletions(await ctx.store.list(), change);
+  Object.assign(change, followRecreated(change, undone));
+  return unfinishedUndoAfter(change, undone);
 }
 
 const finishUndoNext = ({ id }) => ({
@@ -3822,20 +3813,26 @@ function waitForUndo(ctx, change, unfinished) {
   };
 }
 
-function undoneDeletions(stored) {
-  return stored
-    .filter(isUndoneDeletion)
+// The undone deletions of the home, and the ids its dashboards have since.
+function undoneDeletions(stored, { home_ref: homeRef }) {
+  const deletions = stored
+    .filter((change) => change.home_ref === homeRef && isUndoneDeletion(change))
     .toSorted((left, right) =>
       left.write_intent.at.localeCompare(right.write_intent.at),
     );
+  return { deletions, dashboards: recreatedDashboards(deletions) };
 }
 
-async function listFollowed(ctx) {
+// The dashboard changes of the home of this one, under the ids they have now.
+async function listFollowed(ctx, change) {
   const stored = await ctx.store.list();
-  const undone = undoneDeletions(stored);
+  const undone = undoneDeletions(stored, change);
   return stored
-    .filter(({ kind }) => isDashboardChangeKind(kind))
-    .map((change) => followRecreated(change, undone));
+    .filter(
+      ({ kind, home_ref: homeRef }) =>
+        homeRef === change.home_ref && isDashboardChangeKind(kind),
+    )
+    .map((other) => followRecreated(other, undone));
 }
 
 // The new ids of what the undo of a deletion has put back so far, by old id.
@@ -3912,13 +3909,12 @@ function withNewRef(ref, ids) {
 }
 
 async function findLaterAppliedChange(ctx, change, kinds) {
-  const stored = await listFollowed(ctx);
+  const stored = await listFollowed(ctx, change);
   const kindSet = new Set(kinds);
   return latestApplied(
     stored.filter(
       (other) =>
         other.id !== change.id &&
-        other.home_ref === change.home_ref &&
         other.target_ref === change.target_ref &&
         kindSet.has(other.kind) &&
         other.status === "applied" &&
@@ -3928,7 +3924,7 @@ async function findLaterAppliedChange(ctx, change, kinds) {
 }
 
 async function findLaterAppliedDashboardLayoutChange(ctx, change) {
-  const stored = await listFollowed(ctx);
+  const stored = await listFollowed(ctx, change);
   const affectedColumnIds = new Set(
     (change.baseline_columns ?? []).map(({ column_id }) => column_id),
   );
@@ -3941,7 +3937,6 @@ async function findLaterAppliedDashboardLayoutChange(ctx, change) {
     stored.filter((other) => {
       if (
         other.id === change.id ||
-        other.home_ref !== change.home_ref ||
         other.dashboard_id !== change.dashboard_id ||
         other.status !== "applied" ||
         !isAppliedAfter(other, change)
@@ -5146,18 +5141,23 @@ function widgetDiffView(homeRef, widget) {
 }
 
 // What an undone deletion could not put back, for the owner to hear of.
-function notBackMessage(change) {
-  if (change.status !== "restored") return {};
+function notBack(change) {
+  const shortcuts = skippedShortcuts(change);
   const parts = [
     change.skipped_widgets?.length > 0 &&
       "Not everything came back: what the widgets in skipped_widgets show or lead to was not on the hub. Tell the owner; once it is there, add them with dashboard_widget_create.",
-    skippedShortcuts(change).length > 0 &&
+    shortcuts.length > 0 &&
       "The dashboard is back, but the shortcuts to it in skipped_shortcuts, on other dashboards, are not: each was changed (changed_since) or removed (widget_missing) after the deletion, or the hub refused it (hub_refused). Nothing of the owner's was written over. Tell the owner which; if they want it, lead one that is there to the dashboard with dashboard_widget_update, and make a removed one anew with dashboard_widget_create.",
     change.kind === DASHBOARD_DELETE &&
       change.removed_shortcuts === undefined &&
       "Shortcuts to this dashboard on other dashboards, if there were any, are not back: this deletion was saved before they were remembered. Tell the owner.",
   ].filter(Boolean);
-  return parts.length > 0 ? { message: parts.join(" ") } : {};
+  return {
+    ...(shortcuts.length > 0 ? { skipped_shortcuts: shortcuts } : {}),
+    ...(change.status === "restored" && parts.length > 0
+      ? { message: parts.join(" ") }
+      : {}),
+  };
 }
 
 function skippedShortcuts(change) {
@@ -5215,7 +5215,7 @@ export function publicDashboardChange(change, options = {}) {
       : unsettledWriteNext(change, verification, {
           goesOn: isPartlyFilled(change),
         })),
-    ...notBackMessage(change),
+    ...notBack(change),
     ...(change.recovered_after_uncertain_write
       ? { recovered_after_uncertain_write: true }
       : {}),
@@ -5319,9 +5319,6 @@ export function publicDashboardChange(change, options = {}) {
             recreated_widgets: structuredClone(change.recreated_widgets ?? []),
             skipped_widgets: structuredClone(change.skipped_widgets ?? []),
           }
-        : {}),
-      ...(skippedShortcuts(change).length > 0
-        ? { skipped_shortcuts: skippedShortcuts(change) }
         : {}),
       ...tail,
       restore_supported:
