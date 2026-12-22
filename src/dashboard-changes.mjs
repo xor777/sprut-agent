@@ -3829,7 +3829,12 @@ async function returnShortcut(ctx, change, shortcut) {
       (target) =>
         target === change.recreated_dashboard_id || now.includes(target),
     );
-    if (isSameShortcut(seen[0], shortcut, wanted)) return {};
+    if (
+      isSameShortcut(seen[0], shortcut, wanted) ||
+      (await isLeadingHereUndone(ctx, change, shortcut))
+    ) {
+      return {};
+    }
     return isSameShortcut(seen.at(-1), shortcut, left)
       ? { live, wanted }
       : { reason: "changed_since" };
@@ -3863,6 +3868,29 @@ async function returnShortcut(ctx, change, shortcut) {
   return finishWithoutEffect(ctx, change, "shortcut_not_back_yet", {
     ...RECREATED_PARTS.incomplete,
     conflict_reason: RECREATED_PARTS.unknownReason,
+  });
+}
+
+// Whether the edit that led this shortcut to the dashboard was itself undone
+// after the deletion: then there is nothing to put back.
+async function isLeadingHereUndone(ctx, deletion, shortcut) {
+  const stored = await ctx.store.list();
+  return stored.some((other) => {
+    if (
+      other.kind !== DASHBOARD_WIDGET_UPDATE ||
+      other.home_ref !== deletion.home_ref ||
+      other.status !== "restored" ||
+      !isAppliedAfter(deletion, other) ||
+      other.history.at(-1).at < changeApplicationTime(deletion)
+    ) {
+      return false;
+    }
+    const { baseline_snapshot: before } = followRecreated(other, stored);
+    return (
+      before.id === shortcut.id &&
+      before.dashboard_id === shortcut.dashboard_id &&
+      !shortcutIds(before).includes(deletion.recreated_dashboard_id)
+    );
   });
 }
 
