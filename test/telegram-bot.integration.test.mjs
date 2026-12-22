@@ -193,6 +193,10 @@ async function startMockTelegramServer({ token = TEST_TOKEN } = {}) {
     const faultQueue = methodFaults.get(method);
     if (faultQueue && faultQueue.length > 0) {
       const fault = faultQueue.shift();
+      if (fault.reset) {
+        req.socket.resetAndDestroy();
+        return;
+      }
       res.writeHead(fault.status ?? 500, {
         "Content-Type": "application/json",
       });
@@ -2751,10 +2755,12 @@ async function startRemoteBot(t, { faults, ...options } = {}) {
   const hub = await startSimulatedHub(await loadHomeFixture("apartment"), {
     faults,
   });
-  t.after(() => hub.close());
+  // A test may have closed it already.
+  t.after(() => hub.close().catch(() => {}));
   const bot = await startOwnerQuestionBot(t, {
     ...options,
     prepare: async (harness) => {
+      Object.assign(harness.baseEnv, hub.connectionEnv());
       await writeFile(
         harness.controlFile,
         JSON.stringify({
@@ -2789,6 +2795,9 @@ async function startRemoteBot(t, { faults, ...options } = {}) {
         messageId: bot.tg.richMessage(1001)?.messageId,
         ...extra,
       }),
+    // Until the bot itself hears the home: until then nothing reaches it.
+    hearing: () =>
+      waitFor(() => hub.requests.some(({ method }) => method === "room.list")),
     point: (aId, cId) =>
       hub.state.accessories
         .find(({ id }) => id === aId)
@@ -3264,7 +3273,7 @@ test("/new forgets the conversation that a press is just bringing back", async (
   assert.equal(await pressed, undefined);
 });
 
-test("a conversation begun before the remote starts anew once and then goes on", async (t) => {
+test("a conversation begun with an older remote starts anew once and then goes on", async (t) => {
   const bot = await startRemoteBot(t, {
     prepare: async ({ stateDir }) => {
       await mkdir(stateDir, { recursive: true });
@@ -3272,7 +3281,14 @@ test("a conversation begun before the remote starts anew once and then goes on",
         path.join(stateDir, "sessions.json"),
         JSON.stringify({
           version: 1,
-          chats: { 1001: { threadId: "thr_old", updatedAt: "2026-12-01" } },
+          // With the remote as it was before it could wait for a notification.
+          chats: {
+            1001: {
+              threadId: "thr_old",
+              hasTools: true,
+              updatedAt: "2026-12-01",
+            },
+          },
         }),
       );
     },
@@ -3296,6 +3312,258 @@ test("a conversation begun before the remote starts anew once and then goes on",
   const [tool] = asked[0].params.dynamicTools;
   assert.equal(tool.name, "show_remote");
   assert.equal(tool.type, "function");
+});
+
+test("what the home has to say comes to each owner as it is, once a minute at most, without the model", async (t) => {
+  let later = 0;
+  const bot = await startRemoteBot(t, {
+    allowedUserIds: "1001,1002",
+    now: () => Date.now() + later,
+  });
+  await bot.hearing();
+  const text = `Дверь <b>открыта</b>, **закрой** ${TEST_TOKEN}`;
+  const shown = "Дверь <b>открыта</b>, **закрой** [REDACTED]";
+  // The web client's own operations report through the same event.
+  bot.hub.emit({ server: { message: { text: "Готово", level: "SUCCESS" } } });
+  bot.hub.emit({ server: { message: { text: " ", icon: "fas fa-scroll" } } });
+  bot.hub.notify(text);
+  bot.hub.notify(text);
+  bot.hub.notify("В ванной протечка");
+  const all = () => bot.tg.sentMessages();
+  await waitFor(() => all().length >= 4);
+  later = 59_000;
+  bot.hub.notify(text);
+  later = 61_000;
+  bot.hub.notify("Свет забыт");
+  await waitFor(() => all().length >= 6);
+  bot.hub.notify(text);
+  await waitFor(() => all().length >= 8);
+  for (const userId of [1001, 1002]) {
+    assert.deepEqual(bot.texts(userId).toSorted(), [
+      "В ванной протечка",
+      shown,
+      shown,
+      "Свет забыт",
+    ]);
+  }
+  for (const body of all()) {
+    assert.equal(body.parse_mode, undefined, "the text is not markup");
+    assert.equal(body.disable_notification, undefined, "it makes a sound");
+    assert.equal(body.link_preview_options.is_disabled, true);
+  }
+  assert.deepEqual(await bot.harness.readTrace(), [], "Codex is not needed");
+  await bot.runner.stop();
+  await waitFor(() =>
+    bot.hub.connections().every(({ closed_at }) => closed_at !== null),
+  );
+});
+
+test("a remote kept for a notification comes with it, with fresh values and working buttons", async (t) => {
+  const bot = await startRemoteBot(t, { allowedUserIds: "1001,1002" });
+  const kept = await bot.show({
+    title: "Протечка",
+    on_notification: " В ванной  протечка",
+    rows: [FLOOR_LAMP],
+  });
+  assert.equal(kept.success, true, JSON.stringify(kept));
+  assert.match(kept.contentItems[0].text, /«В ванной протечка»/);
+  await bot.show({
+    title: "Протечка",
+    on_notification: "В ванной протечка",
+    rows: [CHANDELIER],
+  });
+  assert.deepEqual(bot.richCalls(), [], "nothing is sent beforehand");
+  await waitFor(() => bot.texts(1001).length === 2);
+
+  await bot.runner.stop();
+  await bot.startRunner();
+  await waitFor(
+    () =>
+      bot.hub.requests.filter(({ method }) => method === "room.list").length >
+      1,
+  );
+  bot.hub.changeByHand({ aId: 15, sId: 13, cId: 15, value: { intValue: 30 } });
+  bot.hub.notify("В ванной\nпротечка ");
+  await waitFor(() => bot.richCalls().length === 1);
+  assert.deepEqual(bot.lines(), [
+    "В ванной протечка",
+    "Люстра, яркость 30 %",
+    "Вкл|−|+",
+    "Обновить",
+  ]);
+  await waitFor(() => bot.texts(1002).length === 1);
+  assert.deepEqual(bot.richCalls(1002), [], "asked for in the other chat");
+  await bot.press(1001, bot.button("Вкл"));
+  await waitFor(() => bot.lines()[2] === "Выкл|−|+");
+  assert.equal(bot.lines()[0], "В ванной протечка");
+
+  bot.hub.notify("В ванной сухо");
+  await waitFor(() => bot.texts(1001).includes("В ванной сухо"));
+  assert.equal(bot.texts(1001).length, 3, "no text beside the remote");
+});
+
+test("the text of a notification comes without buttons when the values cannot be read", async (t) => {
+  const bot = await startRemoteBot(t);
+  await bot.show({
+    title: "Протечка",
+    on_notification: "В ванной протечка",
+    rows: [CHANDELIER],
+  });
+  for (let left = 8; left > 0; left -= 1) {
+    bot.hub.refuseNext("accessory.get", { code: -32603, message: "busy" });
+  }
+  await bot.hearing();
+  bot.hub.notify("В ванной протечка");
+  await waitFor(() => bot.texts(1001).includes("В ванной протечка"));
+  assert.deepEqual(bot.richCalls(), []);
+});
+
+test("ordinary remotes and those kept for notifications do not push each other out", async (t) => {
+  const remote = (id, more) => ({
+    id,
+    chatId: 1001,
+    title: `Пульт ${id}`,
+    rows: [CHANDELIER],
+    ...more,
+  });
+  const bot = await startRemoteBot(t, {
+    prepare: async ({ stateDir }) => {
+      await mkdir(stateDir, { recursive: true });
+      await writeFile(
+        path.join(stateDir, "remotes.json"),
+        JSON.stringify({
+          version: 1,
+          remotes: Array.from({ length: 50 }, (_, at) => remote(`a${at}`)),
+        }),
+      );
+    },
+  });
+  await bot.show({
+    title: "Протечка",
+    on_notification: "В ванной протечка",
+    rows: [CHANDELIER],
+  });
+  assert.equal(await bot.press(1001, "r:a0:0:refresh"), undefined);
+  await bot.show({ title: "Свет", rows: [CHANDELIER] });
+  await bot.show({ title: "Свет", rows: [CHANDELIER] });
+  const gone = "Этот пульт уже не действует, попроси новый.";
+  assert.equal(await bot.press(1001, "r:a1:0:refresh"), gone);
+  assert.equal(await bot.press(1001, "r:a2:0:refresh"), undefined);
+  await bot.hearing();
+  bot.hub.notify("В ванной протечка");
+  await waitFor(() => bot.lines()[0] === "В ванной протечка");
+});
+
+test("the model learns with the owner's next message what the home has said since the last one", async (t) => {
+  const bot = await startRemoteBot(t);
+  await bot.hearing();
+  for (let at = 1; at <= 12; at += 1) bot.hub.notify(`Событие ${at}.`);
+  await waitFor(() => bot.texts(1001).length === 12);
+  const ask = async (text) => {
+    const before = bot.texts(1001).length;
+    bot.write(1001, text);
+    await waitFor(() => bot.texts(1001).length > before);
+    const { input } = (await bot.harness.readTrace()).findLast(
+      ({ event }) => event === "turn_begin",
+    );
+    return input.map((item) => item.text);
+  };
+  // A turn that failed has told the model nothing.
+  await ask("[CRASH]");
+  const [question, news, ...rest] = await ask("а что там сейчас?");
+  assert.equal(question, "а что там сейчас?");
+  assert.deepEqual(rest, []);
+  assert.match(news, /данные с хаба/);
+  assert.deepEqual(
+    [...news.matchAll(/\d\d:\d\d:\d\d .*Событие (\d+)\./g)].map(([, at]) => at),
+    ["3", "4", "5", "6", "7", "8", "9", "10", "11", "12"],
+  );
+  assert.deepEqual(await ask("понял"), ["понял"]);
+});
+
+test("a notification waits neither for a turn nor for an open question", async (t) => {
+  const bot = await startRemoteBot(t);
+  await bot.hearing();
+  bot.write(1001, "[ASK_OWNER]");
+  const { yes } = await bot.question();
+  bot.hub.notify("В ванной протечка");
+  await waitFor(() => bot.texts(1001).includes("В ванной протечка"));
+  assert.deepEqual(await bot.answers(), [], "the question is still open");
+  await bot.press(1001, yes);
+  await waitFor(async () => (await bot.answers()).length === 1);
+});
+
+test("a home out of reach for long is told once, and so is its return; a short loss is not", async (t) => {
+  const bot = await startRemoteBot(t, { outageAfterMs: 2_500 });
+  await bot.hearing();
+  await bot.hub.dropConnections();
+  const listed = () =>
+    bot.hub.requests.filter(({ method }) => method === "room.list").length;
+  await waitFor(() => listed() === 2);
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  assert.deepEqual(bot.texts(1001), []);
+
+  await bot.hub.close();
+  await waitFor(() => bot.texts(1001).length === 1);
+  assert.match(bot.texts(1001)[0], /^Дом уже 10 минут не на связи/);
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  assert.equal(bot.texts(1001).length, 1);
+  const back = await startSimulatedHub(await loadHomeFixture("apartment"), {
+    port: Number(new URL(bot.hub.url).port),
+  });
+  t.after(() => back.close());
+  await waitFor(() => bot.texts(1001).length === 2, { timeoutMs: 10_000 });
+  assert.match(bot.texts(1001)[1], /^Дом снова на связи/);
+});
+
+test("without a connection to a hub the bot talks as before and says so in its log once", async (t) => {
+  const log = [];
+  const bot = await startOwnerQuestionBot(t, {
+    outageAfterMs: 50,
+    logger: (line) => log.push(line),
+  });
+  const isAboutHub = (line) => /SPRUTHUB_LOGIN/.test(line);
+  await waitFor(() => log.some(isAboutHub));
+  bot.write(1001, "привет");
+  await waitFor(() => bot.texts(1001).length === 1);
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  assert.match(bot.texts(1001)[0], /^Ответ/);
+  assert.equal(bot.texts(1001).length, 1);
+  assert.equal(log.filter(isAboutHub).length, 1, log.join("\n"));
+});
+
+test("a new message lost on the way to Telegram is sent again, an edit is not", async (t) => {
+  const { TelegramApi } = await import("../telegram/telegram-api.mjs");
+  const tg = await startMockTelegramServer();
+  t.after(() => tg.close());
+  const api = new TelegramApi({ token: TEST_TOKEN, apiBase: tg.apiBase });
+  const lose = (method, times) => {
+    for (; times > 0; times -= 1) tg.failNext(method, { reset: true });
+  };
+  const count = (method) =>
+    tg.calls.filter((call) => call.method === method).length;
+
+  lose("sendMessage", 2);
+  const [sent] = await api.sendMessage(1001, "Выключил.");
+  assert.ok(sent.message_id);
+  assert.equal(count("sendMessage"), 3);
+  lose("sendRichMessage", 1);
+  const remote = await api.sendRichMessage(1001, "<p>Свет</p>");
+  assert.equal(count("sendRichMessage"), 2);
+
+  tg.failNext("sendMessage", { status: 429, parameters: { retry_after: 2 } });
+  const before = Date.now();
+  await api.sendMessage(1001, "Включил.");
+  assert.ok(Date.now() - before >= 1_900, "waits as long as it is told");
+
+  lose("sendMessage", 3);
+  await assert.rejects(api.sendMessage(1001, "Включил."), { code: "network" });
+  lose("editMessageText", 1);
+  await assert.rejects(
+    api.sendRichMessage(1001, "<p>Тень</p>", { messageId: remote.message_id }),
+    { code: "network" },
+  );
+  assert.equal(count("editMessageText"), 1);
 });
 
 function assertNoLoneSurrogates(str, label = "text") {
@@ -3597,7 +3865,7 @@ test("TelegramApi.sendMessage falls back to plain text only on HTTP 400 HTML par
     );
   }
 
-  // 3. Network error must NOT retry or swallow
+  // 3. A network error that lasts is not swallowed
   const failingApi = new TelegramApi({
     token: TEST_TOKEN,
     apiBase: tg.apiBase,
