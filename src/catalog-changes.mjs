@@ -45,6 +45,7 @@ import {
   isSensitiveNativeNode,
   redactSensitiveText,
   SprutHubError,
+  sanitizeAgentOutput,
   sanitizeNativeData,
 } from "./spruthub-client.mjs";
 
@@ -648,7 +649,8 @@ async function prepareCatalogTemplateDelete(ctx, input) {
       ...new Set(
         [...(live.devices ?? []), ...(live.accessories ?? [])]
           .map((entry) => entry?.name)
-          .filter((name) => typeof name === "string" && name.trim() !== ""),
+          .filter((name) => typeof name === "string" && name.trim() !== "")
+          .map((name) => sanitizeAgentOutput(name, ctx.secrets())),
       ),
     ],
     requires_confirmation: linked,

@@ -4,7 +4,7 @@ import {
   DASHBOARD_DELETE,
 } from "./dashboard-changes.mjs";
 import { SCENARIO_DELETE } from "./scenario-delete.mjs";
-import { redactSensitiveText } from "./spruthub-client.mjs";
+import { sanitizeAgentOutput } from "./spruthub-client.mjs";
 import {
   foundDependencies,
   hasDependencies,
@@ -19,8 +19,6 @@ import { WINDOW_BUTTON } from "./window-buttons.mjs";
 
 const MAX_NAMES = 5;
 const MAX_NAME_LENGTH = 60;
-// The statuses an apply may still write from.
-const UNFINISHED = ["prepared", "not_applied", "applying", "uncertain"];
 
 // The one rule of which changes wait for the owner's yes: the deletions that
 // take something else with them or do not come back, and the window buttons
@@ -43,16 +41,19 @@ function needsOwner(change) {
 }
 
 // The question to ask before this change is applied, or null when it needs
-// none or already has the owner's yes.
-export function ownerQuestion(change) {
+// none, already has the owner's yes, or is done. secrets are the connection's.
+export function ownerQuestion(change, secrets) {
   if (
     !needsOwner(change) ||
     change.owner_confirmed_at !== undefined ||
-    !UNFINISHED.includes(change.status)
+    ["applied", "restored"].includes(change.status)
   ) {
     return null;
   }
-  const lines = questionLines(change).filter(Boolean);
+  // Hidden before the names are cut short: half a secret is not found.
+  const lines = questionLines(sanitizeAgentOutput(change, secrets)).filter(
+    Boolean,
+  );
   // What goes, what it does to the rest, whether it comes back.
   return [lines[0], lines.slice(1, -1).join("\n"), lines.at(-1)]
     .filter(Boolean)
@@ -73,51 +74,50 @@ function questionLines(change) {
     case DASHBOARD_DELETE:
       return [
         `Удалить дашборд ${quoted(snapshot.name)}?`,
-        `Вместе с ним уйдут виджеты: ${widgetList(snapshot.columns, change.widget_count)}.`,
+        `Вместе с ним ${widgetsGo(snapshot.columns, change.widget_count)}`,
         "Потом можно вернуть.",
       ];
     case DASHBOARD_COLUMN_DELETE:
       return [
-        `Удалить с дашборда колонку ${quoted(snapshot.name)}?`,
-        `Вместе с ней уйдут виджеты: ${widgetList([snapshot], change.widget_count)}.`,
+        `Удалить колонку ${quoted(snapshot.name)} с дашборда ${quoted(change.dashboard_name)}?`,
+        `Вместе с ней ${widgetsGo([snapshot], change.widget_count)}`,
         "Потом можно вернуть.",
       ];
-    case CATALOG_TEMPLATE_DELETE:
+    case CATALOG_TEMPLATE_DELETE: {
+      const count = Math.max(
+        change.device_count,
+        change.linked_accessory_count,
+      );
       return [
         `Удалить шаблон устройства ${quoted(
           [snapshot.manufacturer, snapshot.model].filter(Boolean).join(" ") ||
             change.target.file,
         )}?`,
-        `По нему работают устройства: ${nameList(
-          change.linked_names ?? [],
-          Math.max(change.device_count, change.linked_accessory_count),
-        )}. После перезагрузки хаба или нового подключения они могут работать иначе.`,
+        agree(
+          "По нему работа{ет|ют} устройств{о|а:} %. После перезагрузки хаба или нового подключения он{о|и} мо{жет|гут} работать иначе.",
+          count,
+          nameList(change.linked_names ?? [], count),
+        ),
         "Потом можно вернуть.",
       ];
+    }
     default:
       return windowButtonLines(change);
   }
 }
 
-function scenarioLines(snapshot, dependencies) {
-  const {
-    scenario_targets: targets,
-    code_users: users,
-    code_users_unknown: usersUnknown,
-    logic_assignments: assignments,
-  } = dependencies;
+function scenarioLines(snapshot, uses) {
   return [
     `Удалить сценарий ${quoted(snapshot.name)}?`,
-    targets &&
-      `Его запускают или переключают сценарии: ${nameList(names(targets))}. Эта часть в них перестанет работать.`,
-    users && `Без него сломаются сценарии: ${nameList(names(users))}.`,
-    usersUnknown &&
+    say(
+      uses.scenario_targets,
+      "Его запуска{ет|ют} или переключа{ет|ют} сценари{й|и:} %. Эта часть в н{ём|их} перестанет работать.",
+    ),
+    say(uses.code_users, "Без него слома{ется|ются} сценари{й|и:} %."),
+    uses.code_users_unknown &&
       "Какие сценарии сломаются без него, проверить не получилось.",
-    assignments &&
-      `Перестанет работать на устройствах: ${nameList(
-        assignments.map(({ accessory, service }) => accessory ?? service),
-      )}.`,
-    targets || assignments
+    say(uses.logic_assignments, "Перестанет работать на устройств{е|ах:} %."),
+    uses.scenario_targets || uses.logic_assignments
       ? "Сам сценарий потом можно вернуть, эти связи нет."
       : "Потом можно вернуть.",
   ];
@@ -145,9 +145,9 @@ function windowButtonLines(change) {
     device.linked_accessories_unconfirmed === true ||
     device.child_unread === true;
   return [
-    `Удалить устройство ${placed(name, rooms.size === 1 ? [...rooms][0] : null)}?`,
+    `Удалить устройство ${placed(name, rooms.size === 1 && [...rooms][0])}?`,
     (linked.length > 1 || linked.some((entry) => entry.name !== name)) &&
-      `Вместе с ним уйдёт: ${nameList(names(linked))}.`,
+      say(linked, "Вместе с ним уйд{ёт|ут:} %."),
     ...dependencyLines(device.dependencies),
     unread && "Хаб показал не всё, что связано с этим устройством.",
     !unread &&
@@ -171,99 +171,89 @@ function dependencyLines(dependencies) {
   const guesses = code.filter(isGuess);
   const linked = dependencies.links.flatMap(({ with: others }) => others);
   return [
-    scenarios.length > 0 &&
-      `Перестанут с ним работать сценарии: ${nameList(names(scenarios))}.`,
-    guesses.length > 0 &&
-      `Возможно, оно нужно и сценариям: ${nameList(names(guesses))}.`,
-    linked.length > 0 &&
-      `Пропадёт связь с устройствами: ${nameList(names(linked))}.`,
-    dependencies.bridges.length > 0 &&
-      `Пропадёт из мостов: ${nameList(names(dependencies.bridges))}.`,
-    dependencies.logics.length > 0 &&
-      `Снимется логика: ${nameList(names(dependencies.logics))}.`,
+    say(scenarios, "Перестан{ет|ут} с ним работать сценари{й|и:} %."),
+    say(guesses, "Возможно, оно нужно и сценари{ю|ям:} %."),
+    say(linked, "Пропадёт связь с устройств{ом|ами:} %."),
+    say(dependencies.bridges, "Пропадёт из мост{а|ов:} %."),
+    say(dependencies.logics, "Сним{ется|утся} логик{а|и:} %."),
     Object.keys(unreadDependencies(dependencies)).length > 0 &&
       "Часть сценариев или мостов проверить не получилось.",
   ];
 }
 
-function widgetList(columns, total) {
-  const widgets = columns.flatMap((column) => column.widgets);
-  return nameList(
-    names(widgets).filter((name) => name.trim() !== ""),
-    total,
+function widgetsGo(columns, total) {
+  const named = columns
+    .flatMap(({ widgets }) => widgets.map(({ name }) => name))
+    .filter((name) => name.trim() !== "");
+  const isMixed = named.length > 0 && named.length < total;
+  const rest = isMixed && named.length <= MAX_NAMES ? " без названия" : "";
+  const list = nameList(named, total) + rest;
+  return agree("уйд{ёт|ут} виджет{|ы:} %.", total, list);
+}
+
+// A name met twice is one thing named twice; a LOGIC's assignment is named by
+// its device.
+function say(entries = [], line) {
+  const names = new Set(
+    entries.map((entry) => entry.name ?? entry.accessory ?? entry.service),
   );
+  return names.size > 0 && agree(line, names.size, nameList([...names]));
 }
 
-function names(entries) {
-  return entries.map(({ name }) => name);
+// {one|several} in a line follows the count, % is the names.
+function agree(line, count, list) {
+  return line
+    .replace(/\{(.*?)\|(.*?)\}/g, count === 1 ? "$1" : "$2")
+    .replace("%", () => list);
 }
 
-// The first names and how many more. Without a total, a name met twice is one
-// thing named twice.
-function nameList(all, total) {
-  const listed = total === undefined ? [...new Set(all)] : all;
-  const count = total ?? listed.length;
-  const shown = listed.slice(0, MAX_NAMES).map(quoted);
-  if (shown.length === 0) return String(count);
-  const rest = count - shown.length;
+// The first names and how many more.
+function nameList(names, total = names.length) {
+  const shown = names.slice(0, MAX_NAMES).map(quoted);
+  const rest = total - shown.length;
+  if (shown.length === 0) return `${rest > 1 ? `${rest} ` : ""}без названия`;
   return `${shown.join(", ")}${rest > 0 ? ` и ещё ${rest}` : ""}`;
 }
 
 function placed(name, room) {
-  return room ? `${quoted(name)} (${plain(room)})` : quoted(name);
-}
-
-function quoted(name) {
-  const text = plain(name);
-  return text ? `«${text}»` : "без названия";
+  return `${quoted(name)}${room ? ` в комнате ${quoted(room)}` : ""}`;
 }
 
 // A name is the hub's data: one short line that cannot pass for the text of
 // the question around it.
-function plain(name) {
-  const text = redactSensitiveText(String(name ?? ""))
+function quoted(name) {
+  const text = String(name ?? "")
     .replace(/[«»]/g, '"')
     .replace(/[\p{C}\p{Z}\s]+/gu, " ")
     .trim();
   const characters = [...text];
+  if (characters.length === 0) return "без названия";
   return characters.length > MAX_NAME_LENGTH
-    ? `${characters.slice(0, MAX_NAME_LENGTH - 1).join("")}…`
-    : text;
+    ? `«${characters.slice(0, MAX_NAME_LENGTH - 1).join("")}…»`
+    : `«${text}»`;
 }
 
 // ---- What the agent is told ------------------------------------------------
 
-const ASKS_ITSELF =
-  "apply_native_change asks the owner itself, in a message of its own with buttons, and waits for the answer. Call it right away; do not ask in words first.";
-
 // A prepared change that waits for the owner leads straight to apply: the
 // question in words (tell_owner) would be a second one.
-export function withApplyAsking(result) {
-  const { tell_owner: _, ...rest } = result;
-  return { ...rest, owner_confirmation: ASKS_ITSELF };
-}
-
-// The deletion stopped by a new dependency leads to a new change, whose
-// question names it.
-export function withPrepareAsking(result) {
-  return result.conflict_reason === "dependencies_changed" && result.next
-    ? {
-        ...result,
-        message:
-          "What depends on it changed since prepare, so nothing was deleted, and applying this change again never will. Prepare it again: apply_native_change of the new change asks the owner again, with what depends on it now. Do not ask in words.",
-      }
-    : result;
+export function withApplyAsking({ tell_owner: _, ...result }) {
+  return {
+    ...result,
+    owner_confirmation:
+      "apply_native_change asks the owner itself, in a message of its own with buttons, and waits for the answer. Call it right away; do not ask in words first.",
+  };
 }
 
 export function unconfirmedResult(result, action) {
   const declined = action === "decline";
+  const answer = declined ? "answered no" : "did not answer in time";
+  const isSent = result.native_write_sent && result.status !== "not_applied";
   return {
     ...result,
     owner_answer: declined ? "declined" : "none",
-    message: `${
-      declined
-        ? "The owner was asked and answered no."
-        : "The owner was asked and did not answer: the question expired or was closed."
-    } Nothing was sent to the hub. Do not apply this change again unless the owner asks for it anew.`,
+    message: isSent
+      ? `The owner was asked and ${answer}, but another call had already sent this change to the hub: tell the owner what its status says.`
+      : `The owner was asked and ${answer}. Nothing was sent to the hub. Do not apply this change again unless the owner asks for it anew.`,
   };
 }

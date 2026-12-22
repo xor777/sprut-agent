@@ -1100,10 +1100,7 @@ function ownerAsker(waitSeconds) {
       const { action } = await server.server.elicitInput(
         {
           mode: "form",
-          message: connectionSecrets().reduce(
-            (text, secret) => text.replaceAll(secret, "[REDACTED]"),
-            question,
-          ),
+          message: question,
           requestedSchema: { type: "object", properties: {} },
         },
         { timeout, signal },
@@ -1151,6 +1148,7 @@ async function getAutomationService() {
     hubUrl: client.url,
     hubSerial: client.serial,
     askOwner,
+    secrets: connectionSecrets,
   });
   return automationService;
 }
@@ -1186,6 +1184,7 @@ async function getAutomationServiceForHistoryList({
       hubUrl: client.url,
       hubSerial: client.serial,
       askOwner,
+      secrets: connectionSecrets,
     });
     return automationService;
   }

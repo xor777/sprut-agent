@@ -1423,6 +1423,7 @@ async function prepareDashboardColumnDelete(ctx, input) {
     target_ref: input.target_ref,
     dashboard_id: dashboardId,
     column_id: columnId,
+    dashboard_name: (await ctx.client.getDashboard(dashboardId))?.name,
     baseline_snapshot: snapshot,
     widget_count: widgetCount,
     delete_confirmed: false,
