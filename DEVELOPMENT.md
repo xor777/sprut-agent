@@ -72,6 +72,49 @@ npm run telegram:bot    # запускает бота в режиме long polli
 node --import ./test/support/isolated-home.mjs --test test/telegram-bot.integration.test.mjs
 ```
 
+### Постоянная работа на Linux
+
+Боту и собранному серверу хватает файлов выпуска, Node.js и Codex CLI: `npm install` не нужен. Выпуски помечены тегами `vX.Y.Z`.
+
+1. Заведи отдельного пользователя без `sudo`: в его домашнем каталоге лежат доступ к дому, токен бота и вход в Codex.
+2. Распакуй выпуск в свой каталог и поставь на него ссылку, чтобы обновление и возврат были переключением ссылки:
+
+   ```sh
+   git clone --depth 1 --branch vX.Y.Z https://github.com/xor777/sprut-agent /opt/sprut-agent/releases/vX.Y.Z
+   ln -sfn releases/vX.Y.Z /opt/sprut-agent/current
+   ```
+
+3. Под этим пользователем создай `connection.env` и `telegram.env` (`chmod 600`) и выполни `codex login --device-auth`.
+4. Опиши службу `/etc/systemd/system/sprut-agent-telegram.service`:
+
+   ```ini
+   [Unit]
+   Description=sprut-agent Telegram bot
+   Wants=network-online.target
+   After=network-online.target
+
+   [Service]
+   User=sprut-agent
+   WorkingDirectory=/opt/sprut-agent/current
+   ExecStart=/usr/bin/node telegram/bot.mjs
+   Restart=always
+   RestartSec=10
+   NoNewPrivileges=yes
+   ProtectSystem=strict
+   ProtectHome=yes
+   PrivateTmp=yes
+   UMask=0077
+   # Домашний каталог пользователя службы, здесь вне /home
+   ReadWritePaths=/var/lib/sprut-agent
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+   Путь к `bot.mjs` относительный: по полному пути через ссылку `current` бот не запускается. `codex` должен быть в `PATH` службы, иначе укажи `TELEGRAM_CODEX_BIN` в `telegram.env`.
+
+Одновременно с одним токеном работает только один бот. Журнал изменений у каждого компьютера свой: правку отменяет тот, кто её сделал. При переезде скопируй `automation-changes-*.json` из каталога состояния.
+
 Отдельный экспериментальный голосовой прототип живёт в `voice/` (вне MCP-ядра).
 
 ## Логи и ручная проверка хаба
