@@ -38,10 +38,20 @@ export const CONTROL_SETTING_TYPES = new Set([
   "C_FanSpeed",
 ]);
 
+// What captureHomeSnapshot does not read or drops.
 export const HOME_SNAPSHOT_EXCLUDED_CATEGORIES = [
-  "device_window_options",
+  "dashboards",
+  "logic_assignments",
   "logic_options",
   "virtual_links",
+  "notifications",
+  "tile_size_and_order",
+  "device_window_options",
+  "characteristic_options",
+  "catalog_templates",
+  "service_bridge_exports",
+  "extension_settings",
+  "hub_settings",
   "ephemeral_states",
   "redacted_secrets",
 ];
@@ -531,6 +541,14 @@ export async function compareHomeSnapshots({
     coverage: "home",
     house_complete: false,
     has_changes: totalChanges > 0,
+    // Not the point's own list: an earlier version saved a shorter one.
+    excluded_categories: HOME_SNAPSHOT_EXCLUDED_CATEGORIES,
+    ...(totalChanges === 0
+      ? {
+          not_the_whole_home:
+            "No difference in rooms, devices, scenarios, bridges and climate setpoints only. excluded_categories were not compared and may have changed: do not answer that nothing changed at home.",
+        }
+      : {}),
     unchanged_counts: {
       rooms: roomsDiff.unchanged,
       accessories: accessoriesDiff.unchanged,
@@ -544,8 +562,6 @@ export async function compareHomeSnapshots({
     bridges,
     climate_setpoints: climateSetpoints,
     not_compared: notCompared,
-    excluded_categories:
-      point.excluded_categories ?? HOME_SNAPSHOT_EXCLUDED_CATEGORIES,
     attribution_summary: finalizeAttributionSummary(
       summary,
       attribution.unavailable,
@@ -1470,7 +1486,7 @@ function isAccessoryRemovedEvent(entry) {
     return (
       change.kind === "virtual_device_delete" ||
       (change.kind === "window_button" &&
-        change.button_kind === "device_remove")
+        change.button_kind === "physical_device_remove")
     );
   }
   return (
