@@ -1,5 +1,6 @@
 import { valuesEqual } from "./change-contracts.mjs";
 import {
+  newDependencyNext,
   parseWindowRef,
   REDACTED_MARK,
   writeRejection,
@@ -916,6 +917,7 @@ export function publicWindowButtonChange(change, { verification } = {}) {
     ...(change.conflict_reason
       ? { conflict_reason: change.conflict_reason }
       : {}),
+    ...newDependencyNext(change),
     restore_supported: false,
     limitations: [
       "Preparation and read-only inspection do not press the button.",

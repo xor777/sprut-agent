@@ -728,6 +728,25 @@ export function nativeChangeNext(changeRef) {
   return { tool: "get_native_change", arguments: { change_ref: changeRef } };
 }
 
+// A deletion stopped by a dependency the owner did not hear of is never
+// applied: what the owner agrees to now is a new change.
+export function newDependencyNext(change) {
+  if (change.conflict_reason !== "dependencies_changed") return {};
+  return {
+    message:
+      "What depends on it changed since prepare, so nothing was deleted, and applying this change again never will. The answer lists what depends on it now: tell the owner, and if it is still to be deleted, prepare it again.",
+    next: {
+      tool: "prepare_native_change",
+      arguments: {
+        operation: change.kind,
+        target_ref: change.target_ref,
+        ...(change.option_key ? { option_key: change.option_key } : {}),
+        reason: change.reason,
+      },
+    },
+  };
+}
+
 export function groupRef(id) {
   return `spruthub-change://group/${id}`;
 }

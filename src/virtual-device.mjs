@@ -2,7 +2,7 @@
 // creates one in a room, virtual_device_delete deletes one. What the hub
 // does with them was observed on the owner's hub, 3.0.0
 // (research/protocol/2026-10-23-virtual-devices.md).
-import { nothingNew } from "./change-refs.mjs";
+import { newDependencyNext, nothingNew } from "./change-refs.mjs";
 import { CODE_DEPENDENCY_NOTE } from "./code-device-refs.mjs";
 import { nameWithinLimit } from "./native-values.mjs";
 import { SprutHubError } from "./spruthub-client.mjs";
@@ -361,6 +361,7 @@ export function publicVirtualDeviceChange(change, { verification }) {
     ...(change.conflict_reason
       ? { conflict_reason: change.conflict_reason }
       : {}),
+    ...newDependencyNext(change),
     ...(change.candidates
       ? {
           candidate_devices: change.candidates.map(({ id, name }) => ({

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { blockScenarioTargets, canonicalBlock } from "./block-model.mjs";
-import { isRecord, nothingNew } from "./change-refs.mjs";
+import { isRecord, newDependencyNext, nothingNew } from "./change-refs.mjs";
 import { mapWithConcurrency } from "./device-commands.mjs";
 import { parseScript, walk } from "./parse-script.mjs";
 import { SprutHubError } from "./spruthub-client.mjs";
@@ -420,6 +420,7 @@ export function publicScenarioDelete(change, verification) {
     ...(change.conflict_reason
       ? { conflict_reason: change.conflict_reason }
       : {}),
+    ...newDependencyNext(change),
     // Undo works for a delete that is or may be done; a prepared one is
     // undone the same way once applied.
     restore_supported: [

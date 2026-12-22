@@ -1471,13 +1471,21 @@ export class AutomationService {
   }
 
   async #applyVirtualDeviceDelete(change) {
-    if (change.status === "restored") return publicStoredNativeChange(change);
-    if (recreationSent(change)) return this.#getVirtualDeviceDelete(change);
+    // A conflict is final: its record holds what was found, not what the
+    // owner agreed to.
+    if (
+      !["prepared", "not_applied", "applying", "uncertain"].includes(
+        change.status,
+      ) ||
+      recreationSent(change)
+    ) {
+      return this.#getVirtualDeviceDelete(change);
+    }
     const id = change.baseline_snapshot.id;
     const accessory = await this.client.getAccessoryOrNull(id);
     if (accessory === null) {
       // Gone after a delete the hub refused, it was deleted by someone else.
-      if (change.status === "applied" || isPendingApplyIntent(change)) {
+      if (isPendingApplyIntent(change)) {
         return this.#finishNative(change, "applied", undefined, {
           last_verification: freshVerification("device_absent"),
         });
