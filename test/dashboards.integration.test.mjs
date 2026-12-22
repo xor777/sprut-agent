@@ -5778,29 +5778,56 @@ test("earlier edits of a shortcut wait while its return is unanswered, and are u
   ]);
 });
 
-for (const [what, edit] of Object.entries({
-  "was renamed": (refs) => ({
+const AFTER_DELETION = {
+  renamed: (refs) => ({
     operation: "dashboard_widget_update",
     target_ref: refs.shortcut,
     widget: shortcutTo(refs, ["cottage"], "Куда"),
   }),
-  "was turned elsewhere": (refs) => ({
+  "turned elsewhere": (refs) => ({
     operation: "dashboard_widget_update",
     target_ref: refs.shortcut,
     widget: shortcutTo(refs, ["menu"]),
   }),
-  "was deleted": (refs) => ({
+  "led to one more": (refs) => ({
+    operation: "dashboard_widget_update",
+    target_ref: refs.shortcut,
+    widget: shortcutTo(refs, ["cottage", "menu"]),
+  }),
+  deleted: (refs) => ({
     operation: "dashboard_widget_delete",
     target_ref: refs.shortcut,
   }),
-  "went with its column": (refs) => ({
+  "deleted with its column": (refs) => ({
     operation: "dashboard_column_delete",
     target_ref: refs.menuColumn,
   }),
-})) {
-  test(`a shortcut that ${what} by the agent after the dashboard it led to was deleted is whole again once both are undone, the older one first`, async (t) => {
+  "left without the other dashboard": (refs) => ({
+    operation: "dashboard_delete",
+    target_ref: refs.cottage,
+  }),
+};
+
+for (const edits of [
+  ["renamed"],
+  ["turned elsewhere"],
+  ["deleted"],
+  ["deleted with its column"],
+  ["renamed", "deleted"],
+  ["turned elsewhere", "deleted with its column"],
+  ["led to one more", "left without the other dashboard"],
+]) {
+  test(`a shortcut the agent ${edits.join(" and ")} after the dashboard it led to was deleted is whole again once that one and then the rest are undone, and is no longer named`, async (t) => {
     const { hub, client } = await setup(t);
     const refs = await menuOfDashboards(client);
+    if (edits.includes("led to one more")) {
+      await prepareAndApply(client, {
+        operation: "dashboard_widget_create",
+        target_ref: refs.menuColumn,
+        widget: shortcutTo(refs, ["menu"], "Сюда же"),
+        reason: "Меню",
+      });
+    }
     await prepareAndApply(client, {
       operation: "dashboard_widget_update",
       target_ref: refs.shortcut,
@@ -5808,18 +5835,26 @@ for (const [what, edit] of Object.entries({
       reason: "Меню",
     });
     const before = shownMenus(hub);
-    const deletion = await prepareAndApplyDeletion(client, refs.guests);
-    const { change_ref } = await call(client, "prepare_native_change", {
-      ...edit(refs),
-      reason: "Правка после удаления",
-    });
-    const applied = await call(client, "apply_native_change", { change_ref });
-    assert.equal(applied.status, "applied");
-    const first = await undoOne(client, deletion);
+    const change_refs = [await prepareAndApplyDeletion(client, refs.guests)];
+    for (const edit of edits) {
+      const { change_ref } = await call(client, "prepare_native_change", {
+        ...AFTER_DELETION[edit](refs),
+        reason: "Правка после удаления",
+      });
+      const applied = await call(client, "apply_native_change", { change_ref });
+      assert.equal(applied.status, "applied");
+      change_refs.push(change_ref);
+    }
+    const first = await undoOne(client, change_refs[0]);
     assert.equal(first.status, "restored");
-    const undone = await undoOne(client, change_ref);
-    assert.equal(undone.status, "restored", JSON.stringify(undone));
+    const undone = await undoAll(client, change_refs);
+    assert.equal(undone.status, "ok", JSON.stringify(undone.results));
     assert.deepEqual(shownMenus(hub), before);
+    const read = await call(client, "get_native_change", {
+      change_ref: change_refs[0],
+    });
+    assert.equal(read.skipped_shortcuts, undefined);
+    assert.equal(read.message, undefined);
   });
 }
 
