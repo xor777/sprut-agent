@@ -437,11 +437,12 @@ export const NATIVE_VALUE_KINDS = {
       return state;
     },
     // What turning it off drops is kept once, right before that write: a
-    // later read of the scenario says nothing of it.
+    // later read of the scenario says nothing of it, and turning it back on
+    // may be refused.
     beforeWrite(_service, change, direction) {
       const { requested_value: requested, baseline_value: before } = change;
-      const on = (direction === "apply" ? requested : before).value;
-      const dropped = on ? {} : observedSwitches.get(change);
+      if ((direction === "apply" ? requested : before).value) return;
+      const dropped = observedSwitches.get(change);
       change.scenario_type = dropped.scenario_type;
       change.delayed_targets = dropped.delayed_targets;
     },

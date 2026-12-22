@@ -2063,6 +2063,13 @@ test("what a switch dropped is what the scenario held at that write: later edits
     assert.deepEqual((await read(off)).running_delay, off.running_delay);
   }
 
+  // Still off: the hub refused to turn it back on.
+  hub.refuseNext("window.update", { code: -32603, message: "Refused" });
+  const turnBack = { change_ref: off.change_ref };
+  await client.callTool({ name: "restore_native_change", arguments: turnBack });
+  assert.equal(scenarioOf(hub, BLOCK).active, false);
+  assert.deepEqual((await read(off)).running_delay, off.running_delay);
+
   const on = await switched(true);
   const undo = { change_refs: [on.change_ref] };
   const undone = await call(client, "restore_native_change", undo);
