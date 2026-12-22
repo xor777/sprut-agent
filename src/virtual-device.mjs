@@ -476,6 +476,42 @@ function notRestored(dependencies) {
   ];
 }
 
+// Code that cannot be read by reading it again.
+const LASTING_UNREAD = new Set(["not_parsed", "not_read"]);
+
+function unreadCodeKey({ ref, reason, scenarios }) {
+  return `code_unread ${ref ?? ""} ${reason} ${JSON.stringify(scenarios ?? null)}`;
+}
+
+// A read that failed right before the write and not at prepare may hide a new
+// dependency the owner was not asked about: nothing is written. child_unread
+// is the error code of the controller's list. Code that lasts unread is a new
+// dependency for dependenciesWithin.
+export function assertNothingNewUnread(current, prepared) {
+  const failed = (dependencies) =>
+    new Map([
+      ...(dependencies.code_unread ?? [])
+        .filter(({ reason }) => !LASTING_UNREAD.has(reason))
+        .map((entry) => [unreadCodeKey(entry), entry.reason]),
+      ...(dependencies.bridges_unread ?? []).map(({ ref }) => [ref]),
+      ...(dependencies.child_unread
+        ? [["child_unread", dependencies.child_unread]]
+        : []),
+    ]);
+  const known = failed(prepared);
+  const reasons = [...failed(current)]
+    .filter(([key]) => !known.has(key))
+    .map(([, reason]) => reason);
+  if (reasons.length === 0) return;
+  throw new SprutHubError(
+    reasons.some((reason) => ["timed_out", "timeout"].includes(reason))
+      ? "timeout"
+      : "connection_failed",
+    "What depends on this device could not be read again, so a new dependency may be missed. Nothing was written: retry apply_native_change, and if it fails again, prepare the change anew.",
+    "apply_native_change",
+  );
+}
+
 // Whether every way something refers to the device now was already named at
 // prepare, which the owner confirmed.
 export function dependenciesWithin(current, prepared) {
@@ -489,6 +525,9 @@ export function dependenciesWithin(current, prepared) {
     ...(dependencies.code ?? []).flatMap(({ ref, found_by: kinds = [] }) =>
       kinds.map((kind) => `code ${kind} ${ref}`),
     ),
+    ...(dependencies.code_unread ?? [])
+      .filter(({ reason }) => LASTING_UNREAD.has(reason))
+      .map(unreadCodeKey),
   ];
   return nothingNew(ways(current), ways(prepared));
 }
