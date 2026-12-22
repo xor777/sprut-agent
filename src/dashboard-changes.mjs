@@ -3243,7 +3243,7 @@ async function reconcileDashboardWidgetUpdate(
       last_verification: freshVerification("widget_missing"),
     });
   }
-  const liveSnap = widgetSnapshot(live);
+  const liveSnap = followedWidget(change, live);
   const expected =
     direction === "apply" ? change.requested_widget : change.baseline_snapshot;
   const previous =
@@ -3336,7 +3336,7 @@ async function getDashboardWidgetUpdate(ctx, change) {
       last_verification: freshVerification("widget_missing"),
     });
   }
-  const liveSnap = widgetSnapshot(live);
+  const liveSnap = followedWidget(change, live);
   return publicDashboardChange(change, {
     verification: freshVerification(
       change.applied_snapshot &&
@@ -3572,15 +3572,16 @@ const DELETION_KINDS = new Set([
 // An undone deletion puts its dashboard, column or widgets back under new ids.
 // The undo of an earlier change follows them there. Deletions are taken in the
 // order they were undone: each knows the ids that held when it was, and keeps
-// them, as the others are followed by them.
+// them, as the others are followed by them. A shortcut leads to a dashboard
+// from any other one, so what it leads to is followed in every change.
 function followRecreated(change, stored) {
-  if (change.native_write_sent !== true || isUndoneDeletion(change)) {
-    return change;
-  }
+  if (change.native_write_sent !== true) return change;
+  const deletions = undoneDeletions(stored).filter(
+    ({ home_ref: homeRef }) => homeRef === change.home_ref,
+  );
   let followed = change;
-  for (const deletion of undoneDeletions(stored)) {
+  for (const deletion of isUndoneDeletion(change) ? [] : deletions) {
     if (
-      deletion.home_ref === change.home_ref &&
       deletion.dashboard_id ===
         (followed.dashboard_id ?? followed.created_dashboard_id) &&
       isAppliedAfter(deletion, change)
@@ -3588,7 +3589,55 @@ function followRecreated(change, stored) {
       followed = withNewIds(followed, recreatedIds(deletion));
     }
   }
-  return followed;
+  const dashboards = recreatedDashboards(deletions);
+  return Object.keys(dashboards).length === 0
+    ? followed
+    : {
+        ...withShortcutsTo(followed, dashboards),
+        followed_dashboards: dashboards,
+      };
+}
+
+// The id each deleted dashboard has now, however often it was recreated.
+function recreatedDashboards(deletions) {
+  const now = {};
+  for (const { dashboard_id: old, recreated_dashboard_id: id } of deletions) {
+    if (id === undefined) continue;
+    for (const earlier of Object.keys(now)) {
+      if (now[earlier] === old) now[earlier] = id;
+    }
+    now[old] = id;
+  }
+  return now;
+}
+
+function withShortcutsTo(value, dashboards) {
+  if (Array.isArray(value)) {
+    return value.map((entry) => withShortcutsTo(entry, dashboards));
+  }
+  if (!isRecord(value)) return value;
+  if (value.type === "shortcut") {
+    const items = (value.payload?.items ?? []).map((item) => ({
+      ...item,
+      id: dashboards[item.id] ?? item.id,
+    }));
+    return { ...value, payload: { ...value.payload, items } };
+  }
+  return Object.fromEntries(
+    Object.entries(value).map(([field, held]) => [
+      field,
+      withShortcutsTo(held, dashboards),
+    ]),
+  );
+}
+
+// A live widget as the change it is compared with was followed: a shortcut
+// the owner did not touch may still name the deleted dashboard by its old id.
+function followedWidget(change, live) {
+  return withShortcutsTo(
+    widgetSnapshot(live),
+    change.followed_dashboards ?? {},
+  );
 }
 
 function isUndoneDeletion({ kind, write_intent: intent }) {
@@ -3654,7 +3703,8 @@ const LISTED_IDS = {
 };
 
 // A copy of a stored change, or of a part of it, with the new ids. The content
-// of a widget is left as it is: it names devices, not parts of the dashboard.
+// of a widget is left as it is: of all widgets only shortcuts name dashboards
+// and none names columns or widgets, see withShortcutsTo.
 function withNewIds(value, ids, listed) {
   if (Array.isArray(value)) {
     return value.map((entry) => withNewIds(entry, ids, listed));
@@ -4546,7 +4596,7 @@ async function restoreDashboardWidgetCreate(ctx, change) {
       last_verification: freshVerification("created_widget_missing"),
     });
   }
-  const liveSnap = widgetSnapshot(live);
+  const liveSnap = followedWidget(change, live);
   if (
     liveSnap.column_id !== change.column_id ||
     !sameWidgetContent(liveSnap, change.applied_snapshot)
@@ -4602,7 +4652,7 @@ async function restoreDashboardWidgetUpdate(ctx, change) {
       last_verification: freshVerification("widget_missing"),
     });
   }
-  const liveSnap = widgetSnapshot(live);
+  const liveSnap = followedWidget(change, live);
   const pendingRestore = isPendingRestoreIntent(change);
   if (
     sameWidgetContent(liveSnap, change.baseline_snapshot) ||
