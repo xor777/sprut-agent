@@ -2172,3 +2172,81 @@ test("a catalog template edit whose answer and the read after it are lost is und
     target_ref = undone.restored_catalog_ref ?? target_ref;
   }
 });
+
+test("a created catalog template the owner edited before its check was read is a conflict, and «верни как было» leaves it", async (t) => {
+  const { hub, client } = await setup(t);
+  const entryOf = ({ created_catalog_ref: ref }) =>
+    hub.state.catalogs.find(
+      ({ store, controller, file }) =>
+        catalogRef(store, controller, file) === ref,
+    );
+  const createUnread = async (model) => {
+    const { change_ref } = await callOk(client, "prepare_native_change", {
+      operation: "catalog_template_create",
+      target_ref: HOME_REF,
+      value: "zigbee",
+      source: JSON.stringify({ manufacturer: "Tuya", model }),
+      reason: "Шаблон, чью проверку не удалось прочитать",
+    });
+    hub.refuseNext("catalog.get", { code: -32000, message: "busy" });
+    const unread = await callOk(client, "apply_native_change", { change_ref });
+    assert.equal(unread.status, "uncertain");
+    return unread;
+  };
+
+  for (const settle of ["get_native_change", "apply_native_change"]) {
+    const created = await createUnread(`Edited-${settle}`);
+    const byHand = JSON.stringify({ manufacturer: "Tuya", model: "МояПравка" });
+    entryOf(created).template = byHand;
+    const checked = await callOk(client, settle, {
+      change_ref: created.change_ref,
+    });
+    assert.equal(checked.status, "conflict", settle);
+    assert.equal(checked.conflict_reason, "catalog_template_changed_since");
+    const undone = await callOk(client, "restore_native_change", {
+      change_ref: created.change_ref,
+    });
+    assert.equal(undone.status, "conflict");
+    assert.equal(entryOf(created)?.template, byHand);
+  }
+
+  // The hub refused the template, its cleanup failed too, and the owner then
+  // repaired the file by hand: it is the owner's now.
+  hub.state.catalogRejectNext.push({ error: "Неправильный шаблон" });
+  hub.refuseNext("catalog.delete", { code: -32603, message: "refused" });
+  const broken = await createUnread("Broken");
+  assert.equal(broken.cleanup_failed, true);
+  const repaired = JSON.stringify({ manufacturer: "Tuya", model: "Repaired" });
+  Object.assign(entryOf(broken), {
+    template: repaired,
+    active: true,
+    error: undefined,
+  });
+  const undoneBroken = await callOk(client, "restore_native_change", {
+    change_ref: broken.change_ref,
+  });
+  assert.equal(undoneBroken.status, "conflict");
+  const checkedBroken = await callOk(client, "get_native_change", {
+    change_ref: broken.change_ref,
+  });
+  assert.equal(checkedBroken.status, "conflict");
+  assert.equal(entryOf(broken)?.template, repaired);
+
+  // Only the hub's own spelling of the same JSON is still this change's.
+  const respelled = await createUnread("Respelled");
+  const entry = entryOf(respelled);
+  entry.template = JSON.stringify(
+    { model: "Respelled", manufacturer: "Tuya" },
+    null,
+    2,
+  );
+  const settled = await callOk(client, "get_native_change", {
+    change_ref: respelled.change_ref,
+  });
+  assert.equal(settled.status, "applied");
+  const undone = await callOk(client, "restore_native_change", {
+    change_ref: respelled.change_ref,
+  });
+  assert.equal(undone.status, "restored");
+  assert.equal(entryOf(respelled), undefined);
+});
