@@ -24,7 +24,6 @@ const NEW_SESSION_REPLY =
   "Начинаем с чистого листа. Прошлый контекст сбросил — пиши новый запрос.";
 const PAIR_CONFIRMATION =
   "Готово, доступ привязан. Теперь можешь запускать бота в обычном режиме и писать сюда по делам дома.";
-const DEFAULT_PROGRESS_TEXT = "Работаю над запросом…";
 const MAX_PROGRESS_STATUS_CHARS = 400;
 const PERMANENT_PROGRESS_EDIT_ERROR_RE =
   /message to edit not found|message can't be edited|message_id_invalid/i;
@@ -573,11 +572,19 @@ export class TelegramBotRunner {
       }
     };
 
-    const delayTimer = setTimeout(() => {
-      if (closed || this.#stopped) return;
+    // Only the model's own notes are shown: until there is one, "typing" says
+    // enough, and a stock phrase would stay in the chat for good.
+    const sendStatus = () => {
       enqueueOp(async () => {
-        if (closed || this.#stopped || statusMessageId != null) return;
-        const initialText = latestText || DEFAULT_PROGRESS_TEXT;
+        if (
+          closed ||
+          this.#stopped ||
+          editsDisabled ||
+          statusMessageId != null
+        ) {
+          return;
+        }
+        const initialText = latestText;
         try {
           const sent = await this.#api.sendMessage(chatId, initialText, {
             disableNotification: true,
@@ -608,6 +615,13 @@ export class TelegramBotRunner {
           scheduleEdit({ forceAsync: true });
         }
       });
+    };
+
+    let delayPassed = false;
+    const delayTimer = setTimeout(() => {
+      if (closed || this.#stopped) return;
+      delayPassed = true;
+      if (latestText) sendStatus();
     }, this.#progressDelayMs);
     delayTimer.unref?.();
 
@@ -617,9 +631,12 @@ export class TelegramBotRunner {
         const formatted = formatProgressStatusText(rawText, this.#config.token);
         if (!formatted || formatted === latestText) return;
         latestText = formatted;
+        if (statusMessageId == null) {
+          if (delayPassed) sendStatus();
+          return;
+        }
         if (
           !editsDisabled &&
-          statusMessageId != null &&
           latestText !== displayedText &&
           latestText !== lastAttemptedText
         ) {
