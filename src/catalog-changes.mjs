@@ -818,6 +818,24 @@ async function applyCatalogTemplateCreate(ctx, change) {
   });
 }
 
+// A created file is this change's while it holds what was asked for, or what
+// the hub answered it stored. Anything else is a later edit by the owner.
+function holdsCreatedTemplate(change, live) {
+  return [change.requested_template, change.applied_snapshot?.template].some(
+    (own) => sameCatalogTemplate(live.template, own),
+  );
+}
+
+function finishEditedCreation(ctx, change, live) {
+  return ctx.finishNative(change, "conflict", undefined, {
+    cleanup_failed: undefined,
+    cleanup_error: undefined,
+    observed_sha256: templateFingerprint(live.template),
+    conflict_reason: "catalog_template_changed_since",
+    last_verification: freshVerification("catalog_template_changed_since"),
+  });
+}
+
 async function finishCatalogTemplateCreate(ctx, change, created) {
   const hubError = hubTemplateError(created);
   if (hubError !== null) {
@@ -834,6 +852,7 @@ async function finishCatalogTemplateCreate(ctx, change, created) {
   change.created_file = created.file;
   change.created_catalog_ref = createdRef;
   change.creation_owned = true;
+  change.applied_snapshot = catalogSnapshot(created);
   await ctx.store.save(change);
 
   let live;
@@ -845,7 +864,6 @@ async function finishCatalogTemplateCreate(ctx, change, created) {
     });
   } catch (error) {
     return ctx.finishNative(change, "uncertain", undefined, {
-      applied_snapshot: catalogSnapshot(created),
       last_verification: failedVerification(error),
     });
   }
@@ -854,6 +872,9 @@ async function finishCatalogTemplateCreate(ctx, change, created) {
       conflict_reason: "created_catalog_template_missing",
       last_verification: freshVerification("created_catalog_template_missing"),
     });
+  }
+  if (!holdsCreatedTemplate(change, live)) {
+    return finishEditedCreation(ctx, change, live);
   }
   const readbackError = hubTemplateError(live);
   if (readbackError !== null) {
@@ -1283,6 +1304,9 @@ async function getCatalogTemplateCreate(ctx, change) {
     });
   }
   if (change.status === "applying" || change.status === "uncertain") {
+    if (!holdsCreatedTemplate(change, live)) {
+      return finishEditedCreation(ctx, change, live);
+    }
     const hubError = hubTemplateError(live);
     if (hubError !== null) {
       return ctx.finishNative(change, "applied", undefined, {
@@ -1599,9 +1623,7 @@ async function restoreCatalogTemplateCreate(ctx, change) {
       });
     }
   }
-  const expectedTemplate =
-    change.applied_snapshot?.template ?? change.requested_template;
-  if (!sameCatalogTemplate(live.template, expectedTemplate)) {
+  if (!holdsCreatedTemplate(change, live)) {
     const later = pendingRestore
       ? await findLaterAppliedCatalogChange(
           ctx,
