@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
@@ -9,6 +10,7 @@ import {
 import {
   atomicWriteFile,
   loadTelegramConfig,
+  OWNER_ANSWER_TIMEOUT_MS,
   redactTelegramSecrets,
   saveAllowedUserIds,
 } from "./config.mjs";
@@ -23,6 +25,28 @@ const START_GREETING =
 const NEW_SESSION_REPLY = "Забыл, о чём говорили. Давай сначала.";
 const PAIR_CONFIRMATION =
   "Запомнил тебя. Теперь запусти бота как обычно и пиши сюда.";
+const DEAD_BUTTON_REPLY = "Эта кнопка уже не действует.";
+const NO_LABEL = "Не надо";
+const NO_WORDS = /^(?:нет|не надо|не удаляй)[.!]?$/iu;
+// sprut-agent's questions about a deletion start with «Удалить»; the rest are
+// about pressing a button on the hub.
+const DELETE_WORDING = {
+  yesLabel: "Удалить",
+  yesStyle: "danger",
+  yesWords: /^(?:да|удаляй|удали)[.!]?$/iu,
+  accept: "Удаляю.",
+  decline: "Не удаляю.",
+  expired: "Ответа нет, ничего не удалил.",
+  closed: "Вопрос снят, ничего не удалил.",
+};
+const PRESS_WORDING = {
+  yesLabel: "Да",
+  yesWords: /^да[.!]?$/iu,
+  accept: "Делаю.",
+  decline: "Не делаю.",
+  expired: "Ответа нет, ничего не сделал.",
+  closed: "Вопрос снят, ничего не сделал.",
+};
 const MAX_PROGRESS_STATUS_CHARS = 400;
 const PERMANENT_PROGRESS_EDIT_ERROR_RE =
   /message to edit not found|message can't be edited|message_id_invalid/i;
@@ -185,6 +209,9 @@ export class TelegramBotRunner {
   #abortController = null;
   #pollPromise = null;
   #chatQueues = new Map();
+  // Questions waiting for the owner, by the one-time id in their buttons.
+  #questions = new Map();
+  #ownerAnswerTimeoutMs;
   #inFlight = new Set();
   #startedAt = Date.now();
   #stopped = false;
@@ -201,6 +228,7 @@ export class TelegramBotRunner {
     interruptGraceMs = 2000,
     progressDelayMs = 3500,
     progressEditIntervalMs = 1500,
+    ownerAnswerTimeoutMs = OWNER_ANSWER_TIMEOUT_MS,
     now = () => Date.now(),
   }) {
     if (!config) throw new Error("TelegramBotRunner requires config");
@@ -213,6 +241,7 @@ export class TelegramBotRunner {
     this.#retryDelayMs = retryDelayMs;
     this.#progressDelayMs = progressDelayMs;
     this.#progressEditIntervalMs = progressEditIntervalMs;
+    this.#ownerAnswerTimeoutMs = ownerAnswerTimeoutMs;
     this.#now = now;
     this.#offsetFile = path.join(config.stateDir, "offset.json");
 
@@ -336,11 +365,18 @@ export class TelegramBotRunner {
 
   #dispatchUpdate(update) {
     if (this.#stopped) return;
+    // Not queued with the chat's messages: the queue holds the very request
+    // that waits for this press.
+    if (update?.callback_query) {
+      this.#track(this.#handleButton(update.callback_query));
+      return;
+    }
     const msg = update?.message;
     if (!msg) return;
     if (msg.chat?.type !== "private") return;
     if (!msg.from || msg.from.is_bot) return;
     if (!this.#allowedUserIds.has(msg.from.id)) return;
+    if (this.#answersQuestion(msg)) return;
 
     const chatKey = String(msg.chat.id);
     const previous = this.#chatQueues.get(chatKey) ?? Promise.resolve();
@@ -361,6 +397,131 @@ export class TelegramBotRunner {
 
     this.#inFlight.add(tracked);
     this.#chatQueues.set(chatKey, tracked);
+  }
+
+  #track(promise) {
+    const tracked = promise
+      .catch((error) => {
+        if (this.#stopped || error?.name === "AbortError") return;
+        this.#logger(`[telegram] ${error?.message ?? String(error)}`);
+      })
+      .finally(() => this.#inFlight.delete(tracked));
+    this.#inFlight.add(tracked);
+  }
+
+  // Shows sprut-agent's question with two buttons and resolves to the owner's
+  // answer: accept only for their own yes, cancel when there was none.
+  async #askOwner(chatId, text, { signal }) {
+    if (signal.aborted || this.#stopped) return "cancel";
+    const id = randomBytes(16).toString("hex");
+    const wording = text.startsWith("Удалить") ? DELETE_WORDING : PRESS_WORDING;
+    const { promise: answered, resolve } = Promise.withResolvers();
+    const question = {
+      chatId,
+      messageId: null,
+      wording,
+      // The first answer counts; the id works once.
+      settle: (action, note = wording[action]) => {
+        if (this.#questions.delete(id)) resolve({ action, note });
+      },
+    };
+    const close = () => question.settle("cancel", wording.closed);
+    this.#questions.set(id, question);
+    signal.addEventListener("abort", close, { once: true });
+    let expiry;
+    try {
+      const sent = await this.#api.sendMessage(chatId, text, {
+        // Names from the hub are data: no markup, no links.
+        parseMode: null,
+        replyMarkup: {
+          inline_keyboard: [
+            [
+              {
+                text: wording.yesLabel,
+                callback_data: `${id}:yes`,
+                style: wording.yesStyle,
+              },
+              { text: NO_LABEL, callback_data: `${id}:no` },
+            ],
+          ],
+        },
+        signal: this.#abortController?.signal,
+      });
+      question.messageId = sent[0]?.message_id ?? null;
+      expiry = setTimeout(
+        () => question.settle("cancel", wording.expired),
+        this.#ownerAnswerTimeoutMs,
+      );
+      expiry.unref?.();
+    } catch (error) {
+      close();
+      if (!this.#stopped) {
+        this.#logger(
+          `[telegram] question not sent to chat ${chatId}: ${error?.message ?? String(error)}`,
+        );
+      }
+    }
+    const { action, note } = await answered;
+    clearTimeout(expiry);
+    signal.removeEventListener("abort", close);
+    if (question.messageId !== null && !this.#stopped) {
+      // An edit without reply_markup takes the buttons away.
+      this.#track(
+        this.#api.editMessageText(
+          chatId,
+          question.messageId,
+          `${text}\n\n${note}`,
+          { parseMode: null, signal: this.#abortController?.signal },
+        ),
+      );
+    }
+    return action;
+  }
+
+  async #handleButton(query) {
+    const isOwner = this.#allowedUserIds.has(query.from?.id);
+    const [id, answer] = String(query.data ?? "").split(":");
+    const question = this.#questions.get(id);
+    const isLive =
+      isOwner &&
+      question !== undefined &&
+      query.message?.chat?.type === "private" &&
+      query.message.chat.id === question.chatId;
+    if (isLive) question.settle(answer === "yes" ? "accept" : "decline");
+    await this.#api.answerCallbackQuery(
+      query.id,
+      isOwner && !isLive ? DEAD_BUTTON_REPLY : undefined,
+      { signal: this.#abortController?.signal },
+    );
+  }
+
+  // A message written after a question answers it with a plain yes or no. Any
+  // other closes it with nothing done and goes on to the chat's queue.
+  #answersQuestion(msg) {
+    const open = [...this.#questions.values()].filter(
+      ({ chatId, messageId }) =>
+        chatId === msg.chat.id &&
+        messageId !== null &&
+        msg.message_id > messageId,
+    );
+    if (open.length === 0) return false;
+    // Passed on from somebody, or said to another message: not an answer.
+    const repliedTo = msg.reply_to_message?.message_id ?? open[0].messageId;
+    const isAnswer =
+      !msg.forward_origin &&
+      !msg.external_reply &&
+      repliedTo === open[0].messageId;
+    const words = isAnswer ? String(msg.text ?? "").trim() : "";
+    if (open.length === 1 && open[0].wording.yesWords.test(words)) {
+      open[0].settle("accept");
+      return true;
+    }
+    const isNo = NO_WORDS.test(words);
+    for (const { settle, wording } of open) {
+      if (isNo) settle("decline");
+      else settle("cancel", wording.closed);
+    }
+    return isNo;
   }
 
   async #handleAuthorizedMessage(msg) {
@@ -411,7 +572,7 @@ export class TelegramBotRunner {
       return;
     }
 
-    const stopTyping = this.#startTypingLoop(chatId);
+    let stopTyping = this.#startTypingLoop(chatId);
     let progress = null;
     try {
       let input;
@@ -440,6 +601,15 @@ export class TelegramBotRunner {
       progress = this.#createProgressTracker(chatId);
       const reply = await this.#sessions.sendTurn(chatId, input, {
         onProgress: (commentary) => progress.update(commentary),
+        onQuestion: async (question, options) => {
+          stopTyping();
+          const action = await this.#askOwner(chatId, question, options);
+          if (!options.signal.aborted) {
+            stopTyping();
+            stopTyping = this.#startTypingLoop(chatId);
+          }
+          return action;
+        },
       });
       stopTyping();
       await progress.finish();

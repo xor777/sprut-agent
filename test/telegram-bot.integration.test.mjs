@@ -62,6 +62,27 @@ function makeGroupMessageUpdate(updateId, chatId, userId, text) {
   };
 }
 
+function makeButtonUpdate(
+  updateId,
+  userId,
+  data,
+  { chat, messageId = 1 } = {},
+) {
+  return {
+    update_id: updateId,
+    callback_query: {
+      id: `press-${updateId}`,
+      from: { id: userId, is_bot: false, first_name: `User${userId}` },
+      message: {
+        message_id: messageId,
+        date: Math.floor(Date.now() / 1000),
+        chat: chat ?? { id: userId, type: "private" },
+      },
+      data,
+    },
+  };
+}
+
 async function waitFor(predicate, { timeoutMs = 6000, intervalMs = 20 } = {}) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -172,6 +193,10 @@ async function startMockTelegramServer({ token = TEST_TOKEN } = {}) {
       return;
     }
     if (method === "deleteWebhook") {
+      sendOk(true);
+      return;
+    }
+    if (method === "answerCallbackQuery") {
       sendOk(true);
       return;
     }
@@ -782,6 +807,73 @@ rl.on("line", async (line) => {
           },
         },
       });
+      finish("completed");
+      return;
+    }
+
+    // A question of the server to its user, as Codex 0.170 and 0.178 pass it:
+    // the same method as a tool approval, without codex_approval_kind.
+    const askOwner = (params = {}) => {
+      const id = "ask-" + turnId + "-" + pendingServerResponses.size;
+      const answered = new Promise((resolve) =>
+        pendingServerResponses.set(id, resolve),
+      );
+      send({
+        jsonrpc: "2.0",
+        id,
+        method: "mcpServer/elicitation/request",
+        params: {
+          threadId,
+          turnId,
+          serverName: "sprut-agent",
+          mode: "form",
+          _meta: null,
+          message: prompt.split("Q=")[1] ?? "Удалить сценарий «Ночь»?",
+          requestedSchema: { type: "object", properties: {} },
+          ...params,
+        },
+      });
+      return answered.then((response) => {
+        trace({ event: "owner_answer", threadId, result: response.result });
+        return response.result;
+      });
+    };
+    const say = (text) =>
+      send({
+        jsonrpc: "2.0",
+        method: "item/completed",
+        params: {
+          threadId,
+          turnId,
+          item: { type: "agentMessage", phase: "final_answer", text },
+        },
+      });
+
+    if (prompt.includes("[ASK_OWNER_CRASH]")) {
+      askOwner();
+      setTimeout(() => process.exit(1), 150);
+      return;
+    }
+
+    if (prompt.includes("[ASK_OWNER_HANG]")) {
+      await askOwner();
+      state.onInterrupt = () => finish("interrupted");
+      return;
+    }
+
+    if (prompt.includes("[ASK_FOREIGN]")) {
+      const foreign = await askOwner({ serverName: "other-mcp" });
+      const otherKind = await askOwner({
+        _meta: { codex_approval_kind: "something_new" },
+      });
+      say("чужие: " + foreign.action + "/" + otherKind.action);
+      finish("completed");
+      return;
+    }
+
+    if (prompt.includes("[ASK_OWNER]")) {
+      const result = await askOwner();
+      say("владелец: " + result.action);
       finish("completed");
       return;
     }
@@ -2192,6 +2284,309 @@ test("mcpServer/elicitation/request accepts sprut-agent tool calls with session 
     harness.tg.sentMessages(1001)[0].text,
     "elicit:accept:session/decline/decline",
   );
+});
+
+async function startOwnerQuestionBot(t, { allowedUserIds, ...options } = {}) {
+  const { loadTelegramConfig, TelegramBotRunner } = await loadTelegramModules();
+  const { turnTimeoutMs, ...runnerOptions } = options;
+  const harness = await createTestHarness(t, {
+    allowedUserIds: allowedUserIds ?? "1001",
+  });
+  const config = await loadTelegramConfig({ env: harness.baseEnv });
+  const runner = new TelegramBotRunner({
+    config: { ...config, ...(turnTimeoutMs ? { turnTimeoutMs } : {}) },
+    env: harness.baseEnv,
+    pollTimeoutSec: 1,
+    interruptGraceMs: 100,
+    typingIntervalMs: 50,
+    logger: () => {},
+    ...runnerOptions,
+  });
+  await runner.start();
+  harness.onCleanup(() => runner.stop());
+  const { tg } = harness;
+  let updateId = 1000;
+  const texts = (chatId) => tg.sentMessages(chatId).map(({ text }) => text);
+  return {
+    runner,
+    harness,
+    tg,
+    texts,
+    write: (userId, text, extra) =>
+      tg.pushUpdate(makePrivateMessageUpdate(++updateId, userId, text, extra)),
+    // Presses a button and gives what Telegram was told about the press.
+    press: async (userId, data, extra) => {
+      const id = ++updateId;
+      tg.pushUpdate(makeButtonUpdate(id, userId, data, extra));
+      const call = await waitFor(() =>
+        tg.calls.find(
+          ({ method, body }) =>
+            method === "answerCallbackQuery" &&
+            body.callback_query_id === `press-${id}`,
+        ),
+      );
+      return call.body.text;
+    },
+    // The question shown last: its text and buttons.
+    question: async (chatId = 1001) => {
+      const body = await waitFor(() =>
+        tg.sentMessages(chatId).findLast(({ reply_markup: markup }) => markup),
+      );
+      const buttons = body.reply_markup.inline_keyboard.flat();
+      return {
+        body,
+        labels: buttons.map(({ text }) => text),
+        styles: buttons.map(({ style }) => style),
+        yes: buttons[0].callback_data,
+        no: buttons[1].callback_data,
+      };
+    },
+    answers: async () =>
+      (await harness.readTrace())
+        .filter(({ event }) => event === "owner_answer")
+        .map(({ result }) => result),
+  };
+}
+
+test("a deletion waits for the owner's own button, in their chat, once, while other chats go on", async (t) => {
+  // The owner may think for longer than a turn may take.
+  const bot = await startOwnerQuestionBot(t, {
+    allowedUserIds: "1001,1002",
+    turnTimeoutMs: 700,
+  });
+  const text =
+    "Удалить сценарий «Ночь *по* [кнопке](https://evil.example)»?\n\nПотом можно вернуть.";
+  bot.write(1001, `[ASK_OWNER] Q=${text}`);
+  const { body, labels, styles, yes } = await bot.question();
+  assert.equal(body.text, text, "a name is shown as it is, never as markup");
+  assert.equal(body.parse_mode, undefined);
+  assert.deepEqual(labels, ["Удалить", "Не надо"]);
+  assert.deepEqual(styles, ["danger", undefined], "only «Удалить» is red");
+  assert.ok(
+    bot.tg.calls
+      .filter(({ method }) => method === "getUpdates")
+      .every(({ body: { allowed_updates: kinds } }) =>
+        ["message", "callback_query"].every((kind) => kinds.includes(kind)),
+      ),
+    "Telegram sends button presses only when asked to",
+  );
+
+  const typedBefore = bot.tg.calls.filter(
+    ({ method, body: { chat_id: chat } }) =>
+      method === "sendChatAction" && chat === 1001,
+  ).length;
+  bot.write(1002, "включи свет");
+  await waitFor(() => bot.texts(1002).length === 1);
+  assert.match(bot.texts(1002)[0], /включи свет/);
+
+  // A stranger, another allowed user, and the owner in a group.
+  await bot.press(6666, yes);
+  await bot.press(1002, yes);
+  await bot.press(1001, yes, { chat: { id: -500, type: "group" } });
+  await bot.press(1001, `${"0".repeat(32)}:yes`);
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  assert.deepEqual(await bot.answers(), [], "nobody has said yes yet");
+  assert.equal(
+    bot.tg.calls.filter(
+      ({ method, body: { chat_id: chat } }) =>
+        method === "sendChatAction" && chat === 1001,
+    ).length,
+    typedBefore,
+    "it is the owner's turn, the bot is not typing",
+  );
+
+  await Promise.all([bot.press(1001, yes), bot.press(1001, yes)]);
+  await waitFor(() => bot.texts(1001).includes("владелец: accept"));
+  assert.deepEqual(await bot.answers(), [{ action: "accept", content: {} }]);
+  const [edited] = await waitFor(() => {
+    const edits = bot.tg.editedMessages(1001);
+    return edits.length > 0 && edits;
+  });
+  assert.equal(edited.text, `${text}\n\nУдаляю.`);
+  assert.equal(edited.reply_markup, undefined, "the buttons are gone");
+  assert.equal(await bot.press(1001, yes), "Эта кнопка уже не действует.");
+  assert.equal((await bot.answers()).length, 1);
+});
+
+test("the owner refuses by button or answers a question in words", async (t) => {
+  const bot = await startOwnerQuestionBot(t);
+  let asked = 0;
+  const ask = async (text = "Удалить сценарий «Ночь»?") => {
+    bot.write(1001, `[ASK_OWNER] Q=${text}`);
+    asked += 1;
+    await waitFor(
+      () =>
+        bot.tg.sentMessages(1001).filter(({ reply_markup: m }) => m).length ===
+        asked,
+    );
+    return bot.question();
+  };
+  const answered = () =>
+    waitFor(async () => {
+      const answers = await bot.answers();
+      return answers.length === asked && answers.at(-1).action;
+    });
+  const lastEdit = () =>
+    waitFor(() => {
+      const edits = bot.tg.editedMessages(1001);
+      return edits.length === asked && edits.at(-1).text.split("\n\n").at(-1);
+    });
+
+  const first = await ask();
+  await bot.press(1001, first.no);
+  assert.equal(await answered(), "decline");
+  assert.equal(await lastEdit(), "Не удаляю.");
+
+  for (const [words, action, shown] of [
+    ["Да!", "accept", "Удаляю."],
+    ["удаляй", "accept", "Удаляю."],
+    [" Удали. ", "accept", "Удаляю."],
+    ["Нет.", "decline", "Не удаляю."],
+    ["не надо", "decline", "Не удаляю."],
+  ]) {
+    await ask();
+    // Written before the question was there: not an answer to it.
+    bot.write(1001, "да", { message_id: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal((await bot.answers()).length, asked - 1, words);
+    bot.write(1001, words);
+    assert.equal(await answered(), action, words);
+    assert.equal(await lastEdit(), shown, words);
+  }
+
+  // Not a deletion: the button does not say «Удалить».
+  const logout = await ask("Выйти из Telegram на хабе?");
+  assert.deepEqual(logout.labels, ["Да", "Не надо"]);
+  assert.deepEqual(logout.styles, [undefined, undefined]);
+  await bot.press(1001, logout.yes);
+  assert.equal(await answered(), "accept");
+  assert.equal(await lastEdit(), "Делаю.");
+});
+
+test("anything else the owner writes closes the question without a yes and is then answered", async (t) => {
+  const bot = await startOwnerQuestionBot(t);
+  const stranger = { id: 6666, is_bot: false, first_name: "Гость" };
+  let asked = 0;
+  for (const [words, extra] of [
+    ["да подожди, что за сценарий?", {}],
+    ["да?", {}],
+    ["да 👎", {}],
+    // Somebody else's yes, passed on.
+    [
+      "да",
+      { forward_origin: { type: "user", date: 1, sender_user: stranger } },
+    ],
+    // A yes to an older message of the chat.
+    ["удаляй", { reply_to_message: { message_id: 1 } }],
+    // And to a message of another chat.
+    ["да", { external_reply: { origin: { type: "user", date: 1 } } }],
+  ]) {
+    bot.write(1001, "[ASK_OWNER]");
+    asked += 1;
+    await waitFor(
+      () =>
+        bot.tg.sentMessages(1001).filter(({ reply_markup: m }) => m).length ===
+        asked,
+    );
+    const { yes } = await bot.question();
+    bot.write(1001, words, extra);
+    // The question's turn ends with «владелец: …», the message gets its own.
+    await waitFor(() => bot.texts(1001).length === asked * 3);
+    assert.match(bot.texts(1001).at(-1), new RegExp(words.split("?")[0]));
+    const answers = await bot.answers();
+    assert.deepEqual(answers.at(-1), { action: "cancel" }, words);
+    assert.equal(answers.length, asked);
+    assert.match(
+      bot.tg.editedMessages(1001).at(-1).text,
+      /\n\nВопрос снят, ничего не удалил\.$/,
+    );
+    assert.equal(await bot.press(1001, yes), "Эта кнопка уже не действует.");
+  }
+  // A reply to the question itself is an answer.
+  bot.write(1001, "[ASK_OWNER]");
+  await waitFor(
+    () =>
+      bot.tg.sentMessages(1001).filter(({ reply_markup: m }) => m).length ===
+      asked + 1,
+  );
+  // The mock numbers a message by the calls made before it.
+  const messageId =
+    bot.tg.calls.findLastIndex(({ body }) => body?.reply_markup) + 1;
+  bot.write(1001, "да", { reply_to_message: { message_id: messageId } });
+  await waitFor(async () => (await bot.answers()).length === asked + 1);
+  assert.equal((await bot.answers()).at(-1).action, "accept");
+});
+
+test("a question without an answer expires, and a late press does nothing", async (t) => {
+  const bot = await startOwnerQuestionBot(t, { ownerAnswerTimeoutMs: 200 });
+  bot.write(1001, "[ASK_OWNER]");
+  const { yes } = await bot.question();
+  await waitFor(() => bot.texts(1001).includes("владелец: cancel"));
+  await waitFor(() => bot.tg.editedMessages(1001).length === 1);
+  assert.match(
+    bot.tg.editedMessages(1001)[0].text,
+    /\n\nОтвета нет, ничего не удалил\.$/,
+  );
+  assert.equal(await bot.press(1001, yes), "Эта кнопка уже не действует.");
+  assert.deepEqual(await bot.answers(), [{ action: "cancel" }]);
+});
+
+test("a lost Codex, a stopped bot and a turn hanging after the answer leave no open question", async (t) => {
+  const bot = await startOwnerQuestionBot(t, { turnTimeoutMs: 700 });
+  bot.write(1001, "[ASK_OWNER_CRASH]");
+  const crashed = await bot.question();
+  await waitFor(() =>
+    bot.texts(1001).some((text) => text.startsWith("Что-то у меня сломалось")),
+  );
+  await waitFor(() => bot.tg.editedMessages(1001).length === 1);
+  assert.match(bot.tg.editedMessages(1001)[0].text, /Вопрос снят/);
+  assert.equal(
+    await bot.press(1001, crashed.yes),
+    "Эта кнопка уже не действует.",
+  );
+
+  bot.write(1001, "[ASK_OWNER_HANG]");
+  const hanging = await waitFor(async () => {
+    const shown = await bot.question();
+    return shown.yes !== crashed.yes && shown;
+  });
+  await bot.press(1001, hanging.yes);
+  await waitFor(() =>
+    bot.texts(1001).some((text) => text.startsWith("Долго возился")),
+  );
+
+  bot.write(1001, "[ASK_OWNER]");
+  await waitFor(async () => (await bot.question()).yes !== hanging.yes);
+  const stoppedAt = Date.now();
+  await bot.runner.stop();
+  assert.ok(
+    Date.now() - stoppedAt < 2500,
+    "stop() does not wait for the owner",
+  );
+  assert.ok(
+    (await bot.answers()).every(
+      ({ action }, at) => at === 0 || action !== "accept",
+    ),
+  );
+});
+
+test("only sprut-agent asks the owner, and Codex waits longer than the owner may think", async (t) => {
+  const bot = await startOwnerQuestionBot(t);
+  bot.write(1001, "[ASK_FOREIGN]");
+  await waitFor(() => bot.texts(1001).length === 1);
+  assert.deepEqual(bot.texts(1001), ["чужие: decline/decline"]);
+
+  const toml = await readFile(
+    path.join(bot.harness.stateDir, "codex-home", "config.toml"),
+    "utf8",
+  );
+  const server = toml.slice(toml.indexOf("[mcp_servers.sprut-agent]"));
+  const waitSeconds = Number(
+    /^SPRUT_CONFIRM_DELETIONS = "(\d+)"$/m.exec(server)?.[1],
+  );
+  const toolSeconds = Number(/^tool_timeout_sec = (\d+)$/m.exec(server)?.[1]);
+  assert.ok(waitSeconds >= 300, `server waits ${waitSeconds} s`);
+  assert.ok(toolSeconds > waitSeconds, `Codex waits ${toolSeconds} s`);
 });
 
 function assertNoLoneSurrogates(str, label = "text") {

@@ -1409,7 +1409,8 @@ async function prepareDashboardColumnDelete(ctx, input) {
     ["name", "column_names", "widget", "column_ref", "position"],
     DASHBOARD_COLUMN_DELETE,
   );
-  const column = await ctx.client.getDashboardColumn(dashboardId, columnId);
+  const dashboard = await ctx.client.getDashboard(dashboardId);
+  const column = dashboard?.columns.find(({ id }) => id === columnId);
   if (!column) throw notFoundError("dashboard column");
   const snapshot = columnSnapshot(column);
   const widgetCount = snapshot.widgets.length;
@@ -1423,6 +1424,7 @@ async function prepareDashboardColumnDelete(ctx, input) {
     target_ref: input.target_ref,
     dashboard_id: dashboardId,
     column_id: columnId,
+    dashboard_name: redactSensitiveText(dashboard.name ?? ""),
     baseline_snapshot: snapshot,
     widget_count: widgetCount,
     delete_confirmed: false,

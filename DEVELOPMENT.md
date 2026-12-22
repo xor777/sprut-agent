@@ -66,6 +66,8 @@ npm run telegram:bot    # запускает бота в режиме long polli
 - `workspace/` (`0700`) — изолированный рабочий каталог с симлинком `spruthub-references/` на `skills/spruthub-master/references/`;
 - `sessions.json` и `offset.json` (`0600`) — постоянный `threadId` на чат и последний `update_id`.
 
+Перед удалением, которое заденет что-то ещё или которое нельзя отменить, и перед выходом хаба из Telegram бот присылает вопрос с двумя кнопками; ответить можно и словами («да», «нет»), без ответа за 5 минут ничего не удаляется. Вопрос задаёт сам `sprut-agent` через MCP elicitation (`src/owner-confirmation.mjs`), включает это `SPRUT_CONFIRM_DELETIONS` в `config.toml`, который бот пишет для Codex: в других клиентах подтверждение остаётся разговором.
+
 В личном чате работают `/start`, `/new` (новый тред), `/status` и приём фото до 5 МБ. Офлайн-тест бота:
 
 ```sh
