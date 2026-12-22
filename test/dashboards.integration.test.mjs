@@ -4474,3 +4474,220 @@ for (const creation of LOST_CREATES) {
     assert.deepEqual(shownDashboards(hub), shown);
   });
 }
+
+// Acts right before the hub handles the nth request of a method from here on.
+function onNth(hooks, method, nth, act) {
+  let seen = 0;
+  hooks.onRequest = (request) => {
+    if (request.method !== method) return;
+    seen += 1;
+    if (seen !== nth) return;
+    hooks.onRequest = undefined;
+    act();
+  };
+}
+
+// What stops a sequence of creates: the request is lost, its answer is lost
+// (the hub did it), or the hub refuses it.
+const STEP_STOPS = {
+  "the request is lost": (hub, method) => hub.loseNext(method),
+  "the answer is lost": (hub, method) =>
+    hub.state.faults.droppedReply.push({ method, remaining: 1 }),
+  "the hub refuses": (hub, method) =>
+    hub.refuseNext(method, { code: -32001, message: "busy" }),
+};
+
+async function setupWithHooks(t) {
+  const hooks = {};
+  const context = await setup(t, undefined, {
+    timeoutMs: LOST_WRITE_TIMEOUT_MS,
+    onRequest: (request) => hooks.onRequest?.(request),
+  });
+  return { ...context, hooks };
+}
+
+const prepareTwoColumns = (client) =>
+  call(client, "prepare_native_change", {
+    operation: "dashboard_create",
+    target_ref: HOME_REF,
+    name: "Дом",
+    column_names: ["Сейчас", "Позже"],
+    reason: "Дашборд при плохой связи",
+  });
+const TWO_COLUMNS = [
+  {
+    name: "Дом",
+    columns: [
+      { name: "Сейчас", widgets: [] },
+      { name: "Позже", widgets: [] },
+    ],
+  },
+];
+
+for (const settle of ["get_native_change", "apply_native_change"]) {
+  test(`a created dashboard whose last check was not read is applied after ${settle}, without another write`, async (t) => {
+    const { hub, client, hooks } = await setupWithHooks(t);
+    const { change_ref } = await prepareTwoColumns(client);
+    onNth(hooks, "dashboard.get", 1, () =>
+      hub.refuseNext("dashboard.get", { code: -32000, message: "busy" }),
+    );
+    const stopped = await callError(client, "apply_native_change", {
+      change_ref,
+    });
+    assert.equal(stopped.next?.tool, "apply_native_change");
+    assert.deepEqual(shownDashboards(hub), TWO_COLUMNS);
+    const settled = await call(client, settle, { change_ref });
+    assert.equal(settled.status, "applied");
+    assert.equal(settled.creation_complete, true);
+    assert.equal(sentCount(hub, "dashboard.create"), 1);
+    assert.equal(sentCount(hub, "dashboardColumn.create"), 2);
+    const undone = await call(client, "restore_native_change", { change_ref });
+    assert.equal(undone.status, "restored");
+    assert.deepEqual(shownDashboards(hub), []);
+  });
+}
+
+for (const [stop, act] of Object.entries(STEP_STOPS)) {
+  test(`a dashboard whose second column stops because ${stop} is completed by the same call repeated after a restart, and undone whole`, async (t) => {
+    const { hub, client, connect, hooks } = await setupWithHooks(t);
+    const { change_ref } = await prepareTwoColumns(client);
+    onNth(hooks, "dashboardColumn.create", 2, () =>
+      act(hub, "dashboardColumn.create"),
+    );
+    await client.callTool({
+      name: "apply_native_change",
+      arguments: { change_ref },
+    });
+    const reopened = await connect();
+    const applied = await call(reopened, "apply_native_change", { change_ref });
+    assert.equal(applied.status, "applied");
+    assert.deepEqual(
+      applied.created_columns.map(({ name }) => name),
+      ["Сейчас", "Позже"],
+    );
+    assert.deepEqual(shownDashboards(hub), TWO_COLUMNS);
+    assert.equal(sentCount(hub, "dashboard.create"), 1);
+    const undone = await call(reopened, "restore_native_change", {
+      change_ref,
+    });
+    assert.equal(undone.status, "restored");
+    assert.deepEqual(shownDashboards(hub), []);
+  });
+}
+
+test("a partly created dashboard the owner changed meanwhile is not filled further and not deleted", async (t) => {
+  const { hub, client, hooks } = await setupWithHooks(t);
+  for (const byHand of [
+    (dashboard) => {
+      dashboard.name = "Моё имя";
+    },
+    (dashboard) => {
+      dashboard.columns[0].name = "Моя колонка";
+    },
+    ({ id }) =>
+      hub.request({
+        dashboardColumn: { create: { dashboardId: id, name: "Моя колонка" } },
+      }),
+  ]) {
+    const { change_ref } = await prepareTwoColumns(client);
+    onNth(hooks, "dashboardColumn.create", 2, () =>
+      hub.loseNext("dashboardColumn.create"),
+    );
+    const lost = await call(client, "apply_native_change", { change_ref });
+    assert.equal(lost.status, "uncertain");
+    assert.equal(lost.next?.tool, "apply_native_change");
+    byHand(hub.state.dashboards.at(-1));
+    const shown = shownDashboards(hub);
+    const kept = await call(client, "apply_native_change", { change_ref });
+    assert.equal(kept.status, "conflict");
+    assert.equal(kept.conflict_reason, "dashboard_changed_since");
+    const undone = await call(client, "restore_native_change", { change_ref });
+    assert.equal(undone.status, "conflict");
+    assert.deepEqual(shownDashboards(hub), shown);
+  }
+});
+
+for (const [operation, methods] of [
+  [
+    "dashboard_delete",
+    [
+      ["dashboardColumn.create", 2],
+      ["dashboardWidget.create", 2],
+    ],
+  ],
+  ["dashboard_column_delete", [["dashboardWidget.create", 2]]],
+]) {
+  for (const [stop, act] of Object.entries(STEP_STOPS)) {
+    test(`the undo of ${operation} that stops because ${stop} is completed by «верни как было» repeated, with nothing twice`, async (t) => {
+      const { hub, client, connect, hooks } = await setupWithHooks(t);
+      const dashboard = await filledDashboard(client);
+      const before = shownDashboards(hub);
+      let target_ref =
+        operation === "dashboard_delete" ? dashboard.ref : dashboard.now;
+      for (const [method, nth] of methods) {
+        const { change_ref } = await call(client, "prepare_native_change", {
+          operation,
+          target_ref,
+          reason: "Удалить и вернуть при плохой связи",
+        });
+        await call(client, "apply_native_change", { change_ref });
+        onNth(hooks, method, nth, () => act(hub, method));
+        const stopped = await client.callTool({
+          name: "restore_native_change",
+          arguments: { change_ref },
+        });
+        assert.notEqual(stopped.structuredContent?.status, "restored", method);
+        const reopened = await connect();
+        const again = await call(reopened, "restore_native_change", {
+          change_refs: [change_ref],
+        });
+        assert.equal(again.results[0].status, "restored", method);
+        assert.equal(again.results[0].sent, true);
+        assert.deepEqual(shownDashboards(hub), before, method);
+        const restored = await call(client, "get_native_change", {
+          change_ref,
+        });
+        target_ref =
+          restored.recreated_dashboard_ref ?? restored.recreated_column_ref;
+      }
+    });
+  }
+}
+
+test("a widget the owner added while an undo put a column back is not taken for the lost one", async (t) => {
+  const { hub, client, hooks } = await setupWithHooks(t);
+  const dashboard = await filledDashboard(client);
+  const { change_ref } = await call(client, "prepare_native_change", {
+    operation: "dashboard_column_delete",
+    target_ref: dashboard.now,
+    reason: "Удалить и вернуть при плохой связи",
+  });
+  await call(client, "apply_native_change", { change_ref });
+  onNth(hooks, "dashboardWidget.create", 2, () =>
+    hub.loseNext("dashboardWidget.create"),
+  );
+  await call(client, "restore_native_change", { change_ref });
+  const [live] = hub.state.dashboards;
+  hub.request({
+    dashboardWidget: {
+      create: {
+        dashboardId: live.id,
+        columnId: live.columns.at(-1).id,
+        name: "Моё",
+        clock: {},
+      },
+    },
+  });
+  const shown = shownDashboards(hub);
+  const held = await call(client, "restore_native_change", { change_ref });
+  assert.equal(held.status, "uncertain");
+  assert.equal(held.next?.tool, "get_entity");
+  assert.deepEqual(shownDashboards(hub), shown);
+
+  // Once it is out of the way, the undo goes on.
+  const column = live.columns.at(-1);
+  const added = column.widgets.find(({ name }) => name === "Моё");
+  column.widgets.splice(column.widgets.indexOf(added), 1);
+  const restored = await call(client, "restore_native_change", { change_ref });
+  assert.equal(restored.status, "restored");
+});
