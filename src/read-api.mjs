@@ -16,6 +16,14 @@ const RETRYABLE_CODES = new Set([
 const CHECK_EVERY_MS = 55_000;
 const FIRST_RETRY_MS = 1_000;
 const LAST_RETRY_MS = 60_000;
+// The hub refused the login, or the session a login just gave: a further
+// attempt may log in again, and each login brings its block of the account
+// nearer.
+const LOGIN_REFUSED = new Set([
+  "authentication_delayed",
+  "authentication_failed",
+]);
+const REFUSED_RETRY_MS = 15 * 60_000;
 
 export function createSprutHubReader({
   env = process.env,
@@ -72,8 +80,12 @@ export function createSprutHubReader({
         } catch (error) {
           if (signal.aborted) return;
           // An interrupted wait carries the loss as its cause.
-          onConnection(false, publicError(error.cause ?? error));
-          await sleep(retryMs, null, { signal }).catch(() => {});
+          const failure = publicError(error.cause ?? error);
+          onConnection(false, failure);
+          const pauseMs = LOGIN_REFUSED.has(failure.code)
+            ? REFUSED_RETRY_MS
+            : retryMs;
+          await sleep(pauseMs, null, { signal }).catch(() => {});
           retryMs = Math.min(retryMs * 2, LAST_RETRY_MS);
         }
       }

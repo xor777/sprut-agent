@@ -229,16 +229,17 @@ export class TelegramApi {
     return payload.result;
   }
 
-  // Sends a new message, again if it got lost on the way or came too soon: one
-  // that comes twice is better than one that never does.
+  // Sends a new message, again if it got lost on the way, came too soon or met
+  // Telegram's own trouble: twice is better than never.
   async #send(method, params, options) {
     for (let left = SEND_TRIES - 1; ; left -= 1) {
       try {
         return await this.call(method, params, options);
       } catch (error) {
+        const mayPass =
+          ["network", "timeout"].includes(error.code) || error.status >= 500;
         const pause =
-          error.retryAfterSeconds ??
-          (error.code === "network" ? RESEND_AFTER_SEC : null);
+          error.retryAfterSeconds ?? (mayPass ? RESEND_AFTER_SEC : null);
         if (left === 0 || pause === null) throw error;
         await sleep(pause * 1000, null, { signal: options.signal });
       }

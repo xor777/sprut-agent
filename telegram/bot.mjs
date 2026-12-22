@@ -213,6 +213,8 @@ export class TelegramBotRunner {
   #abortController = null;
   #pollPromise = null;
   #chatQueues = new Map();
+  // The notifications of each chat, one after another, beside its messages.
+  #noticeQueues = new Map();
   // Questions waiting for the owner, by the one-time id in their buttons.
   #questions = new Map();
   #ownerAnswerTimeoutMs;
@@ -275,7 +277,9 @@ export class TelegramBotRunner {
       send: (text) => {
         // The id of a private chat is that of its owner.
         for (const chatId of this.#allowedUserIds) {
-          this.#track(this.#notify(chatId, text));
+          const previous = this.#noticeQueues.get(chatId) ?? Promise.resolve();
+          const run = previous.then(() => this.#notify(chatId, text));
+          this.#noticeQueues.set(chatId, this.#track(run));
         }
       },
     });
@@ -435,6 +439,7 @@ export class TelegramBotRunner {
       })
       .finally(() => this.#inFlight.delete(tracked));
     this.#inFlight.add(tracked);
+    return tracked;
   }
 
   // Shows sprut-agent's question with two buttons and resolves to the owner's

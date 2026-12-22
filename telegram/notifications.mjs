@@ -25,7 +25,6 @@ export class Notifications {
   #link = null;
   #outage = null;
   #isOutageTold = false;
-  #sentAt = new Map();
   #news = [];
   #count = 0;
   #known = new Map();
@@ -77,13 +76,11 @@ export class Notifications {
     };
   }
 
+  // The same thing twice in a row is noise; with anything in between, it has
+  // happened again.
   #pass(text) {
-    const now = this.#bot.now();
-    for (const [sent, at] of this.#sentAt) {
-      if (now - at >= SAME_TEXT_MS) this.#sentAt.delete(sent);
-    }
-    if (this.#sentAt.has(text)) return;
-    this.#sentAt.set(text, now);
+    const last = this.#news.at(-1);
+    if (last?.text === text && this.#bot.now() - last.at < SAME_TEXT_MS) return;
     this.#tell(text);
   }
 
@@ -103,13 +100,13 @@ export class Notifications {
     if (isUp) {
       clearTimeout(this.#outage);
       this.#outage = null;
-      if (this.#isOutageTold) this.#tell("Дом снова на связи.");
+      if (this.#isOutageTold) this.#tell("Связь с домом снова есть.");
       this.#isOutageTold = false;
     } else if (!NOT_SET_UP.has(error.code)) {
       this.#outage ??= setTimeout(() => {
         this.#isOutageTold = true;
         this.#tell(
-          "Дом уже 10 минут не на связи. Объявится, сразу скажу, а пока сообщений от него не будет.",
+          "Уже 10 минут не могу достучаться до дома. Сообщения оттуда пока не придут. Как получится, сразу скажу.",
         );
       }, this.#bot.outageAfterMs);
     }
