@@ -102,7 +102,7 @@ export function restoreItem(change, result, before) {
           status: "restored",
           sent: false,
           note: "already_restored",
-          ...notBack(result),
+          ...told(result),
         };
       }
       if (intentAt !== undefined) {
@@ -111,9 +111,7 @@ export function restoreItem(change, result, before) {
           status: "restored",
           sent,
           ...observed,
-          ...recreatedScenario(result),
-          ...recreatedDashboard(result),
-          ...recreatedCatalog(result),
+          ...told(result),
         };
       }
       if (
@@ -201,7 +199,7 @@ export function restoreItem(change, result, before) {
         sent,
         ...observed,
         ...publicCandidates(change),
-        ...(result.message ? { message: result.message } : {}),
+        ...told(result),
         next:
           (restoring && restoreResendNext(change, result)) ||
           result.next ||
@@ -297,7 +295,10 @@ export function restoreChangesResult(homeRef, results) {
     status:
       summary.restored === summary.total &&
       !results.some(
-        (result) => result.skipped_widgets || result.skipped_shortcuts,
+        (result) =>
+          result.skipped_widgets ||
+          result.skipped_shortcuts ||
+          result.settings_not_restored,
       )
         ? "ok"
         : "incomplete",
@@ -388,48 +389,33 @@ export function summaryValue(change) {
   };
 }
 
-// A deleted scenario comes back under a new number: the item names it and
-// what did not come back with it.
-function recreatedScenario(result) {
-  return {
-    ...(result.recreated ? { recreated: result.recreated } : {}),
-    ...(result.not_restored ? { not_restored: result.not_restored } : {}),
-  };
-}
+// What an undo says beyond its status: an item of a group undo keeps it as
+// the undo of that change alone gives it.
+const TOLD_FIELDS = new Set([
+  "recreated",
+  "recreated_device",
+  "recreated_dashboard_ref",
+  "recreated_column_ref",
+  "recreated_widget_ref",
+  "restored_catalog_ref",
+  "not_restored",
+  "settings_not_restored",
+  "skipped_widgets",
+  "skipped_shortcuts",
+  "dashboard_widgets",
+  "dashboard_widgets_unread",
+  "running_delay",
+  "lamp_group",
+  "warning",
+  "warnings",
+  "message",
+  "next",
+]);
 
-function recreatedDashboard(result) {
-  return {
-    ...(result.recreated_dashboard_ref
-      ? { recreated_dashboard_ref: result.recreated_dashboard_ref }
-      : {}),
-    ...(result.recreated_column_ref
-      ? { recreated_column_ref: result.recreated_column_ref }
-      : {}),
-    ...(result.recreated_widget_ref
-      ? { recreated_widget_ref: result.recreated_widget_ref }
-      : {}),
-    ...notBack(result),
-  };
-}
-
-// The parts of a deleted dashboard, and the shortcuts to it, that an undo did
-// not put back.
-function notBack({
-  skipped_widgets: widgets,
-  skipped_shortcuts: shortcuts,
-  message,
-}) {
-  return {
-    ...(widgets?.length > 0 ? { skipped_widgets: widgets } : {}),
-    ...(shortcuts ? { skipped_shortcuts: shortcuts } : {}),
-    ...(message ? { message } : {}),
-  };
-}
-
-function recreatedCatalog(result) {
-  return {
-    ...(result.restored_catalog_ref
-      ? { restored_catalog_ref: result.restored_catalog_ref }
-      : {}),
-  };
+function told(result) {
+  return Object.fromEntries(
+    Object.entries(result).filter(
+      ([field, value]) => TOLD_FIELDS.has(field) && value?.length !== 0,
+    ),
+  );
 }

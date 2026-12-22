@@ -872,6 +872,13 @@ export class AutomationService {
         target_ref: input.target_ref,
         native_write_sent: false,
         owned_change_created: false,
+        ...leftToDo({
+          kind: "logic_assignment",
+          status: "applied",
+          target_ref: input.target_ref,
+          reason: input.reason,
+          applied_snapshot: { logic: assigned },
+        }),
       };
     }
     const id = this.store.newId();
@@ -1320,6 +1327,11 @@ export class AutomationService {
     // Code or bridges not read are named with the result, not a stop.
     change.dependencies = undefined;
     change.unread = unreadDependencies(dependencies);
+    change.dashboard_widgets = await widgetsShowing(
+      this.client,
+      this.hubSerial,
+      change.created_id,
+    );
     await this.#persistNativeIntent(change, "restoring", "restore");
     return this.#deleteVirtualDevice(change, change.created_id, "applied");
   }
@@ -1626,29 +1638,40 @@ export class AutomationService {
     };
     if (change.recreated_id !== undefined) {
       let accessory = await this.client.getAccessoryOrNull(change.recreated_id);
-      if (accessory !== null && change.service_settings) {
-        const settings = change.service_settings;
-        const lost = settingsToRestore(settings, accessory);
-        if (!readOnly && lost.length > 0) {
-          await this.#writeServiceSettings(lost);
-          accessory =
-            (await this.client.getAccessoryOrNull(change.recreated_id)) ??
-            accessory;
-        }
-        change.settings_not_restored = settingsToRestore(
-          settings,
-          accessory,
-        ).map(({ what }) => what);
+      if (accessory === null) {
+        return this.#finishNative(change, "conflict", undefined, {
+          conflict_reason: "recreated_device_missing",
+          last_verification: freshVerification("recreated_device_missing"),
+        });
       }
-      return accessory === null
-        ? this.#finishNative(change, "conflict", undefined, {
-            conflict_reason: "recreated_device_missing",
-            last_verification: freshVerification("recreated_device_missing"),
-          })
-        : this.#finishNative(change, "restored", undefined, {
-            recreated_snapshot: virtualDeviceSnapshot(accessory),
-            last_verification: freshVerification("recreated_device_observed"),
-          });
+      // A record of an earlier version kept no settings.
+      const settings = change.service_settings ?? [];
+      let lost = settingsToRestore(settings, accessory);
+      const unfinished = readOnly && lost.length > 0;
+      if (!readOnly && lost.length > 0) {
+        await this.#writeServiceSettings(lost);
+        accessory =
+          (await this.client.getAccessoryOrNull(change.recreated_id)) ??
+          accessory;
+        lost = settingsToRestore(settings, accessory);
+      }
+      const names = lost.map(({ what }) => what);
+      if (change.service_settings) change.settings_not_restored = names;
+      const result = await this.#finishNative(
+        change,
+        unfinished ? "restoring" : "restored",
+        undefined,
+        {
+          recreated_snapshot: virtualDeviceSnapshot(accessory),
+          last_verification: freshVerification("recreated_device_observed"),
+        },
+      );
+      return unfinished
+        ? {
+            ...withRestoreAgainNext(result, change),
+            message: `The undo stopped part way: the device is back, but not yet its ${names.join(", ")}. next finishes it on the same device.`,
+          }
+        : result;
     }
     if (recreationSent(change)) {
       return this.#recordUnknownVirtualCreation(

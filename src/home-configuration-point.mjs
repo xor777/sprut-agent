@@ -1487,7 +1487,9 @@ function isAccessoryRemovedEvent(entry) {
     return (
       change.kind === "virtual_device_delete" ||
       (change.kind === "window_button" &&
-        change.button_kind === "physical_device_remove")
+        change.button_kind === "physical_device_remove" &&
+        // Pressed, but the device stayed: someone else removed it later.
+        change.observed_effect?.child_absent !== false)
     );
   }
   return (

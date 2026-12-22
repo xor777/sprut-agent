@@ -927,20 +927,19 @@ export const RUNNING_DELAY_NOTE =
 // switches later, or null when nothing in it waits.
 export function delayedTargets(data, homeRef) {
   const waiting = [];
+  const refs = [];
+  // A node is visited before the actions inside it.
   visitKnownBlockNodes(data, (node, kind, path) => {
     if (kind === "delay") waiting.push(`${path}.targets[`);
     if (node.then_delay > 0) waiting.push(`${path}.then[`);
     if (node.else_delay > 0) waiting.push(`${path}.else[`);
-  });
-  if (waiting.length === 0) return null;
-  const refs = [];
-  visitKnownBlockNodes(data, (node, kind, path) => {
     if (kind !== "service" || !waiting.some((start) => path.startsWith(start)))
       return;
     for (const { cId } of node.characteristics ?? []) {
       refs.push(bindingRefs(homeRef, node.aId, node.sId, cId).at(-1));
     }
   });
+  if (waiting.length === 0) return null;
   return [...new Set(refs.filter(Boolean))];
 }
 
