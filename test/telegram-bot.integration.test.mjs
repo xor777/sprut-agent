@@ -3203,10 +3203,31 @@ test("the model is told which rows to fix, and nothing goes to the chat", async 
     rows: [FLOOR_LAMP, { label: "Кондиционер", refs: [pointRef(19, 16)] }],
   });
   assert.equal(readings.success, true);
-  assert.match(
-    readings.contentItems[0].text,
-    /Без кнопок, только показания: «Кондиционер»/,
+  assert.match(readings.contentItems[0].text, /Без кнопок[^.]*: «Кондиционер»/);
+  bot.hub.state.accessories.find(({ id }) => id === 15).online = false;
+  const offline = await bot.show({ title: "Свет", rows: [CHANDELIER] });
+  assert.match(offline.contentItems[0].text, /Без кнопок[^.]*: «Люстра»/);
+});
+
+test("a step pressed right after a scenario counts from what the scenario set", async (t) => {
+  const bot = await startRemoteBot(t);
+  const scenario = bot.hub.state.scenarios.find(({ index }) => index === "11");
+  const data = JSON.parse(scenario.data);
+  const chandelier = data.targets.find(({ aId }) => aId === 15);
+  chandelier.characteristics = [
+    { type: "set", cId: 15, hc: "Brightness", value: "30" },
+  ];
+  scenario.data = JSON.stringify({ ...data, targets: [chandelier] });
+  await bot.show({
+    title: "Свет",
+    rows: [CHANDELIER, { label: "Кино", refs: [`${HOME_REF}/scenario/11`] }],
+  });
+  const plus = bot.button("+", 0);
+  await Promise.all(
+    [plus, bot.button("Кино"), plus].map((data) => bot.press(1001, data)),
   );
+  await waitFor(() => bot.lines()[1] === "Люстра, яркость 40 %");
+  assert.equal(bot.point(15, 15).control.value.intValue, 40);
 });
 
 test("presses, turns and questions do not wait for each other", async (t) => {
