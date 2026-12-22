@@ -2039,3 +2039,45 @@ test("the undo of a LOGIC deleted while off says its devices can be assigned onl
   assert.match(undone.message ?? "", /scenario_active/);
   assert.equal(undone.next, undefined, "it was off before too");
 });
+
+test("what a switch dropped is what the scenario held at that write: later edits of it and later reads change nothing", async (t) => {
+  const { hub, client, stateDirectory } = await setup(t);
+  const plain = scenarioOf(hub, BLOCK).data;
+  const read = ({ change_ref }) =>
+    call(client, "get_native_change", { change_ref });
+  const switched = async (value) => {
+    const prepared = await prepareOn(
+      client,
+      "scenario_active",
+      scenarioRef(BLOCK),
+      { value },
+    );
+    return apply(client, prepared);
+  };
+
+  addRepeat(hub);
+  const off = await switched(false);
+  assert.ok(off.running_delay?.targets.length > 0);
+  scenarioOf(hub, BLOCK).data = plain;
+  for (let time = 0; time < 2; time += 1) {
+    assert.deepEqual((await read(off)).running_delay, off.running_delay);
+  }
+
+  const on = await switched(true);
+  const undo = { change_refs: [on.change_ref] };
+  const undone = await call(client, "restore_native_change", undo);
+  assert.equal(undone.results[0].status, "restored");
+  assert.equal(undone.results[0].running_delay, undefined);
+  addRepeat(hub);
+  assert.equal((await read(on)).running_delay, undefined);
+  const again = await call(client, "restore_native_change", undo);
+  assert.equal(again.results[0].note, "already_restored");
+  assert.equal(again.results[0].running_delay, undefined);
+
+  // Turned off by an earlier version, which kept no delays.
+  await editJournal(stateDirectory, off, (stored) => {
+    delete stored.scenario_type;
+    delete stored.delayed_targets;
+  });
+  assert.equal((await read(off)).running_delay, undefined);
+});

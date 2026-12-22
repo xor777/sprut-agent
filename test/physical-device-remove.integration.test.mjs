@@ -2045,12 +2045,11 @@ test("every card found for a removed device stays known until each is read gone"
 
 // SprutHub took the press; what of the device stayed is put back right after.
 async function pressRemoveThatLeaves(t, { window: windowStays, childError }) {
-  let pressed = false;
+  const controller = { unread: false };
   const { hub, client } = await setup(t, {
     onRequest: ({ method }) => {
-      if (!pressed || !childError || !method.startsWith("extensionChild.")) {
-        return;
-      }
+      if (childError && method === "window.update") controller.unread = true;
+      if (!controller.unread || !method.startsWith("extensionChild.")) return;
       hub.refuseNext(method, { code: -32603, message: "Temporary failure" });
     },
   });
@@ -2068,14 +2067,29 @@ async function pressRemoveThatLeaves(t, { window: windowStays, childError }) {
   });
   const change = { change_ref: prepared.change_ref };
   await callOk(client, "apply_native_change", change);
-  pressed = true;
   if (!childError)
     zigbee.children.push({ id: ZIGBEE_CLEAN_ID, name: "Розетка" });
   if (windowStays) {
     hub.state.removedWindows.delete(ZIGBEE_CLEAN_WINDOW);
     hub.state.windows[ZIGBEE_CLEAN_WINDOW] = window;
   }
-  return { hub, client, change, point };
+  // The card deleted by hand, and what a comparison with the point says of it.
+  const deleteCard = () => {
+    hub.state.accessories = hub.state.accessories.filter(
+      ({ id }) => id !== ZIGBEE_CLEAN_ACC,
+    );
+  };
+  const attribution = async () => {
+    const { comparison } = await callOk(client, "configuration_point", {
+      point_ref: point.point_ref,
+      compare: true,
+    });
+    const [removed] = comparison.accessories.removed;
+    assert.equal(removed.ref, accessoryRef(ZIGBEE_CLEAN_ACC));
+    assert.equal(comparison.attribution_summary[removed.attribution], 1);
+    return removed.attribution;
+  };
+  return { client, change, controller, deleteCard, attribution };
 }
 
 for (const [what, options, childAbsent, status] of [
@@ -2101,19 +2115,28 @@ for (const [what, options, childAbsent, status] of [
 }
 
 test("a device deleted by hand after a Remove that did not work is not attributed to the agent", async (t) => {
-  const { hub, client, change, point } = await pressRemoveThatLeaves(t, {
-    window: true,
-  });
+  const { client, change, controller, deleteCard, attribution } =
+    await pressRemoveThatLeaves(t, { window: true });
   const read = await callOk(client, "get_native_change", change);
   assert.equal(read.status, "failed");
-  hub.state.accessories = hub.state.accessories.filter(
-    ({ id }) => id !== ZIGBEE_CLEAN_ACC,
-  );
-  const { comparison } = await callOk(client, "configuration_point", {
-    point_ref: point.point_ref,
-    compare: true,
-  });
-  const [removed] = comparison.accessories.removed;
-  assert.equal(removed.ref, accessoryRef(ZIGBEE_CLEAN_ACC));
-  assert.equal(removed.attribution, "manual_or_external");
+  deleteCard();
+  assert.equal(await attribution(), "manual_or_external");
+  // A later read that fails proves nothing new.
+  controller.unread = true;
+  await callOk(client, "get_native_change", change);
+  assert.equal(await attribution(), "manual_or_external");
+});
+
+test("a device gone after a Remove whose controller was never read is not known to be the agent's doing until it is read", async (t) => {
+  const { client, change, controller, deleteCard, attribution } =
+    await pressRemoveThatLeaves(t, { childError: true });
+  deleteCard();
+  assert.equal(await attribution(), "unavailable");
+  controller.unread = false;
+  const read = await callOk(client, "get_native_change", change);
+  assert.equal(read.observed_effect.child_absent, true);
+  assert.equal(await attribution(), "agent");
+  controller.unread = true;
+  await callOk(client, "get_native_change", change);
+  assert.equal(await attribution(), "agent");
 });

@@ -1553,6 +1553,14 @@ test("reading an undo that stopped before the settings does not close it: the ne
     const unfinished = await call(client, "get_native_change", change);
     assert.notEqual(unfinished.status, "restored");
     assert.match(unfinished.message ?? "", /tile size/);
+    assert.equal(unfinished.restore_supported, true);
+    const { changes } = await call(client, "get_native_change", {
+      entity_ref: accessoryRef(GUEST_MODE),
+    });
+    const line = changes.find(
+      ({ change_ref: ref }) => ref === applied.change_ref,
+    );
+    assert.equal(line.restore_supported, true);
     assert.deepEqual(unfinished.next, {
       tool: "restore_native_change",
       arguments: change,
@@ -1589,4 +1597,36 @@ test("undo of a creation names the dashboard widget left without the device, wit
     assert.deepEqual(undone.dashboard_widgets, [widget]);
   }
   assert.equal(hub.state.dashboards.at(-1).columns[0].widgets.length, 1);
+});
+
+test("an undo of a creation that did not delete the device, or may not have, does not call its widget empty", async (t) => {
+  const { hub, client } = await setup(t);
+  const device = await createDevice(client, {
+    name: "Режим гостей 2",
+    type: "Switch",
+  });
+  const widget = await widgetOf(hub, client, device.device.service_ref);
+  const change = { change_ref: device.change_ref };
+  const assertNotCalledEmpty = (answer, status) => {
+    assert.equal(answer.status, status);
+    assert.equal(answer.dashboard_widgets, undefined);
+    assert.doesNotMatch(answer.limitations.join(" "), /dashboard_widgets/);
+  };
+
+  hub.refuseNext("accessory.delete", { code: -32603, message: "Refused" });
+  await refused(client, "restore_native_change", change);
+  assertNotCalledEmpty(
+    await call(client, "get_native_change", change),
+    "applied",
+  );
+
+  hub.loseNext("accessory.delete");
+  assertNotCalledEmpty(
+    await call(client, "restore_native_change", change),
+    "uncertain",
+  );
+
+  const undone = await call(client, "restore_native_change", change);
+  assert.equal(undone.status, "restored");
+  assert.deepEqual(undone.dashboard_widgets, [widget]);
 });
