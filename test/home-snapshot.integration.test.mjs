@@ -212,6 +212,20 @@ async function filesUnder(directory) {
   return files;
 }
 
+// What a whole-home point leaves out, so that no difference in it does not
+// read as nothing changed at home.
+const NOT_IN_A_POINT = [
+  "dashboards",
+  "logic_assignments",
+  "logic_options",
+  "notifications",
+  "tile_size_and_order",
+  "catalog_templates",
+  "service_bridge_exports",
+  "virtual_links",
+  "device_window_options",
+];
+
 test("scope=home saves a compact secret-free whole-home point with note, 0600 permissions, list filtering, pagination, and note on selected_entities", async (t) => {
   const { hub, client, stateDirectory } = await setup(t);
 
@@ -241,13 +255,9 @@ test("scope=home saves a compact secret-free whole-home point with note, 0600 pe
     climate_setpoints: 3,
   });
   assert.deepEqual(saved.not_captured, []);
-  assert.deepEqual(saved.excluded_categories, [
-    "device_window_options",
-    "logic_options",
-    "virtual_links",
-    "ephemeral_states",
-    "redacted_secrets",
-  ]);
+  for (const category of NOT_IN_A_POINT) {
+    assert.ok(saved.excluded_categories.includes(category), category);
+  }
   assert.deepEqual(saved.next, {
     tool: "configuration_point",
     arguments: { point_ref: saved.point_ref },
@@ -1656,4 +1666,39 @@ test("selected_entities missing logic and window refs destroyed by scenario_dele
     bridgeWinDiff.matching_agent_changes[0].change_ref,
     deletedVirtual.change_ref,
   );
+});
+
+test("a comparison without differences names what it did not compare, also for a point saved by an earlier version", async (t) => {
+  const { hub, client, stateDirectory } = await setup(t);
+  const saved = await callOk(client, "configuration_point", { scope: "home" });
+  // Changed at home, but not kept in a point.
+  hub.state.logics[0].active = !hub.state.logics[0].active;
+  const compare = async () =>
+    (
+      await callOk(client, "configuration_point", {
+        point_ref: saved.point_ref,
+        compare: true,
+      })
+    ).comparison;
+  const comparison = await compare();
+  assert.equal(comparison.has_changes, false);
+  assert.match(comparison.not_the_whole_home, /excluded_categories/);
+  const names = Object.keys(comparison);
+  assert.equal(
+    names.indexOf("excluded_categories"),
+    names.indexOf("has_changes") + 1,
+  );
+  for (const category of NOT_IN_A_POINT) {
+    assert.ok(comparison.excluded_categories.includes(category), category);
+  }
+
+  const [file] = (await filesUnder(stateDirectory)).filter((name) =>
+    name.endsWith(".json"),
+  );
+  const stored = JSON.parse(await readFile(file, "utf8"));
+  stored.excluded_categories = ["device_window_options", "logic_options"];
+  await writeFile(file, JSON.stringify(stored));
+  const old = await compare();
+  assert.equal(old.has_changes, false);
+  assert.ok(old.excluded_categories.includes("dashboards"));
 });

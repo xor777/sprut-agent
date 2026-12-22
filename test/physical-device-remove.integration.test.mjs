@@ -1884,3 +1884,28 @@ test("a removed device whose card the hub did not name is not called gone until 
   assert.equal(gone.verification.result, "device_removal_observed");
   assert.equal(gone.message, undefined);
 });
+
+test("a comparison with the home point attributes a device gone after the agent's Remove to that change", async (t) => {
+  const { hub, client } = await setup(t);
+  const point = await callOk(client, "configuration_point", { scope: "home" });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  const prep = await callOk(client, "prepare_native_change", {
+    operation: "window_button",
+    target_ref: windowRef(ZIGBEE_CLEAN_WINDOW),
+    option_key: "Remove",
+    reason: "Удалить розетку у стола",
+  });
+  await callOk(client, "apply_native_change", { change_ref: prep.change_ref });
+  // Its card goes too.
+  hub.state.accessories = hub.state.accessories.filter(
+    ({ id }) => id !== ZIGBEE_CLEAN_ACC,
+  );
+  const { comparison } = await callOk(client, "configuration_point", {
+    point_ref: point.point_ref,
+    compare: true,
+  });
+  const [removed] = comparison.accessories.removed;
+  assert.equal(removed.ref, accessoryRef(ZIGBEE_CLEAN_ACC));
+  assert.equal(removed.attribution, "agent");
+  assert.equal(removed.matching_agent_changes[0].change_ref, prep.change_ref);
+});
