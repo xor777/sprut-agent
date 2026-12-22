@@ -1632,6 +1632,12 @@ test("observeWindowButtonEffect reports device_still_present, device_removal_par
   ]);
   assert.equal(readPartial.verification.fresh, true);
   assert.equal(readPartial.verification.result, "device_removal_partial");
+  // The controller still has it: its card is not to be deleted yet.
+  assert.match(readPartial.message, /still in its controller/);
+  assert.deepEqual(readPartial.next, {
+    tool: "get_native_change",
+    arguments: { change_ref: prepLost.change_ref },
+  });
 
   // 4. The card deleted as well -> device_removal_observed.
   await callOk(client, "apply_native_change", {
@@ -1883,4 +1889,129 @@ test("a removed device whose card the hub did not name is not called gone until 
   assert.deepEqual(gone.observed_effect.accessories_absent, [card]);
   assert.equal(gone.verification.result, "device_removal_observed");
   assert.equal(gone.message, undefined);
+});
+
+// The review's case: the lamp came back to ZigBee while its list left it out.
+test("a device its controller still has keeps its card when the list leaves it out", async (t) => {
+  const { hub, client } = await setup(t);
+  const zigbee = hub.state.extensions.find(
+    ({ extensionKey }) => extensionKey === ZIGBEE_EXT_KEY,
+  );
+  const { unlistedChildren } = hub.state.faults;
+  const removal = await callOk(client, "prepare_native_change", {
+    operation: "window_button",
+    target_ref: windowRef(ZIGBEE_CLEAN_WINDOW),
+    option_key: "Remove",
+    reason: "Удалить розетку у стола",
+  });
+  const change = { change_ref: removal.change_ref };
+  const removed = await callOk(client, "apply_native_change", change);
+  const deletion = await callOk(
+    client,
+    removed.next.tool,
+    removed.next.arguments,
+  );
+  const refusal = async () => {
+    const answer = await callError(client, "apply_native_change", {
+      change_ref: deletion.change_ref,
+    });
+    return answer.error.code;
+  };
+  const others = [ZIGBEE_BUSY_ID, ZIGBEE_COORD_ID];
+
+  // The list is not whole: whether the device is in it is not known.
+  unlistedChildren.add(ZIGBEE_BUSY_ID);
+  assert.equal(await refusal(), "device_absence_unconfirmed");
+  for (const { id } of zigbee.children) unlistedChildren.add(id);
+  for (const id of others) unlistedChildren.add(id);
+  assert.equal(await refusal(), "device_absence_unconfirmed");
+
+  // The device is back, and only extensionChild.get tells.
+  zigbee.children.push({ id: ZIGBEE_CLEAN_ID, name: "Розетка", online: false });
+  unlistedChildren.add(ZIGBEE_CLEAN_ID);
+  assert.equal(await refusal(), "device_in_controller");
+  const back = await callOk(client, "get_native_change", change);
+  assert.equal(back.observed_effect.child_absent, false);
+  assert.match(back.message, /still in its controller/);
+  assert.equal(back.next.tool, "get_native_change");
+  unlistedChildren.clear();
+  unlistedChildren.add(ZIGBEE_CLEAN_ID);
+  assert.equal(await refusal(), "device_in_controller");
+  assert.deepEqual(
+    hub.writes().map(({ method }) => method),
+    ["window.update"],
+  );
+});
+
+test("every card found for a removed device stays known until each is read gone", async (t) => {
+  const SECOND_CARD = 4300;
+  let unread = null;
+  const { hub, client } = await setup(t, {
+    onRequest: ({ method, params }) => {
+      if (method !== "accessory.get" || params.accessory.get.id !== unread) {
+        return;
+      }
+      hub.refuseNext(method, { code: -32603, message: "Temporary failure" });
+    },
+  });
+  const first = hub.state.accessories.find(({ id }) => id === ZIGBEE_CLEAN_ACC);
+  const second = { ...structuredClone(first), id: SECOND_CARD };
+  hub.state.accessories.push(second);
+  delete hub.state.windows[ZIGBEE_CLEAN_WINDOW].options.find(
+    ({ key }) => key === "AccessoriesList",
+  ).validValues;
+  const prepareRemoval = () =>
+    callOk(client, "prepare_native_change", {
+      operation: "window_button",
+      target_ref: windowRef(ZIGBEE_CLEAN_WINDOW),
+      option_key: "Remove",
+      reason: "Удалить розетку у стола",
+    });
+  const change = { change_ref: (await prepareRemoval()).change_ref };
+  const unsent = { change_ref: (await prepareRemoval()).change_ref };
+  const read = (reference) => callOk(client, "get_native_change", reference);
+  const deleteCard = async (id) => {
+    const deletion = await callOk(client, "prepare_native_change", {
+      operation: "virtual_device_delete",
+      target_ref: accessoryRef(id),
+      reason: "Удалить розетку у стола",
+    });
+    const { status } = await callOk(client, "apply_native_change", {
+      change_ref: deletion.change_ref,
+    });
+    assert.equal(status, "applied");
+  };
+
+  // Right after Remove a card may still count as online: it is not found yet,
+  // and that says nothing of the other one.
+  const removed = await callOk(client, "apply_native_change", change);
+  assert.equal(removed.observed_effect.accessories_remaining.length, 2);
+  first.online = true;
+  second.online = true;
+  const other = await read(unsent);
+  assert.equal(other.status, "prepared");
+  assert.equal(other.observed_effect.cards_known, false);
+  assert.equal(other.verification.result, "device_removed_cards_unknown");
+  first.online = false;
+  second.online = false;
+
+  unread = ZIGBEE_CLEAN_ACC;
+  const partly = await read(change);
+  assert.equal(partly.verification.result, "readback_incomplete");
+  unread = null;
+  await deleteCard(SECOND_CARD);
+  for (const reference of [change, unsent]) {
+    const left = await read(reference);
+    assert.equal(left.verification.result, "device_removal_partial");
+    assert.deepEqual(left.observed_effect.accessories_remaining, [
+      accessoryRef(ZIGBEE_CLEAN_ACC),
+    ]);
+  }
+  await deleteCard(ZIGBEE_CLEAN_ACC);
+  const gone = await read(change);
+  assert.equal(gone.verification.result, "device_removal_observed");
+  assert.deepEqual(gone.observed_effect.accessories_absent.toSorted(), [
+    accessoryRef(ZIGBEE_CLEAN_ACC),
+    accessoryRef(SECOND_CARD),
+  ]);
 });

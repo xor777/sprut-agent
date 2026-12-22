@@ -266,7 +266,10 @@ export const METHOD_EVIDENCE = {
     OBSERVED,
     "2026-09-17-extension-child-empty-list; a bridge's children, one per exportable accessory with its id, main or notConnected, also of a bridge that does not run (2026-10-13-wave4-contracts 3.2)",
   ],
-  "extensionChild.get": [OBSERVED, "2026-09-16-extension-child-read"],
+  "extensionChild.get": [
+    OBSERVED,
+    "2026-09-16-extension-child-read; a device its controller does not have is refused as not found (2026-12-22-device-card-delete D6)",
+  ],
   "file.backups": [
     OBSERVED,
     "2026-11-25-backup-and-window-buttons B4: {loc: 'LOC_TMP', path, scope: 'tmp'} and pushed event.file {success, loc, path, length, scope} without an external SD card",
@@ -1381,6 +1384,9 @@ export async function startSimulatedHub(
     stuckActuators: new Set(
       (faults.stuckActuators ?? []).map(({ aId }) => aId),
     ),
+    // Ids extensionChild.list leaves out while childCount and
+    // extensionChild.get still have them: a list not whole, not seen on a hub.
+    unlistedChildren: new Set(),
   };
   state.faultEvents = [];
   // Characteristics the owner changed by hand (changeByHand), with the time.
@@ -2709,16 +2715,18 @@ const HANDLERS = {
   // An empty list is left out of the answer, as the hub does
   // (2026-09-17-extension-child-empty-list).
   "extensionChild.list": (state, { extensionKey }) => {
-    const children = extensionChildren(state, extensionKey).map((child) => {
-      if (isJoining(state, child)) return child;
-      const { description: _d, status: _s, ...summary } = child;
-      return summary;
-    });
+    const children = extensionChildren(state, extensionKey)
+      .filter(({ id }) => !state.faults.unlistedChildren.has(id))
+      .map((child) => {
+        if (isJoining(state, child)) return child;
+        const { description: _d, status: _s, ...summary } = child;
+        return summary;
+      });
     return children.length === 0 ? {} : { children };
   },
   "extensionChild.get": (state, { extensionKey, id }) =>
     extensionChildren(state, extensionKey).find((child) => child.id === id) ??
-    null,
+    missingRead(state, `Child ${id}`),
   // Observed for ZigBee's main ACTION_DISCOVERY only (P1-P5). A missing
   // extension or action, an extension that does not run and other action
   // types were not sent to a hub: the simulator refuses them.
