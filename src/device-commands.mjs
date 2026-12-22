@@ -274,11 +274,14 @@ export function deviceCommandsNext(homeRef, commands, reason) {
   };
 }
 
-export function resendDeviceCommandNext(homeRef, command, reason) {
-  const { target_ref, value } = command;
+export function resendDeviceCommandsNext(homeRef, commands, reason) {
   return deviceCommandsNext(
     homeRef,
-    [{ target_ref, value, resend_unconfirmed: true }],
+    commands.map(({ target_ref, value }) => ({
+      target_ref,
+      value,
+      resend_unconfirmed: true,
+    })),
     reason,
   );
 }

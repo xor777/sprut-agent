@@ -178,11 +178,21 @@ export function isWrittenToLamps({ lamps, contract }) {
   return Boolean(lamps) && contract.type === "On";
 }
 
+// The hub passes a value written to a group on to its lamps after its reply.
+export function isPassedOnByHub(change) {
+  return (
+    change.lamps !== undefined &&
+    (!isWrittenToLamps(change) || change.group_behind === true)
+  );
+}
+
 // What a command to a lamp group comes to by the lamps recorded for it, each
 // with what it showed before the call (before) and shows now. Only the lamps
 // it had to change tell whether it is in effect: value is then the one asked
 // for, and the one before once none of them shows it. unconfirmed: the lamps
-// not known to have the command or, for its undo, not known to be back.
+// not known to have the command or, for its undo, not known to be back. For
+// undo a lamp not read may still have the command: writing back an on/off it
+// has already changes nothing.
 export function lampGroupState(change, lamps, shown, isUndo = false) {
   const { type } = change.contract;
   const requested = change.requested_value;
@@ -193,8 +203,9 @@ export function lampGroupState(change, lamps, shown, isUndo = false) {
     ? moved.filter(({ offline, value, before }) => offline || value !== before)
     : lamps.filter(({ offline, value }) => offline || !has(value));
   let value = shown;
-  if (lamps.length === 0 || judged.some((lamp) => has(lamp.value)))
-    value = requested;
+  const mayHave = (lamp) =>
+    has(lamp.value) || (isUndo && lamp.value === undefined);
+  if (lamps.length === 0 || judged.some(mayHave)) value = requested;
   else if (
     type === "On" &&
     judged.every((lamp) => lamp.value === !requested.value)
@@ -205,7 +216,7 @@ export function lampGroupState(change, lamps, shown, isUndo = false) {
     value,
     lamps,
     toRestore: moved.filter(
-      (lamp) => has(lamp.value) && lamp.before !== undefined,
+      (lamp) => mayHave(lamp) && lamp.before !== undefined,
     ),
     lamp_group: {
       lamps: lamps.length,

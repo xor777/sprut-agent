@@ -7,7 +7,7 @@ import {
   dashboardSummaryValue,
   isDashboardChangeKind,
 } from "./dashboard-changes.mjs";
-import { resendDeviceCommandNext } from "./device-commands.mjs";
+import { resendDeviceCommandsNext } from "./device-commands.mjs";
 import {
   changeOperation,
   LIGHT_GROUP_MEMBERS,
@@ -226,9 +226,9 @@ export function restoreResendNext(change, result) {
   ) {
     return undefined;
   }
-  return resendDeviceCommandNext(
+  return resendDeviceCommandsNext(
     change.home_ref,
-    { target_ref: change.target_ref, value: change.baseline_value.value },
+    [{ target_ref: change.target_ref, value: change.baseline_value.value }],
     `Undo: ${change.reason}`,
   );
 }

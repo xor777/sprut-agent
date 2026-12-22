@@ -142,7 +142,7 @@ import {
   latestSentValueCommand,
   mapWithConcurrency,
   parseDeviceCommandTargets,
-  resendDeviceCommandNext,
+  resendDeviceCommandsNext,
 } from "./device-commands.mjs";
 import { codeLineDiff, refuseHubCode } from "./hub-code.mjs";
 import {
@@ -152,6 +152,7 @@ import {
   foreignDifferences,
   incomingLinks,
   isHomeRef,
+  isPassedOnByHub,
   isWrittenToLamps,
   LAMP_GROUP_TYPES,
   LIGHT_GROUP_MEMBERS,
@@ -3226,6 +3227,9 @@ export class AutomationService {
       [...lampWrites, ...items.filter((item) => !isGroup(item))],
       run,
     );
+    if (groups.some(({ sent }) => sent && isPassedOnByHub(sent.change))) {
+      await sleep(GROUP_PASS_MS);
+    }
     for (const item of [...passedOn, ...groups]) {
       if (!item.sent) continue;
       const { aId } = item.draft.fields.target;
@@ -3300,10 +3304,14 @@ export class AutomationService {
         const { ref, name, value } = groupLamp(this.hubSerial, read, lamp);
         return { ref, name, before: value };
       });
-      // Judged as every later read of it is.
+      // Judged as every later read of it is; a lamp not read is not known to
+      // be as asked.
       const { value } = lampGroupState(
         { contract: draft.contract, requested_value: requested },
-        draft.fields.lamps.map((lamp) => ({ ...lamp, value: lamp.before })),
+        draft.fields.lamps.map((lamp) => ({
+          ...lamp,
+          value: lamp.before ?? !requested.value,
+        })),
         draft.value,
       );
       // With its lamps all as asked already, or a group inside that shows so,
@@ -3518,7 +3526,17 @@ export class AutomationService {
             change_ref: earlier.result.change_ref,
             restore_supported: earlier.result.restore_supported === true,
             reason: "earlier_command_unresolved",
-            next: resendDeviceCommandNext(homeRef, command, reason),
+            // For a group, to the lamps it is for in this call.
+            next: resendDeviceCommandsNext(
+              homeRef,
+              isWrittenToLamps({ ...draft.fields, contract: draft.contract })
+                ? draft.fields.lamps.map(({ ref }) => ({
+                    target_ref: ref,
+                    value: command.value,
+                  }))
+                : [command],
+              reason,
+            ),
           },
         };
       }
@@ -3665,6 +3683,7 @@ export class AutomationService {
     const {
       value: current,
       contract,
+      accessory,
       lamps = [],
     } = currentState ??
     (await this.#readNativeValueState(change, {
@@ -3693,10 +3712,19 @@ export class AutomationService {
     const ownerConflict = await this.#finishValueOwnerConflict(change, current);
     if (ownerConflict) return ownerConflict;
 
-    const acknowledged = await this.#writeRecordedValue(change, current);
-    if (change.lamps !== undefined && !isWrittenToLamps(change)) {
-      await sleep(GROUP_PASS_MS);
+    if (accessory && change.lamps === undefined) {
+      // The hub did not tell the device when this was prepared.
+      const { target, requested_value: requested } = change;
+      const draft = { fields: { target }, contract, value: current, requested };
+      await this.#findLampsOfGroups(
+        [{ draft }],
+        new Map([[target.aId, { accessory }]]),
+        new Map(),
+      );
+      Object.assign(change, draft.fields, { baseline_value: draft.value });
     }
+    const acknowledged = await this.#writeRecordedValue(change, current);
+    if (isPassedOnByHub(change)) await sleep(GROUP_PASS_MS);
     return this.#reconcileValueAfterWrite(change, "apply", acknowledged);
   }
 
@@ -7048,6 +7076,7 @@ export class AutomationService {
     } = currentState ??
     (await this.#readNativeValueState(change, {
       requireWrite: true,
+      isUndo: true,
     }));
     const restoration = nativeValueRestoration({ ...change, contract });
     if (!restoration.supported) {
