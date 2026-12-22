@@ -2752,10 +2752,11 @@ const FLOOR_LAMP = {
 
 // The bot of startOwnerQuestionBot whose Codex runs the real sprut-agent
 // server against the simulated home.
-async function startRemoteBot(t, { faults, ...options } = {}) {
-  const hub = await startSimulatedHub(await loadHomeFixture("apartment"), {
-    faults,
-  });
+async function startRemoteBot(
+  t,
+  { faults, home = "apartment", ...options } = {},
+) {
+  const hub = await startSimulatedHub(await loadHomeFixture(home), { faults });
   // A test may have closed it already.
   t.after(() => hub.close().catch(() => {}));
   const bot = await startOwnerQuestionBot(t, {
@@ -3041,6 +3042,27 @@ test("an unconfirmed command is told whatever is pressed after it, and never sho
   await pressed;
   await waitFor(() => bot.lines().some((line) => /не ответил/.test(line)));
   assert.equal(bot.lines()[4], "Вкл|−|+");
+});
+
+test("lamps of a group that did not take the press are named, though the group shows it", async (t) => {
+  // «Лампа люстры 3» is offline in this home.
+  const bot = await startRemoteBot(t, { home: "kitchen-chandelier" });
+  await bot.show({
+    title: "Кухня",
+    rows: [{ label: "Люстра", refs: [pointRef(44, 15), pointRef(44, 16)] }],
+  });
+  const noLink = /Лампа люстры 3: нет связи/;
+  const wasOn = bot.lines()[2].startsWith("Вкл");
+  const [now, next] = wasOn ? ["Вкл", "Выкл"] : ["Выкл", "Вкл"];
+  const answer = await bot.press(1001, bot.button(now));
+  assert.match(answer, noLink);
+  await waitFor(() => bot.lines().some((line) => noLink.test(line)));
+  assert.equal(bot.lines()[2], `${next}|−|+`);
+
+  // Back online, there is nothing left to tell.
+  bot.hub.state.accessories.find(({ id }) => id === 43).online = true;
+  assert.equal(await bot.press(1001, bot.button(next)), undefined);
+  await waitFor(() => !bot.lines().some((line) => noLink.test(line)));
 });
 
 test("a command that did not get through is told, and the remote shows what is, not what was wished", async (t) => {

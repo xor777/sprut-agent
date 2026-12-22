@@ -28,6 +28,8 @@ const projectRoot = path.resolve(
 const homeRef = "spruthub://hub/sim-apartment-01";
 const lampOn = (aId) =>
   `${homeRef}/accessory/${aId}/service/13/characteristic/${LAMP_CHARACTERISTICS.On}`;
+const lampLevel = (aId) =>
+  `${homeRef}/accessory/${aId}/service/13/characteristic/${LAMP_CHARACTERISTICS.Brightness}`;
 const groupOf = (type) =>
   `${homeRef}/accessory/${GROUP.aId}/service/${GROUP.sId}/characteristic/${GROUP_CHARACTERISTICS[type]}`;
 const GROUP_ON = groupOf("On");
@@ -97,6 +99,9 @@ function send(client, commands) {
   });
 }
 
+const undo = (client, { group_ref: change_ref }) =>
+  call(client, "restore_native_change", { change_ref });
+
 async function change(client, args) {
   const prepared = await call(client, "prepare_native_change", {
     reason: "Просьба владельца",
@@ -118,6 +123,21 @@ function shown(hub, aId, cId) {
 
 const lampsOn = (hub, lamps = LAMPS) =>
   lamps.map((aId) => shown(hub, aId, LAMP_CHARACTERISTICS.On));
+
+// The owner's hand on a lamp; linked: false leaves the group showing what it
+// did.
+function setLamp(hub, aId, on, { linked = true } = {}) {
+  const target = { aId, sId: 13, cId: LAMP_CHARACTERISTICS.On };
+  if (linked) hub.changeByHand({ ...target, value: { boolValue: on } });
+  else {
+    hub.state.accessories
+      .find(({ id }) => id === aId)
+      .services.find(({ sId }) => sId === 13)
+      .characteristics.find(({ cId }) => cId === target.cId).control.value = {
+      boolValue: on,
+    };
+  }
+}
 
 function valueWrites(hub) {
   return hub.requests
@@ -193,15 +213,253 @@ test("a lamp that missed the group's command gets it directly, and undo is compl
   assert.deepEqual(lampsOn(hub), [false, false, false]);
 });
 
-test("a lamp given its own command in the call is left to it", async (t) => {
+// Whatever the group and the lamps showed, and in whatever order the call
+// names them: the group is switched, the named lamp ends as asked, every item
+// says so, and undo puts each lamp back.
+for (const [name, state, commands, expected, before] of [
+  [
+    "a lamp left out of «включи люстру»",
+    { group: false },
+    [
+      [lampOn(42), false],
+      [GROUP_ON, true],
+    ],
+    [true, false, true],
+  ],
+  [
+    "a lamp left out while the group already shows on",
+    { group: true, on: [42] },
+    [
+      [GROUP_ON, true],
+      [lampOn(42), false],
+    ],
+    [true, false, true],
+  ],
+  [
+    "a lamp named beside its group",
+    { group: false },
+    [
+      [GROUP_ON, true],
+      [lampOn(42), true],
+    ],
+    [true, true, true],
+  ],
+  [
+    "a lamp that was on before both",
+    { group: false, on: [42] },
+    [
+      [GROUP_ON, true],
+      [lampOn(42), true],
+    ],
+    [true, true, true],
+    // The group goes back to off, its named lamp to on.
+    [false, true, false],
+  ],
+  [
+    "a lamp left on by «выключи люстру»",
+    { group: true, on: LAMPS },
+    [
+      [lampOn(41), true],
+      [GROUP_ON, false],
+    ],
+    [true, false, false],
+  ],
+  [
+    "every lamp with its own command",
+    { group: false },
+    [[GROUP_ON, true], ...LAMPS.map((aId) => [lampOn(aId), aId === 43])],
+    [false, false, true],
+  ],
+]) {
+  test(`${name}: done as asked, told so, and undone`, async (t) => {
+    const { hub, client } = await setup(t, chandelier(state));
+    const initial = lampsOn(hub);
+    const sent = await send(client, commands);
+    assert.deepEqual(lampsOn(hub), expected);
+    assert.equal(sent.status, "ok", JSON.stringify(sent));
+
+    const restored = await undo(client, sent);
+    assert.deepEqual(lampsOn(hub), before ?? initial);
+    assert.equal(restored.status, "ok", JSON.stringify(restored));
+  });
+}
+
+test("a level above 0 beside «выключи люстру» does not leave its lamp on", async (t) => {
+  for (const on of [[], [42]]) {
+    const { hub, client } = await setup(t, chandelier({ group: false, on }), {
+      faults: { lampLogic: LAMPS.map((aId) => ({ aId, sId: 13 })) },
+    });
+    await send(client, [
+      [GROUP_ON, false],
+      [lampLevel(42), 60],
+    ]);
+    assert.deepEqual(lampsOn(hub), [false, false, false]);
+  }
+});
+
+test("«включи люстру синим» lights the lamps that also get a colour", async (t) => {
   const { hub, client } = await setup(t, chandelier({ group: true, on: [41] }));
+  const sent = await send(client, [
+    [GROUP_ON, true],
+    ...LAMPS.map((aId) => [lampLevel(aId), 60]),
+  ]);
+  assert.equal(sent.status, "ok", JSON.stringify(sent));
+  assert.deepEqual(lampsOn(hub), [true, true, true]);
+  await undo(client, sent);
+  assert.deepEqual(lampsOn(hub), [true, false, false]);
+});
+
+test("a later check keeps to the lamp the owner left out, and so does the call it offers", async (t) => {
+  const { hub, client } = await setup(
+    t,
+    chandelier({ group: true, on: [41], offline: [43] }),
+  );
   const sent = await send(client, [
     [GROUP_ON, true],
     [lampOn(42), false],
   ]);
+  const [group] = sent.results;
+  const unconfirmed = ({ lamp_group: { unconfirmed } }) =>
+    unconfirmed?.map(({ name }) => name);
+  assert.deepEqual(unconfirmed(group), ["Лампа люстры 3 / Свет"]);
+
+  hub.state.accessories.find(({ id }) => id === 43).online = true;
+  setLamp(hub, 43, false);
+  const later = await call(client, group.next.tool, group.next.arguments);
+  assert.equal(later.status, "uncertain");
+  assert.deepEqual(unconfirmed(later), ["Лампа люстры 3 / Свет"]);
+  await call(client, later.next.tool, later.next.arguments);
   assert.deepEqual(lampsOn(hub), [true, false, true]);
-  assert.equal(valueWrites(hub).filter((aId) => aId === 42).length, 1);
-  assert.equal(sent.results[1].status, "applied");
+  const done = await call(client, group.next.tool, group.next.arguments);
+  assert.equal(done.status, "applied");
+  assert.equal(done.lamp_group.unconfirmed, undefined);
+});
+
+// Another group, by its On and its lamps' services.
+async function makeGroup(client, name, members) {
+  const created = await change(client, {
+    operation: "virtual_light_group",
+    target_ref: homeRef,
+    room_ref: `${homeRef}/room/4`,
+    name,
+    member_service_refs: members.map(
+      (aId) => `${homeRef}/accessory/${aId}/service/13`,
+    ),
+  });
+  assert.equal(created.status, "applied", JSON.stringify(created));
+  return created.characteristics.find(({ type }) => type === "On").ref;
+}
+
+test("a group of groups reaches the lamps inside, and an inner group may be left out", async (t) => {
+  const { hub, client } = await setup(t, chandelier({ group: true, on: [41] }));
+  const outer = await makeGroup(client, "Вся кухня", [GROUP.aId, NEW_LAMP]);
+  const all = [...LAMPS, NEW_LAMP];
+  const initial = lampsOn(hub, all);
+
+  const lit = await send(client, [[outer, true]]);
+  assert.equal(lit.status, "ok", JSON.stringify(lit));
+  assert.deepEqual(lampsOn(hub, all), [true, true, true, true]);
+  assert.equal(lit.results[0].lamp_group.confirmed, 4);
+  assert.equal((await undo(client, lit)).status, "ok");
+  assert.deepEqual(lampsOn(hub, all), initial);
+
+  const apart = await send(client, [
+    [GROUP_ON, false],
+    [outer, true],
+  ]);
+  assert.equal(apart.status, "ok", JSON.stringify(apart));
+  assert.deepEqual(lampsOn(hub, all), [false, false, false, true]);
+});
+
+test("a lamp of two groups gets one direct write, and undo of both turns every lamp off", async (t) => {
+  const { hub, client } = await setup(t, chandelier({ group: false }));
+  const other = await makeGroup(client, "Две лампы", [42, NEW_LAMP]);
+  const all = [...LAMPS, NEW_LAMP];
+  const sent = await send(client, [
+    [GROUP_ON, true],
+    [other, true],
+    [lampOn(42), true],
+  ]);
+  assert.equal(sent.status, "ok", JSON.stringify(sent));
+  const restored = await undo(client, sent);
+  assert.deepEqual(lampsOn(hub, all), [false, false, false, false]);
+  assert.equal(restored.status, "ok", JSON.stringify(restored));
+
+  // Both groups show on while the lamp they share is off.
+  for (const aId of [41, 42, 43, NEW_LAMP]) setLamp(hub, aId, aId !== 42);
+  const from = valueWrites(hub).length;
+  assert.equal(
+    (
+      await send(client, [
+        [GROUP_ON, true],
+        [other, true],
+      ])
+    ).status,
+    "ok",
+  );
+  const direct = valueWrites(hub).slice(from);
+  assert.deepEqual(lampsOn(hub, all), [true, true, true, true]);
+  assert.equal(direct.filter((aId) => aId === 42).length, 1);
+});
+
+test("a fresh check of a group says what its lamps show now", async (t) => {
+  const { hub, client } = await setup(t, chandelier({ group: false }));
+  const sent = await send(client, [[GROUP_ON, true]]);
+  setLamp(hub, 42, false);
+  setLamp(hub, 43, false);
+  setLamp(hub, 43, true);
+  const later = await call(client, "get_native_change", {
+    change_ref: sent.results[0].change_ref,
+  });
+  assert.equal(later.lamp_group.confirmed, 2);
+  assert.match(later.lamp_group.unconfirmed[0].name, /Лампа люстры 2/);
+});
+
+test("undo turns off the lamps still on after the owner turned one off", async (t) => {
+  const { hub, client } = await setup(t, chandelier({ group: false }));
+  const sent = await send(client, [[GROUP_ON, true]]);
+  // The group now shows off, as before the call.
+  setLamp(hub, 43, false);
+  const restored = await undo(client, sent);
+  assert.deepEqual(lampsOn(hub), [false, false, false]);
+  assert.equal(restored.status, "ok", JSON.stringify(restored));
+});
+
+test("undo names a lamp that stayed as it was", async (t) => {
+  let hub;
+  let stubborn = false;
+  const started = await setup(t, chandelier({ group: false }), {
+    onRequest: ({ method, params }) => {
+      if (
+        stubborn &&
+        method === "accessory.get" &&
+        params.accessory.get.id === 43
+      ) {
+        setLamp(hub, 43, true, { linked: false });
+      }
+    },
+  });
+  hub = started.hub;
+  const { client } = started;
+  const sent = await send(client, [[GROUP_ON, true]]);
+  stubborn = true;
+  const restored = await undo(client, sent);
+  assert.equal(restored.status, "incomplete");
+  assert.equal(restored.results[0].status, "uncertain");
+  assert.match(restored.results[0].message, /Лампа люстры 3/);
+  const record = await call(client, "get_native_change", {
+    change_ref: sent.results[0].change_ref,
+  });
+  assert.equal(record.status, "uncertain");
+  assert.equal(record.lamp_group.unconfirmed.length, 1);
+
+  stubborn = false;
+  await call(client, record.next.tool, record.next.arguments);
+  assert.deepEqual(lampsOn(hub), [false, false, false]);
+  const done = await call(client, "get_native_change", {
+    change_ref: sent.results[0].change_ref,
+  });
+  assert.equal(done.status, "restored");
 });
 
 test("the group's lamps are the ones linked now, not those it was created with", async (t) => {
@@ -228,7 +486,7 @@ test("the group's lamps are the ones linked now, not those it was created with",
 });
 
 test("an offline lamp of a group is named, not reported as switched", async (t) => {
-  const { client } = await setup(
+  const { hub, client } = await setup(
     t,
     chandelier({ group: false, offline: [43] }),
   );
@@ -245,11 +503,11 @@ test("an offline lamp of a group is named, not reported as switched", async (t) 
     [{ name: "Лампа люстры 3 / Свет", device_offline: true }],
   );
 
-  // The dead lamp does not keep the rest from being put back.
-  const restored = await call(client, "restore_native_change", {
-    change_ref: sent.group_ref,
-  });
-  assert.equal(restored.status, "ok", JSON.stringify(restored));
+  // The dead lamp does not keep the rest from being put back, and is named.
+  const restored = await undo(client, sent);
+  assert.equal(restored.status, "incomplete");
+  assert.match(restored.results[0].message, /Лампа люстры 3/);
+  assert.deepEqual(lampsOn(hub).slice(0, 2), [false, false]);
 });
 
 test("a group's brightness says which lamps did not take it and writes to none", async (t) => {
@@ -319,7 +577,7 @@ test("a command to an offline device is sent and not reported as done", async (t
   assert.equal(later.status, "applied");
 });
 
-test("an offline thermostat already showing the asked setpoint is marked offline", async (t) => {
+test("an offline thermostat already showing the asked setpoint is still sent it", async (t) => {
   let target;
   const { hub, client } = await setup(t, (fixture) => {
     for (const accessory of fixture.accessories) {
@@ -340,17 +598,16 @@ test("an offline thermostat already showing the asked setpoint is marked offline
   const sent = await send(client, [[target.ref, target.value]]);
   assert.equal(sent.status, "incomplete");
   assert.equal(sent.results[0].status, "uncertain");
-  assert.equal(sent.results[0].sent, false);
+  assert.equal(sent.results[0].sent, true);
   assert.equal(sent.results[0].warning.code, "device_offline");
-  const prepared = await call(client, "prepare_native_change", {
+  const applied = await change(client, {
     operation: "characteristic_value",
     target_ref: target.ref,
     value: target.value,
-    reason: "Та же уставка",
   });
-  assert.equal(prepared.status, "already_desired");
-  assert.equal(prepared.warnings[0].code, "device_offline");
-  assert.deepEqual(valueWrites(hub), []);
+  assert.equal(applied.status, "uncertain");
+  assert.equal(applied.warnings[0].code, "device_offline");
+  assert.equal(valueWrites(hub).length, 2);
 });
 
 const LAMP = `${homeRef}/accessory/${NEW_LAMP}`;
@@ -382,6 +639,43 @@ test("renaming a device whose tile kept the old name offers to rename the tile",
   assert.equal((await change(client, tile)).status, "applied");
   assert.equal(nameOf(hub, NEW_LAMP), "Бра у окна");
   assert.equal(tileOf(hub, NEW_LAMP), "Бра у окна");
+});
+
+test("a caption the owner gave the tile since is not offered to be overwritten", async (t) => {
+  const { hub, client } = await setup(t, (fixture) => {
+    const lamp = fixture.accessories.find(({ id }) => id === NEW_LAMP);
+    lamp.services[0].name = lamp.name;
+    return fixture;
+  });
+  const renamed = await change(client, {
+    operation: "accessory_placement",
+    target_ref: LAMP,
+    name: "Бра у окна",
+  });
+  hub.state.accessories
+    .find(({ id }) => id === NEW_LAMP)
+    .services.find(({ sId }) => sId === 13).name = "Ночник";
+  const later = await call(client, "get_native_change", {
+    change_ref: renamed.change_ref,
+  });
+  assert.equal(later.status, "applied");
+  assert.deepEqual(
+    later.tiles.map(({ name }) => name),
+    ["Ночник"],
+  );
+  assert.equal(later.next, undefined);
+});
+
+test("a room name that becomes another room's once cleaned is warned about", async (t) => {
+  const { hub, client } = await setup(t);
+  const [room, other] = hub.state.rooms.filter(({ id }) => id > 0);
+  const prepared = await call(client, "prepare_native_change", {
+    operation: "room_name",
+    target_ref: `${homeRef}/room/${room.id}`,
+    value: `${other.name}!`,
+    reason: "Переименовать",
+  });
+  assert.equal(prepared.warnings?.[0].code, "room_name_in_use");
 });
 
 test("renaming a device whose tile has its own name only names the tile", async (t) => {

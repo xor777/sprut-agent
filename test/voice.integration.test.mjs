@@ -632,6 +632,45 @@ for (const offline of [false, true]) {
   });
 }
 
+test("a group's command is left to the server, which knows its bulbs", async (t) => {
+  let hub;
+  const { tool, listedId } = await setup(t, {
+    editHome: (home) => {
+      addSconceGroup(home);
+      const bulb = home.accessories.find(({ id }) => id === 61);
+      bulb.services[0].characteristics[1].value = 20;
+    },
+    afterStart: async (started) => {
+      hub = started;
+      await linkSconceGroup(hub);
+    },
+  });
+  const group = await listedId("Группа бра");
+  const control = (set) =>
+    tool("control_devices", {
+      commands: [{ device: group, set }],
+      reason: "бра",
+    });
+  const point = (aId, cId) =>
+    hub.state.accessories
+      .find(({ id }) => id === aId)
+      .services.find(({ sId }) => sId === 13)
+      .characteristics.find((entry) => entry.cId === cId).control;
+
+  // The group shows 80, one bulb 20.
+  point(60, 15).value = { intValue: 80 };
+  point(61, 15).value = { intValue: 20 };
+  const dimmed = await control({ brightness: 80 });
+  assert.equal(dimmed.status, "partly_done", JSON.stringify(dimmed));
+  assert.match(dimmed.results[0].reason, /Лампочка бра 1/);
+
+  // Its bulbs could not be read: what the group shows proves nothing.
+  point(61, 14).value = { boolValue: false };
+  hub.refuseNext("link.list", { code: -32603, message: "busy" });
+  const unread = await control({ power: true });
+  assert.equal(unread.status, "partly_done", JSON.stringify(unread));
+});
+
 test("a group reads as what its bulbs show", async (t) => {
   const { tool, listedId } = await setup(t, {
     editHome: addSconceGroup,
