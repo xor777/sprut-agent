@@ -29,7 +29,7 @@ function escapeHtmlText(value) {
     .replaceAll(">", "&gt;");
 }
 
-function escapeHtmlAttr(value) {
+export function escapeHtmlAttr(value) {
   return escapeHtmlText(value).replaceAll('"', "&quot;");
 }
 

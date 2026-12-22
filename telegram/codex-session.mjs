@@ -19,6 +19,7 @@ import {
   redactTelegramSecrets,
 } from "./config.mjs";
 import { TELEGRAM_DEVELOPER_INSTRUCTIONS } from "./persona.mjs";
+import { REMOTE_TOOL } from "./remote.mjs";
 
 const DEFAULT_REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -346,6 +347,7 @@ class CodexAppServerClient {
     interruptGraceMs = 2000,
     onProgress = null,
     onQuestion = null,
+    onTool = null,
   }) {
     let resolveCompletion;
     let rejectCompletion;
@@ -366,6 +368,7 @@ class CodexAppServerClient {
       settled: false,
       onProgress: typeof onProgress === "function" ? onProgress : null,
       onQuestion: typeof onQuestion === "function" ? onQuestion : null,
+      onTool,
       clock: new TurnClock(),
       // Aborted with the turn: a question outlives neither it nor Codex.
       ended: new AbortController(),
@@ -570,6 +573,11 @@ class CodexAppServerClient {
             ? { action: "accept", content: {}, _meta: { persist: "session" } }
             : { action: "decline" },
         });
+      } else if (
+        msg.method === "item/tool/call" &&
+        msg.params?.tool === REMOTE_TOOL.name
+      ) {
+        this.#showRemote(msg);
       } else if (V2_APPROVAL_METHODS.has(msg.method)) {
         this.#write({
           jsonrpc: "2.0",
@@ -617,12 +625,30 @@ class CodexAppServerClient {
       }
       turnCtx.clock.resume();
     }
+    this.#answer(
+      id,
+      action === "accept" ? { action, content: {} } : { action },
+    );
+  }
+
+  // The model calls the bot's own tool.
+  async #showRemote({ id, params }) {
+    let success = true;
+    let text;
     try {
-      this.#write({
-        jsonrpc: "2.0",
-        id,
-        result: action === "accept" ? { action, content: {} } : { action },
-      });
+      const { onTool } = this.#activeTurns.get(params.threadId);
+      text = await onTool(params.arguments);
+    } catch (error) {
+      success = false;
+      text = `Пульт не показан: ${error?.message}`;
+      this.#logger(`[telegram] ${text}`);
+    }
+    this.#answer(id, { success, contentItems: [{ type: "inputText", text }] });
+  }
+
+  #answer(id, result) {
+    try {
+      this.#write({ jsonrpc: "2.0", id, result });
     } catch {
       // Codex is gone, and the turn with it.
     }
@@ -879,6 +905,7 @@ export class CodexSessionManager {
           ) {
             this.#sessions.set(chatId, {
               threadId: entry.threadId,
+              hasTools: entry.hasTools === true,
               updatedAt:
                 typeof entry.updatedAt === "string"
                   ? entry.updatedAt
@@ -902,6 +929,7 @@ export class CodexSessionManager {
         for (const [chatId, entry] of this.#sessions) {
           chats[chatId] = {
             threadId: entry.threadId,
+            hasTools: entry.hasTools,
             updatedAt: entry.updatedAt,
           };
         }
@@ -985,9 +1013,24 @@ export class CodexSessionManager {
     };
   }
 
-  async #ensureThread(client, chatKey) {
+  #rememberThread(chatKey, threadId) {
+    const updatedAt = new Date().toISOString();
+    this.#sessions.set(chatKey, { threadId, hasTools: true, updatedAt });
+    return this.#saveSessions();
+  }
+
+  // A message, a press on a remote and /new take turns with the chat's thread.
+  // Codex gives show_remote only to a thread that starts with it: one begun
+  // before that is not resumed, but replaced once.
+  #ensureThread(client, chatKey) {
+    return this.#enqueueChat(`thread:${chatKey}`, () =>
+      this.#openThread(client, chatKey),
+    );
+  }
+
+  async #openThread(client, chatKey) {
     const existing = this.#sessions.get(chatKey);
-    if (existing?.threadId) {
+    if (existing?.hasTools) {
       if (client.loadedThreads.has(existing.threadId)) {
         return existing.threadId;
       }
@@ -998,11 +1041,7 @@ export class CodexSessionManager {
         });
         const resolvedId = result?.thread?.id || existing.threadId;
         client.loadedThreads.add(resolvedId);
-        this.#sessions.set(chatKey, {
-          threadId: resolvedId,
-          updatedAt: new Date().toISOString(),
-        });
-        await this.#saveSessions();
+        await this.#rememberThread(chatKey, resolvedId);
         return resolvedId;
       } catch (error) {
         if (!(error instanceof CodexRpcError)) {
@@ -1014,17 +1053,16 @@ export class CodexSessionManager {
       }
     }
 
-    const result = await client.request("thread/start", this.#threadParams());
+    const result = await client.request("thread/start", {
+      ...this.#threadParams(),
+      dynamicTools: [REMOTE_TOOL],
+    });
     const threadId = result?.thread?.id ?? result?.threadId ?? result?.id;
     if (typeof threadId !== "string" || threadId.length === 0) {
       throw new CodexTurnError("codex thread/start did not return a thread id");
     }
     client.loadedThreads.add(threadId);
-    this.#sessions.set(chatKey, {
-      threadId,
-      updatedAt: new Date().toISOString(),
-    });
-    await this.#saveSessions();
+    await this.#rememberThread(chatKey, threadId);
     return threadId;
   }
 
@@ -1042,24 +1080,38 @@ export class CodexSessionManager {
     return run;
   }
 
+  // The app-server and the chat's thread loaded in it.
+  async #ready(chatKey) {
+    for (let isRetry = false; ; isRetry = true) {
+      const client = await this.#ensureClient();
+      try {
+        return { client, threadId: await this.#ensureThread(client, chatKey) };
+      } catch (error) {
+        // App-server died while idle right before thread setup; respawn once.
+        const isGone = error instanceof CodexTransportError && !this.#closed;
+        if (isRetry || !isGone) throw error;
+      }
+    }
+  }
+
+  // Runs a sprut-agent tool without the model and beside its turns; resolves
+  // to the tool's answer, a refusal as { error }.
+  async callTool(chatId, tool, args) {
+    const { client, threadId } = await this.#ready(String(chatId));
+    const { structuredContent, content } = await client.request(
+      "mcpServer/tool/call",
+      { threadId, server: SPRUT_AGENT_MCP_SERVER, tool, arguments: args },
+    );
+    return structuredContent ?? JSON.parse(content[0].text);
+  }
+
   // onQuestion(message, { signal }) puts a question of sprut-agent to the owner
-  // and resolves to accept, decline or cancel.
-  sendTurn(chatId, input, { onProgress, onQuestion } = {}) {
+  // and resolves to accept, decline or cancel; onTool(args) runs show_remote
+  // and resolves to the text for the model.
+  sendTurn(chatId, input, { onProgress, onQuestion, onTool } = {}) {
     const chatKey = String(chatId);
     return this.#enqueueChat(chatKey, async () => {
-      let client = await this.#ensureClient();
-      let threadId;
-      try {
-        threadId = await this.#ensureThread(client, chatKey);
-      } catch (error) {
-        if (!(error instanceof CodexTransportError) || this.#closed) {
-          throw error;
-        }
-        // App-server died while idle right before thread setup; respawn once.
-        client = await this.#ensureClient();
-        threadId = await this.#ensureThread(client, chatKey);
-      }
-
+      const { client, threadId } = await this.#ready(chatKey);
       const reply = await client.runTurn({
         threadId,
         model: this.#config.codexModel,
@@ -1070,30 +1122,26 @@ export class CodexSessionManager {
         interruptGraceMs: this.#interruptGraceMs,
         onProgress,
         onQuestion,
+        onTool,
       });
-
-      this.#sessions.set(chatKey, {
-        threadId,
-        updatedAt: new Date().toISOString(),
-      });
-      await this.#saveSessions();
+      await this.#rememberThread(chatKey, threadId);
       return reply;
     });
   }
 
+  // After the turns before it, and not while the thread is being opened.
   resetThread(chatId) {
     const chatKey = String(chatId);
-    return this.#enqueueChat(chatKey, async () => {
-      if (!this.#prepared) {
-        await this.prepareEnvironment();
-      }
-      const existing = this.#sessions.get(chatKey);
-      if (existing?.threadId && this.#client) {
-        this.#client.loadedThreads.delete(existing.threadId);
-      }
+    const reset = async () => {
+      if (!this.#prepared) await this.prepareEnvironment();
+      const { threadId } = this.#sessions.get(chatKey) ?? {};
+      this.#client?.loadedThreads.delete(threadId);
       this.#sessions.delete(chatKey);
       await this.#saveSessions();
-    });
+    };
+    return this.#enqueueChat(chatKey, () =>
+      this.#enqueueChat(`thread:${chatKey}`, reset),
+    );
   }
 
   getStatus(chatId) {

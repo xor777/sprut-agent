@@ -17,7 +17,11 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  loadHomeFixture,
+  startSimulatedHub,
+} from "./support/simulated-hub.mjs";
 
 const REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -91,6 +95,32 @@ async function waitFor(predicate, { timeoutMs = 6000, intervalMs = 20 } = {}) {
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
   throw new Error(`Timed out after ${timeoutMs} ms waiting for condition`);
+}
+
+// What Telegram would refuse in the HTML of a rich message, of the tags a
+// remote needs: https://core.telegram.org/bots/api/rich-messages.md
+function richHtmlProblem(html) {
+  const open = [];
+  for (const [, text, closing, tag, attributes] of html.matchAll(
+    /([^<]*)(?:<(\/?)([a-z0-9-]+)([^<>]*)>|$)/g,
+  )) {
+    if (/>|&(?!(?:amp|lt|gt|quot);)/.test(text)) return `can't parse ${text}`;
+    if (!tag) continue;
+    if (closing) {
+      if (open.pop() !== tag) return `unexpected </${tag}>`;
+      continue;
+    }
+    if (!/^(?:h4|p|b|i|table|tr|td|tg-button-row|tg-button)$/.test(tag)) {
+      return `unsupported start tag ${tag}`;
+    }
+    open.push(tag);
+    if (tag === "tg-button") {
+      const data = / data="([^"]*)"/.exec(attributes)?.[1] ?? "";
+      const bytes = Buffer.byteLength(data);
+      if (bytes < 1 || bytes > 64) return "BUTTON_DATA_INVALID";
+    }
+  }
+  return open.length > 0 ? `unclosed ${open.at(-1)}` : null;
 }
 
 async function startMockTelegramServer({ token = TEST_TOKEN } = {}) {
@@ -215,6 +245,38 @@ async function startMockTelegramServer({ token = TEST_TOKEN } = {}) {
         .trim();
       return visible.length === 0;
     };
+
+    const badRequest = (description) => {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          description: `Bad Request: ${description}`,
+        }),
+      );
+    };
+    if (body.rich_message) {
+      const { html } = body.rich_message;
+      const problem = richHtmlProblem(html);
+      if (problem) {
+        badRequest(problem);
+        return;
+      }
+      const isEdit = method === "editMessageText";
+      const messageId = isEdit ? body.message_id : calls.length;
+      const key = `${body.chat_id}:${messageId}`;
+      if (isEdit && messageSnapshots.get(key)?.html === html) {
+        badRequest("message is not modified");
+        return;
+      }
+      messageSnapshots.set(key, { html });
+      sendOk({
+        message_id: messageId,
+        chat: { id: body.chat_id, type: "private" },
+        rich_message: { blocks: [] },
+      });
+      return;
+    }
 
     if (method === "sendMessage") {
       const text = String(body.text ?? "");
@@ -392,6 +454,15 @@ async function startMockTelegramServer({ token = TEST_TOKEN } = {}) {
       if (!methodFaults.has(method)) methodFaults.set(method, []);
       methodFaults.get(method).push(fault);
     },
+    // The rich message sent last to the chat, as Telegram took it: a refused
+    // edit changes nothing here.
+    richMessage(chatId) {
+      const [key, shown] =
+        [...messageSnapshots].findLast(
+          ([key, { html }]) => html && key.startsWith(`${chatId}:`),
+        ) ?? [];
+      return key && { messageId: Number(key.split(":")[1]), html: shown.html };
+    },
     clearFaults(method = null) {
       if (method === null) {
         methodFaults.clear();
@@ -472,6 +543,29 @@ trace({
   hasBotTokenInEnv: Boolean(process.env.TELEGRAM_BOT_TOKEN),
 });
 
+// The MCP server of the bot's config.toml, started as Codex does it, for calls
+// that come without the model.
+let mcpClient = null;
+function sprutAgent() {
+  mcpClient ??= (async () => {
+    const sdk = ${JSON.stringify(pathToFileURL(path.join(REPO_ROOT, "node_modules/@modelcontextprotocol/sdk/dist/esm/client/")).href)};
+    const { Client } = await import(sdk + "index.js");
+    const { StdioClientTransport } = await import(sdk + "stdio.js");
+    const toml = readFileSync(process.env.CODEX_HOME + "/config.toml", "utf8");
+    const client = new Client({ name: "fake-codex", version: "1" });
+    await client.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: JSON.parse(/^args = (.+)$/m.exec(toml)[1]),
+        env: { PATH: process.env.PATH, ...readControl().mcpEnv },
+      }),
+    );
+    return client;
+  })();
+  return mcpClient;
+}
+
+const loadedThreads = new Set();
 let threadSeq = 0;
 let turnSeq = 0;
 let activeTurnByThread = new Map();
@@ -513,12 +607,14 @@ rl.on("line", async (line) => {
 
   if (msg.method === "thread/start") {
     const id = nextThreadId();
+    loadedThreads.add(id);
     send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id } } });
     return;
   }
 
   if (msg.method === "thread/resume") {
     const ctrl = readControl();
+    await new Promise((resolve) => setTimeout(resolve, ctrl.resumeMs ?? 0));
     if (ctrl.failNextResume) {
       ctrl.failNextResume = false;
       writeControl(ctrl);
@@ -529,11 +625,28 @@ rl.on("line", async (line) => {
       });
       return;
     }
+    loadedThreads.add(msg.params.threadId);
     send({
       jsonrpc: "2.0",
       id: msg.id,
       result: { thread: { id: msg.params.threadId } },
     });
+    return;
+  }
+
+  if (msg.method === "mcpServer/tool/call") {
+    const { threadId, server, tool, arguments: args } = msg.params;
+    if (server !== "sprut-agent" || !loadedThreads.has(threadId)) {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32600, message: "thread not found: " + threadId },
+      });
+      return;
+    }
+    const client = await sprutAgent();
+    const result = await client.callTool({ name: tool, arguments: args });
+    send({ jsonrpc: "2.0", id: msg.id, result });
     return;
   }
 
@@ -848,6 +961,31 @@ rl.on("line", async (line) => {
           item: { type: "agentMessage", phase: "final_answer", text },
         },
       });
+
+    // The model calls the bot's own tool with the arguments of the prompt.
+    if (prompt.includes("[REMOTE]")) {
+      const id = "tool-" + turnId;
+      const answered = new Promise((resolve) =>
+        pendingServerResponses.set(id, resolve),
+      );
+      send({
+        jsonrpc: "2.0",
+        id,
+        method: "item/tool/call",
+        params: {
+          threadId,
+          turnId,
+          callId: "call-" + turnId,
+          tool: "show_remote",
+          arguments: JSON.parse(prompt.split("[REMOTE]")[1]),
+        },
+      });
+      const { result = { success: false } } = await answered;
+      trace({ event: "tool_result", threadId, result });
+      say("пульт: " + result?.success);
+      finish("completed");
+      return;
+    }
 
     if (prompt.includes("[ASK_OWNER_CRASH]")) {
       askOwner();
@@ -2288,27 +2426,33 @@ test("mcpServer/elicitation/request accepts sprut-agent tool calls with session 
 
 async function startOwnerQuestionBot(t, { allowedUserIds, ...options } = {}) {
   const { loadTelegramConfig, TelegramBotRunner } = await loadTelegramModules();
-  const { turnTimeoutMs, ...runnerOptions } = options;
+  const { turnTimeoutMs, prepare, ...runnerOptions } = options;
   const harness = await createTestHarness(t, {
     allowedUserIds: allowedUserIds ?? "1001",
   });
+  await prepare?.(harness);
   const config = await loadTelegramConfig({ env: harness.baseEnv });
-  const runner = new TelegramBotRunner({
-    config: { ...config, ...(turnTimeoutMs ? { turnTimeoutMs } : {}) },
-    env: harness.baseEnv,
-    pollTimeoutSec: 1,
-    interruptGraceMs: 100,
-    typingIntervalMs: 50,
-    logger: () => {},
-    ...runnerOptions,
-  });
-  await runner.start();
-  harness.onCleanup(() => runner.stop());
+  const startRunner = async () => {
+    const runner = new TelegramBotRunner({
+      config: { ...config, ...(turnTimeoutMs ? { turnTimeoutMs } : {}) },
+      env: harness.baseEnv,
+      pollTimeoutSec: 1,
+      interruptGraceMs: 100,
+      typingIntervalMs: 50,
+      logger: () => {},
+      ...runnerOptions,
+    });
+    await runner.start();
+    harness.onCleanup(() => runner.stop());
+    return runner;
+  };
+  const runner = await startRunner();
   const { tg } = harness;
   let updateId = 1000;
   const texts = (chatId) => tg.sentMessages(chatId).map(({ text }) => text);
   return {
     runner,
+    startRunner,
     harness,
     tg,
     texts,
@@ -2587,6 +2731,550 @@ test("only sprut-agent asks the owner, and Codex waits longer than the owner may
   const toolSeconds = Number(/^tool_timeout_sec = (\d+)$/m.exec(server)?.[1]);
   assert.ok(waitSeconds >= 300, `server waits ${waitSeconds} s`);
   assert.ok(toolSeconds > waitSeconds, `Codex waits ${toolSeconds} s`);
+});
+
+const HOME_REF = "spruthub://hub/sim-apartment-01";
+const pointRef = (aId, cId, sId = 13) =>
+  `${HOME_REF}/accessory/${aId}/service/${sId}/characteristic/${cId}`;
+const CHANDELIER = {
+  label: "Люстра",
+  refs: [pointRef(15, 14), pointRef(15, 15)],
+};
+const FLOOR_LAMP = {
+  label: "Торшер",
+  refs: [pointRef(16, 14), pointRef(16, 15)],
+};
+
+// The bot of startOwnerQuestionBot whose Codex runs the real sprut-agent
+// server against the simulated home.
+async function startRemoteBot(t, { faults, ...options } = {}) {
+  const hub = await startSimulatedHub(await loadHomeFixture("apartment"), {
+    faults,
+  });
+  t.after(() => hub.close());
+  const bot = await startOwnerQuestionBot(t, {
+    ...options,
+    prepare: async (harness) => {
+      await writeFile(
+        harness.controlFile,
+        JSON.stringify({
+          mcpEnv: {
+            HOME: harness.root,
+            ...hub.connectionEnv(),
+            SPRUTHUB_TIMEOUT_MS: "600",
+            SPRUT_AGENT_STATE_DIR: path.join(harness.root, "journal"),
+          },
+        }),
+      );
+      await options.prepare?.(harness);
+    },
+  });
+  const richCalls = (chatId = 1001) =>
+    bot.tg.calls
+      .filter(({ body }) => body?.rich_message && body.chat_id === chatId)
+      .map(({ method, body }) => ({ method, html: body.rich_message.html }));
+  const toolResults = async () =>
+    (await bot.harness.readTrace())
+      .filter(({ event }) => event === "tool_result")
+      .map(({ result }) => result);
+  const html = (chatId = 1001) => bot.tg.richMessage(chatId)?.html ?? "";
+  return {
+    ...bot,
+    hub,
+    richCalls,
+    html,
+    // On the remote's own message.
+    press: (userId, data, extra) =>
+      bot.press(userId, data, {
+        messageId: bot.tg.richMessage(1001)?.messageId,
+        ...extra,
+      }),
+    point: (aId, cId) =>
+      hub.state.accessories
+        .find(({ id }) => id === aId)
+        .services.find(({ sId }) => sId === 13)
+        .characteristics.find((point) => point.cId === cId),
+    // The remote as it reads in the chat, a line for each block and row.
+    lines: (chatId) =>
+      html(chatId)
+        .replace(/<\/(?:h4|p|tr|tg-button-row)>/g, "\n")
+        .replace(/<\/(?:td|tg-button)>/g, "|")
+        .replace(/<[^>]*>/g, "")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => line.replace(/\|$/, "").replaceAll("\u00a0", " ")),
+    // Asks for a remote as the model does and gives what the tool answered.
+    show: async (args, { userId = 1001 } = {}) => {
+      const before = (await toolResults()).length;
+      bot.write(userId, `[REMOTE]${JSON.stringify(args)}`);
+      return waitFor(async () => (await toolResults())[before]);
+    },
+    // The data of a button by its text; at tells equal ones apart.
+    button: (text, at = 0, chatId = undefined) => {
+      const found = [
+        ...html(chatId).matchAll(
+          /<tg-button [^>]*data="([^"]*)"[^>]*>([^<]*)<\/tg-button>/g,
+        ),
+      ].filter(([, , shown]) => shown === text);
+      assert.ok(found[at], `no button «${text}» in ${html(chatId)}`);
+      return found[at][1];
+    },
+    commands: () =>
+      hub
+        .writes()
+        .filter(({ method }) => method === "characteristic.update")
+        .map(({ params }) => {
+          const { aId, cId, control } = params.characteristic.update;
+          return [`${aId}.${cId}`, Object.values(control.value)[0]];
+        }),
+  };
+}
+
+test("a remote asked for in the chat works the home without the model and shows what the hub answers", async (t) => {
+  const bot = await startRemoteBot(t);
+  const result = await bot.show({
+    title: "Гостиная",
+    rows: [
+      CHANDELIER,
+      {
+        label: "Кондиционер",
+        refs: [pointRef(19, 15), pointRef(19, 17), pointRef(19, 16)],
+      },
+      { label: "Бризер", refs: [pointRef(28, 14)] },
+      { label: "Температура в спальне", refs: [pointRef(25, 14)] },
+      { label: "Протечка", refs: [pointRef(23, 14)] },
+      { label: "Всё выключить", refs: [`${HOME_REF}/scenario/11`] },
+    ],
+  });
+  assert.equal(result.success, true, JSON.stringify(result));
+  assert.equal(result.contentItems[0].type, "inputText");
+  assert.deepEqual(bot.lines(), [
+    "Гостиная",
+    "Люстра, яркость 80 %",
+    "Вкл|−|+",
+    "Кондиционер, целевой режим: выключено",
+    "Выключено|Нагрев",
+    "Охлаждение|Авто",
+    "целевая температура 23 °C, текущая температура 24,5 °C",
+    "−|+",
+    "Бризер",
+    "Вкл",
+    "Температура в спальне|21,4 °C",
+    "Протечка|нет",
+    "Всё выключить|Обновить",
+  ]);
+  assert.match(bot.html(), /style="success"[^>]*>Вкл</);
+  const trace = await bot.harness.readTrace();
+  const turns = trace.filter(({ event }) => event === "turn_begin").length;
+
+  await bot.press(1001, bot.button("Вкл"));
+  await waitFor(() => bot.lines()[2] === "Выкл|−|+");
+  await bot.press(1001, bot.button("Охлаждение"));
+  await waitFor(() => /style="success"[^>]*>Охлаждение</.test(bot.html()));
+  await bot.press(1001, bot.button("+", 1));
+  await waitFor(() => bot.lines()[6].startsWith("целевая температура 23,5 °C"));
+  await bot.press(1001, bot.button("Вкл"));
+  await waitFor(() => bot.lines()[9] === "Выкл");
+  assert.deepEqual(bot.commands(), [
+    ["15.14", false],
+    ["19.15", 2],
+    ["19.17", 23.5],
+    ["28.14", 0],
+  ]);
+
+  // Changed by somebody else: the hub's word, not the message's.
+  bot.hub.changeByHand({
+    aId: 15,
+    sId: 13,
+    cId: 14,
+    value: { boolValue: true },
+  });
+  bot.point(25, 14).control.value = { doubleValue: 19 };
+  bot.hub.changeByHand({ aId: 15, sId: 13, cId: 15, value: { intValue: 30 } });
+  await bot.press(1001, bot.button("+"));
+  await waitFor(() => bot.lines()[1] === "Люстра, яркость 40 %");
+  assert.equal(bot.lines()[2], "Вкл|−|+");
+  assert.equal(bot.lines()[10], "Температура в спальне|19 °C");
+  await bot.press(1001, bot.button("Всё выключить"));
+  await waitFor(() => bot.lines()[2] === "Выкл|−|+");
+  assert.equal(
+    bot.hub.writes().filter(({ method }) => method === "scenario.run").length,
+    1,
+  );
+  // Nothing new to show is not a failure.
+  assert.equal(await bot.press(1001, bot.button("Обновить")), undefined);
+
+  const after = await bot.harness.readTrace();
+  assert.equal(
+    after.filter(({ event }) => event === "turn_begin").length,
+    turns,
+    "no press costs a turn of the model",
+  );
+  assert.equal(
+    bot.richCalls().filter(({ method }) => method === "sendRichMessage").length,
+    1,
+    "one message stays one message",
+  );
+});
+
+test("quick presses add up, also while the lamp is slow to report", async (t) => {
+  const bot = await startRemoteBot(t, {
+    faults: { delayedReadback: [{ aId: 16, sId: 13, cId: 15, ms: 700 }] },
+  });
+  await bot.show({ title: "Свет", rows: [CHANDELIER, FLOOR_LAMP] });
+  const chandelier = bot.button("−", 0);
+  await Promise.all([1, 2].map(() => bot.press(1001, chandelier)));
+  await waitFor(() => bot.lines()[1] === "Люстра, яркость 60 %");
+  const lamp = bot.button("+", 1);
+  // Telegram asks to slow down: the last value still gets to the message.
+  bot.tg.failNext("editMessageText", {
+    status: 429,
+    description: "Too Many Requests: retry after 1",
+    parameters: { retry_after: 1 },
+  });
+  const answers = await Promise.all([1, 2, 3].map(() => bot.press(1001, lamp)));
+  assert.deepEqual(answers, [undefined, undefined, undefined]);
+  await waitFor(() => bot.lines()[3] === "Торшер, яркость 85 %");
+  // Any other trouble with the edit is tried once more too.
+  bot.tg.failNext("editMessageText", { status: 500 });
+  await bot.press(1001, bot.button("Вкл", 0));
+  await waitFor(() => bot.lines()[2] === "Выкл|−|+");
+  await waitFor(() => bot.lines()[3] === "Торшер, яркость 85 %");
+  assert.deepEqual(bot.commands(), [
+    ["15.15", 70],
+    ["15.15", 60],
+    ["16.15", 65],
+    ["16.15", 75],
+    ["16.15", 85],
+    ["15.14", false],
+  ]);
+  for (let press = 0; press < 3; press += 1) await bot.press(1001, lamp);
+  await waitFor(() => bot.lines()[3] === "Торшер, яркость 100 %");
+  assert.deepEqual(bot.commands().slice(6, 8), [
+    ["16.15", 95],
+    ["16.15", 100],
+  ]);
+});
+
+test("a mode button keeps its meaning when the hub's list of modes changes", async (t) => {
+  const bot = await startRemoteBot(t);
+  await bot.show({
+    title: "Климат",
+    rows: [{ label: "Кондиционер", refs: [pointRef(19, 15)] }],
+  });
+  const cool = bot.button("Охлаждение");
+  const { control } = bot.point(19, 15);
+  control.validValues.reverse();
+  await bot.press(1001, cool);
+  assert.deepEqual(bot.commands(), [["19.15", 2]]);
+  await waitFor(() => /style="success"[^>]*>Охлаждение</.test(bot.html()));
+
+  control.value = { intValue: 0 };
+  control.validValues = control.validValues.filter(
+    ({ value }) => value.intValue !== 2,
+  );
+  await bot.press(1001, cool);
+  await waitFor(() => !bot.html().includes("Охлаждение"));
+  assert.equal(bot.commands().length, 1, "a mode that is gone is not sent");
+});
+
+test("an unconfirmed command is told whatever is pressed after it, and never shown as done", async (t) => {
+  const bot = await startRemoteBot(t, {
+    faults: {
+      stuckActuators: [{ aId: 16 }],
+      droppedReply: [{ method: "scenario.run" }],
+    },
+  });
+  bot.hub.state.accessories.find(({ id }) => id === 16).online = true;
+  bot.point(16, 15).control.value = { intValue: 99 };
+  await bot.show({
+    title: "Свет",
+    rows: [
+      CHANDELIER,
+      FLOOR_LAMP,
+      { label: "Всё выключить", refs: [`${HOME_REF}/scenario/11`] },
+    ],
+  });
+  const notConfirmed = /^Торшер: хаб не подтвердил команду/;
+  const lampOff = bot.button("Вкл", 1);
+
+  // Quickly after it another lamp, which works.
+  const [, last] = await Promise.all([
+    bot.press(1001, lampOff),
+    bot.press(1001, bot.button("−", 0)),
+  ]);
+  assert.match(last, notConfirmed);
+  await waitFor(() => bot.lines()[1] === "Люстра, яркость 70 %");
+  assert.equal(bot.lines()[4], "Вкл|−|+");
+  assert.ok(bot.lines().some((line) => notConfirmed.test(line)));
+
+  // One percent short is not the rounding of a lamp that did not move.
+  assert.match(await bot.press(1001, bot.button("+", 1)), notConfirmed);
+
+  // The scenario ran, only the hub's reply was lost.
+  const run = await bot.press(1001, bot.button("Всё выключить"));
+  assert.match(run, /^Всё выключить: хаб не подтвердил запуск/);
+
+  bot.point(16, 14).control.value = { boolValue: true };
+
+  // The hub goes silent before the lamp can be read again.
+  const pressed = Promise.all([
+    bot.press(1001, lampOff),
+    bot.press(1001, bot.button("Обновить")),
+  ]);
+  const writes = bot.commands().length;
+  // Pressed again, it is sent again.
+  await waitFor(() => bot.commands().length > writes);
+  for (let read = 0; read < 12; read += 1) {
+    bot.hub.refuseNext("accessory.get", { code: -32603, message: "busy" });
+  }
+  await pressed;
+  await waitFor(() => bot.lines().some((line) => /не ответил/.test(line)));
+  assert.equal(bot.lines()[4], "Вкл|−|+");
+});
+
+test("a command that did not get through is told, and the remote shows what is, not what was wished", async (t) => {
+  const bot = await startRemoteBot(t, {
+    faults: { stuckActuators: [{ aId: 16 }] },
+  });
+  const online = (aId, value) => {
+    const device = bot.hub.state.accessories.find(({ id }) => id === aId);
+    device.online = value;
+  };
+  online(16, true);
+  await bot.show({ title: "Свет", rows: [CHANDELIER, FLOOR_LAMP] });
+  assert.equal(bot.lines()[4], "Вкл|−|+");
+  const lampOff = bot.button("Вкл", 1);
+  const chandelierOff = bot.button("Вкл", 0);
+
+  assert.match(await bot.press(1001, lampOff), /^Торшер: .*не подтвердил/);
+  await waitFor(() => bot.lines().some((line) => /не подтвердил/.test(line)));
+  assert.equal(bot.lines()[4], "Вкл|−|+");
+
+  online(16, false);
+  assert.match(await bot.press(1001, lampOff), /^Торшер: нет связи/);
+  await waitFor(() => bot.lines().includes("Торшер|нет связи"));
+  assert.equal(bot.html().includes(lampOff), false, "nothing to press there");
+
+  bot.hub.refuseNext("characteristic.update", {
+    code: -32603,
+    message: "<b>Zigbee</b> timeout",
+  });
+  assert.match(await bot.press(1001, chandelierOff), /^Люстра: .*не прошла/);
+  await waitFor(() => bot.lines().some((line) => /не прошла/.test(line)));
+  assert.equal(bot.lines()[2], "Вкл|−|+");
+
+  // The next one that works takes the complaint away.
+  await bot.press(1001, chandelierOff);
+  await waitFor(() => bot.lines()[2] === "Выкл|−|+");
+  assert.equal(
+    bot.lines().some((line) => /не прошла|не подтвердил/.test(line)),
+    false,
+  );
+
+  // A command lost on the way is sent again when pressed again.
+  const chandelierOn = bot.button("Выкл", 0);
+  bot.hub.loseNext("characteristic.update");
+  assert.match(await bot.press(1001, chandelierOn), /^Люстра: .*не подтвердил/);
+  await bot.press(1001, chandelierOn);
+  await waitFor(() => bot.lines()[2] === "Вкл|−|+");
+});
+
+test("only the owner's press in the remote's own chat counts", async (t) => {
+  const bot = await startRemoteBot(t, { allowedUserIds: "1001,1002" });
+  await bot.show({ title: "Свет", rows: [CHANDELIER] });
+  const data = bot.button("Вкл");
+  await bot.press(6666, data);
+  assert.match(await bot.press(1002, data), /попроси новый/);
+  await bot.press(1001, data, { chat: { id: -500, type: "group" } });
+  // What a callback says is checked against the saved remote.
+  const id = data.split(":")[1];
+  for (const forged of [
+    `r:${id}:9:off`,
+    `r:${id}:0:+`,
+    `r:${id}:1:off`,
+    `r:${id}:1:7`,
+    `r:${id}:`,
+    "r:",
+  ]) {
+    await bot.press(1001, forged);
+  }
+  assert.deepEqual(bot.commands(), []);
+  await bot.press(1001, data);
+  assert.deepEqual(bot.commands(), [["15.14", false]]);
+});
+
+test("an old remote works after a restart, and a forgotten one says so", async (t) => {
+  const bot = await startRemoteBot(t);
+  await bot.show({ title: "Свет", rows: [CHANDELIER] });
+  await waitFor(() => bot.texts(1001).includes("пульт: true"));
+  const more = bot.button("+");
+  await bot.runner.stop();
+  bot.hub.changeByHand({ aId: 15, sId: 13, cId: 15, value: { intValue: 30 } });
+  await bot.startRunner();
+  // Counted from what the lamp shows now, not from the old message.
+  await bot.press(1001, more);
+  await waitFor(() => bot.lines()[1] === "Люстра, яркость 40 %");
+  assert.deepEqual(bot.commands(), [["15.15", 40]]);
+  const file = path.join(bot.harness.stateDir, "remotes.json");
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  assert.equal(
+    await bot.press(1001, `r:${"0".repeat(16)}:0:on`),
+    "Этот пульт уже не действует, попроси новый.",
+  );
+  // The conversation is still the same one.
+  bot.write(1001, "привет");
+  await waitFor(() => bot.texts(1001).some((text) => /\[thr_1\]/.test(text)));
+});
+
+test("the model is told which rows to fix, and nothing goes to the chat", async (t) => {
+  const bot = await startRemoteBot(t);
+  bot.hub.state.scenarios.find(({ index }) => index === "9").predefined = true;
+  for (const [args, complaint] of [
+    [
+      {
+        title: "Свет",
+        rows: [CHANDELIER, { label: "Бра", refs: [pointRef(99, 14)] }],
+      },
+      /«Бра».*accessory\/99/s,
+    ],
+    [
+      {
+        title: "Свет",
+        rows: [{ label: "Люстра", refs: [`${HOME_REF}/accessory/15`] }],
+      },
+      /«Люстра».*accessory.*характеристик/s,
+    ],
+    [
+      {
+        title: "Свет",
+        rows: [{ label: "Дверь", refs: [`${HOME_REF}/scenario/7`] }],
+      },
+      /«Дверь».*выключен/s,
+    ],
+    [
+      {
+        title: "Свет",
+        rows: [{ label: "Протечка", refs: [`${HOME_REF}/scenario/9`] }],
+      },
+      /«Протечка».*встроенн/s,
+    ],
+    // Two devices, or a device and a scenario, under one name.
+    [
+      {
+        title: "Свет",
+        rows: [
+          FLOOR_LAMP,
+          { label: "Люстра", refs: [pointRef(15, 14), pointRef(16, 15)] },
+        ],
+      },
+      /«Люстра».*accessory\/15.*accessory\/16/s,
+    ],
+    [
+      {
+        title: "Свет",
+        rows: [
+          {
+            label: "Люстра",
+            refs: [pointRef(15, 14), `${HOME_REF}/scenario/11`],
+          },
+        ],
+      },
+      /«Люстра».*scenario\/11/s,
+    ],
+    [{ title: "Свет", rows: [] }, /rows/],
+    [{ title: "Свет", rows: [{ label: "Люстра" }] }, /refs/],
+  ]) {
+    const result = await bot.show(args);
+    assert.equal(result.success, false, JSON.stringify(args));
+    assert.match(result.contentItems[0].text, complaint);
+  }
+  assert.deepEqual(bot.richCalls(), []);
+  const escaped = await bot.show({
+    title: "Свет <i>& тень</i>",
+    rows: [{ ...CHANDELIER, label: 'Люстра "<b>&' }],
+  });
+  assert.equal(escaped.success, true);
+  assert.doesNotMatch(escaped.contentItems[0].text, /Без кнопок/);
+  assert.match(bot.html(), /Свет &lt;i&gt;&amp; тень/);
+  assert.match(bot.html(), /Люстра &quot;&lt;b&gt;&amp;/);
+  const readings = await bot.show({
+    title: "Климат",
+    rows: [FLOOR_LAMP, { label: "Кондиционер", refs: [pointRef(19, 16)] }],
+  });
+  assert.equal(readings.success, true);
+  assert.match(
+    readings.contentItems[0].text,
+    /Без кнопок, только показания: «Кондиционер»/,
+  );
+});
+
+test("presses, turns and questions do not wait for each other", async (t) => {
+  const bot = await startRemoteBot(t);
+  await bot.show({ title: "Свет", rows: [CHANDELIER] });
+  bot.write(1001, "[ASK_OWNER]");
+  const { yes } = await bot.question();
+  await bot.press(1001, bot.button("Вкл"));
+  await waitFor(() => bot.lines()[2] === "Выкл|−|+");
+  assert.deepEqual(await bot.answers(), [], "the question is still open");
+  await bot.press(1001, yes);
+  await waitFor(async () => (await bot.answers()).length === 1);
+});
+
+test("/new forgets the conversation that a press is just bringing back", async (t) => {
+  const bot = await startRemoteBot(t);
+  await bot.show({ title: "Свет", rows: [CHANDELIER] });
+  await waitFor(() => bot.texts(1001).includes("пульт: true"));
+  await bot.runner.stop();
+  const { controlFile } = bot.harness;
+  const control = JSON.parse(await readFile(controlFile, "utf8"));
+  await writeFile(controlFile, JSON.stringify({ ...control, resumeMs: 400 }));
+  await bot.startRunner();
+  const pressed = bot.press(1001, bot.button("Вкл"));
+  await waitFor(async () =>
+    (await bot.harness.readTrace()).some(
+      ({ msg }) => msg?.method === "thread/resume",
+    ),
+  );
+  bot.write(1001, "/new");
+  bot.write(1001, "привет");
+  await waitFor(() => bot.texts(1001).some((text) => /^Ответ/.test(text)));
+  assert.match(bot.texts(1001).at(-1), /\[thr_2\]/);
+  assert.equal(await pressed, undefined);
+});
+
+test("a conversation begun before the remote starts anew once and then goes on", async (t) => {
+  const bot = await startRemoteBot(t, {
+    prepare: async ({ stateDir }) => {
+      await mkdir(stateDir, { recursive: true });
+      await writeFile(
+        path.join(stateDir, "sessions.json"),
+        JSON.stringify({
+          version: 1,
+          chats: { 1001: { threadId: "thr_old", updatedAt: "2026-12-01" } },
+        }),
+      );
+    },
+  });
+  bot.write(1001, "привет");
+  await waitFor(() => bot.texts(1001).length === 1);
+  await bot.runner.stop();
+  await bot.startRunner();
+  bot.write(1001, "и снова");
+  await waitFor(() => bot.texts(1001).length === 2);
+  const asked = (await bot.harness.readTrace())
+    .filter(({ msg }) => msg?.method?.startsWith("thread/"))
+    .map(({ msg }) => msg);
+  assert.deepEqual(
+    asked.map(({ method, params }) => [method, params.threadId]),
+    [
+      ["thread/start", undefined],
+      ["thread/resume", "thr_1"],
+    ],
+  );
+  const [tool] = asked[0].params.dynamicTools;
+  assert.equal(tool.name, "show_remote");
+  assert.equal(tool.type, "function");
 });
 
 function assertNoLoneSurrogates(str, label = "text") {
