@@ -5772,6 +5772,16 @@ function deleteAccessoryFromState(state, id) {
       if (characteristic) characteristic.hasLinks = false;
     }
   }
+  // A dashboard widget of the deleted accessory stays without it (owner hub,
+  // 3.0.0, 2026-12-22-live-outcomes).
+  for (const widget of state.dashboards.flatMap(({ columns }) =>
+    columns.flatMap(({ widgets }) => widgets),
+  )) {
+    const payload = widget[extractWidgetKindKey(widget)];
+    if (Array.isArray(payload?.items)) {
+      payload.items = payload.items.filter(({ aId }) => aId !== id);
+    }
+  }
   state.emitAfterReply?.({
     accessory: { event: "EVENT_REMOVE", accessories: [{ id }] },
   });
