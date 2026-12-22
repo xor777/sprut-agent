@@ -3644,6 +3644,47 @@ function isUndoneDeletion({ kind, write_intent: intent }) {
   return DELETION_KINDS.has(kind) && intent?.direction === "restore";
 }
 
+// The undo of a later deletion on the dashboard of this change that has not put
+// everything back yet. It builds on what this change did, so this one waits.
+function unfinishedUndoAfter(change, stored) {
+  let dashboardId = change.dashboard_id ?? change.created_dashboard_id;
+  for (const deletion of undoneDeletions(stored)) {
+    if (
+      deletion.home_ref !== change.home_ref ||
+      deletion.dashboard_id !== dashboardId ||
+      !isAppliedAfter(deletion, change)
+    ) {
+      continue;
+    }
+    if (
+      isPendingRestoreIntent(deletion) ||
+      [RECREATED_PARTS.refusedReason, PART_TWICE].includes(
+        deletion.conflict_reason,
+      )
+    ) {
+      return deletion;
+    }
+    dashboardId = deletion.recreated_dashboard_id ?? dashboardId;
+  }
+  return undefined;
+}
+
+function waitForUndo(ctx, change, { id }) {
+  return {
+    ...ctx.publicStored(change),
+    restore_outcome: {
+      status: "skipped",
+      reason: "waits_for_undo",
+      message:
+        "Nothing was sent: the undo of a later deletion on this dashboard is not finished and still needs what this change did. Finish it first, as next leads to, then restore this change again.",
+    },
+    next: {
+      tool: "restore_native_change",
+      arguments: { change_ref: `spruthub-change://native/${id}` },
+    },
+  };
+}
+
 function undoneDeletions(stored) {
   return stored
     .filter(isUndoneDeletion)
@@ -3754,6 +3795,11 @@ async function findLaterAppliedDashboardLayoutChange(ctx, change) {
   const affectedColumnIds = new Set(
     (change.baseline_columns ?? []).map(({ column_id }) => column_id),
   );
+  // A widget that came and went since left the layout as it was.
+  const cameSince = (widgetId) =>
+    !widgetsOf({ columns: change.applied_columns }).some(
+      ({ id }) => id === widgetId,
+    );
   return latestApplied(
     stored.filter((other) => {
       if (
@@ -3766,6 +3812,12 @@ async function findLaterAppliedDashboardLayoutChange(ctx, change) {
         return false;
       }
       if (other.kind === DASHBOARD_DELETE) return true;
+      if (
+        other.kind === DASHBOARD_WIDGET_DELETE &&
+        cameSince(other.widget_id)
+      ) {
+        return false;
+      }
       if (
         other.kind === DASHBOARD_WIDGET_CREATE ||
         other.kind === DASHBOARD_WIDGET_DELETE ||
@@ -3789,7 +3841,9 @@ async function findLaterAppliedDashboardLayoutChange(ctx, change) {
 
 export async function restoreDashboardChange(ctx, change) {
   if (change.status === "restored") return ctx.publicStored(change);
-  Object.assign(change, followRecreated(change, await ctx.store.list()));
+  const stored = await ctx.store.list();
+  const unfinished = unfinishedUndoAfter(change, stored);
+  Object.assign(change, followRecreated(change, stored));
   // Single shared pre-write gate across all 10 dashboard operations:
   // prepared, hub-refused not_applied, or pre-write conflict (native_write_sent=false)
   // must NEVER write to the hub or recreate/overwrite owner state.
@@ -3804,6 +3858,7 @@ export async function restoreDashboardChange(ctx, change) {
       last_verification: freshVerification("change_was_not_applied"),
     });
   }
+  if (unfinished) return waitForUndo(ctx, change, unfinished);
   // Unconfirmed apply gate: reconcile apply first before any restore write.
   const ownedPartialDashboard =
     change.kind === DASHBOARD_CREATE &&
