@@ -5026,6 +5026,138 @@ for (const [deleted, steps] of Object.entries(EVENINGS_WITH_A_DELETION)) {
   });
 }
 
+// An evening whose last step is a deletion, and the create of its undo that
+// stops: what the undo still has to put back stands on the steps before it.
+const WEATHER_MOVED_TO_NEW_COLUMN = [
+  ["dashboard_column_create", "ref", { name: "Ночью" }, "night"],
+  ["dashboard_widget_move", "weather", ({ night }) => ({ column_ref: night })],
+];
+const UNFINISHED_UNDOS = [
+  {
+    deleted: "a dashboard",
+    steps: [...WEATHER_MOVED_TO_NEW_COLUMN, ["dashboard_delete", "ref"]],
+    stops: [
+      ["dashboard.create", 1],
+      ["dashboardColumn.create", 3],
+      ["dashboardWidget.create", 3],
+    ],
+  },
+  {
+    deleted: "a column",
+    steps: [
+      ["dashboard_widget_delete", "clock"],
+      ["dashboard_column_delete", "now"],
+    ],
+    stops: [
+      ["dashboardColumn.create", 1],
+      ["dashboardWidget.create", 2],
+    ],
+  },
+  {
+    deleted: "a widget",
+    steps: [
+      ...WEATHER_MOVED_TO_NEW_COLUMN,
+      ["dashboard_widget_delete", "weather"],
+    ],
+    stops: [["dashboardWidget.create", 1]],
+  },
+];
+
+for (const { deleted, steps, stops } of UNFINISHED_UNDOS) {
+  for (const [method, nth] of stops) {
+    for (const [stop, happen] of Object.entries(STEP_STOPS)) {
+      // Refused at its first create, the undo has put back nothing yet.
+      if (stop === "the hub refuses" && nth === 1) continue;
+      test(`earlier edits wait while the undo of the deletion of ${deleted} is unfinished (${method} ${nth}: ${stop}), and all come back after it`, async (t) => {
+        const { hub, client, connect, hooks } = await setupWithHooks(t);
+        const refs = await filledDashboard(client);
+        const other = await filledDashboard(client, "Другой");
+        // Two of the same: the deletions take one with and one without the
+        // column.
+        await prepareAndApply(client, {
+          operation: "dashboard_widget_create",
+          target_ref: refs.now,
+          widget: { type: "clock", name: "Часы" },
+          reason: "Вторые часы",
+        });
+        const before = shownDashboards(hub);
+        const { change_ref: rename } = (
+          await prepareAndApply(client, {
+            operation: "dashboard_update",
+            target_ref: other.ref,
+            name: "Переименован",
+            reason: "Вечерняя правка",
+          })
+        ).applied;
+        const edits = await applyEvening(client, refs, steps);
+        const deletion = edits.at(-1);
+        const change_refs = [rename, ...edits];
+
+        onNth(hooks, method, nth, () => happen(hub, method));
+        const stopped = await call(client, "restore_native_change", {
+          change_refs,
+        });
+        const waits = {
+          tool: "restore_native_change",
+          arguments: { change_ref: deletion },
+        };
+        assert.equal(stopped.status, "incomplete");
+        assert.deepEqual(
+          stopped.results.map(({ status, reason, sent, next }) =>
+            reason === "waits_for_undo" ? [status, sent, next] : status,
+          ),
+          [
+            stop === "the hub refuses" ? "failed" : "uncertain",
+            ...steps.slice(1).map(() => ["skipped", false, waits]),
+            "restored",
+          ],
+        );
+
+        // Alone and after a restart it waits just the same.
+        const shown = shownDashboards(hub);
+        const reopened = await connect();
+        const alone = await call(reopened, "restore_native_change", {
+          change_ref: edits[0],
+        });
+        assert.equal(alone.restore_outcome?.reason, "waits_for_undo");
+        assert.ok(alone.restore_outcome.message);
+        assert.deepEqual(alone.next, waits);
+        assert.deepEqual(shownDashboards(hub), shown);
+
+        // A create of its own is sent again only on purpose, once what the
+        // lost one left is gone.
+        if (nth === 1) {
+          const held = await call(reopened, waits.tool, waits.arguments);
+          assert.equal(held.status, "uncertain");
+          const left = held.next.arguments.entity_ref;
+          if (left) {
+            await prepareAndApply(reopened, {
+              operation: `dashboard_${left.split("/").at(-2)}_delete`.replace(
+                "dashboard_dashboard",
+                "dashboard",
+              ),
+              target_ref: left,
+              reason: "Убрать остаток прерванной отмены",
+            });
+          }
+          const finished = await call(reopened, waits.tool, {
+            change_ref: deletion,
+            resend_unconfirmed: true,
+          });
+          assert.equal(finished.status, "restored");
+        }
+        const undone = await call(reopened, "restore_native_change", {
+          change_refs,
+        });
+        assert.equal(undone.status, "ok", JSON.stringify(undone.results));
+        const sorted = (dashboards) =>
+          dashboards.toSorted((a, b) => a.name.localeCompare(b.name));
+        assert.deepEqual(sorted(shownDashboards(hub)), sorted(before));
+      });
+    }
+  }
+}
+
 // «Меню» with a shortcut to «Гости» beside «Гости» and «Дача»; the evening
 // deletes «Гости» last, so its undo puts it back first, under a new id.
 const SHORTCUT_EVENINGS = {
