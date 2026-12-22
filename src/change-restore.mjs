@@ -87,6 +87,7 @@ export function restoreItem(change, result, before) {
           status: "restored",
           sent: false,
           note: "already_restored",
+          ...skippedWidgets(result),
         };
       }
       if (intentAt !== undefined) {
@@ -273,12 +274,16 @@ export function restoreChangesResult(homeRef, results) {
   };
   for (const { status } of results) summary[status] += 1;
   return {
-    status: summary.restored === summary.total ? "ok" : "incomplete",
+    status:
+      summary.restored === summary.total &&
+      !results.some((result) => result.skipped_widgets)
+        ? "ok"
+        : "incomplete",
     home_ref: homeRef,
     summary,
     results,
     limitations: [
-      "Results are in the order the changes were undone: newest first. Each item was checked against the home right before its own write.",
+      "Results are in the order the changes were undone: newest first, but a deleted dashboard before a shortcut to it. Each item was checked against the home right before its own write.",
       "skipped changed_since: the value or configuration changed after the agent's change (by hand, in the app or by a scenario) and was left as it is; already_previous=true means it is already as before. later_change: undo later_change_ref first, or together. device_unavailable: the device is offline; try again when it is back. lamp_level_not_restored: undo puts back only a lamp's on/off, never its brightness, hue, saturation or color temperature, as on the hub's lamps a brightness write switches an off lamp on; a lamp is any service with On and such a level.",
       "A device command is put back as a value; what happened meanwhile (light, movement, a scenario it triggered) is not undone. Scenario runs, window button presses, sent notifications and HTTP requests cannot be undone.",
     ],
@@ -381,10 +386,12 @@ function recreatedDashboard(result) {
     ...(result.recreated_widget_ref
       ? { recreated_widget_ref: result.recreated_widget_ref }
       : {}),
-    ...(result.skipped_widgets?.length > 0
-      ? { skipped_widgets: result.skipped_widgets }
-      : {}),
+    ...skippedWidgets(result),
   };
+}
+
+function skippedWidgets({ skipped_widgets: skipped, message }) {
+  return skipped?.length > 0 ? { skipped_widgets: skipped, message } : {};
 }
 
 function recreatedCatalog(result) {
