@@ -1843,6 +1843,7 @@ const RECREATED_PARTS = {
   unknownReason: "recreation_step_outcome_unknown",
   partialResult: "partial_recreation_observed",
 };
+const UNTOLD_PART = "part_beside_recreated_ones_observed";
 
 async function observedDashboard(ctx, dashboardId) {
   const live = await ctx.client.getDashboard(dashboardId);
@@ -1854,32 +1855,19 @@ async function observedColumn(ctx, dashboardId, columnId) {
   return live && columnSnapshot(live);
 }
 
-// Creates one part: { created } or, once its answer is unknown, { settled }.
-async function sendCreateStep(
-  ctx,
-  change,
-  step,
-  {
-    send,
-    observe,
-    incomplete,
-    refusedReason,
-    refusedResult,
-    unknownReason,
-    partialResult,
-  },
-) {
+// Creates one part and records it; answers only when stopped.
+async function sendPart(ctx, change, step, part) {
   step.status = "sent";
   await ctx.store.save(change);
   let created;
   try {
-    created = await send();
+    created = await part.send();
   } catch (error) {
     const refused = !isUncertainWriteError(error);
     if (refused) step.status = "refused";
-    const observed = await observe().catch(() => null);
+    const observed = await part.observe().catch(() => null);
     const partial = {
-      ...incomplete,
+      ...part.incomplete,
       ...(observed ? { observed_snapshot: observed } : {}),
     };
     if (refused) {
@@ -1889,29 +1877,113 @@ async function sendCreateStep(
         ...(rejection && change.write_intent
           ? { write_intent: { ...change.write_intent, rejection } }
           : {}),
-        conflict_reason: refusedReason,
-        last_verification: freshVerification(refusedResult),
+        conflict_reason: part.refusedReason,
+        last_verification: freshVerification(part.refusedResult),
       });
       throw attachPartialRefusalDetails(change, error, rejection);
     }
-    return {
-      settled: await ctx.finishNative(change, "uncertain", undefined, {
-        ...partial,
-        conflict_reason: unknownReason,
-        last_verification: observed
-          ? freshVerification(partialResult)
-          : failedVerification(error),
-      }),
-    };
+    return ctx.finishNative(change, "uncertain", undefined, {
+      ...partial,
+      conflict_reason: part.unknownReason,
+      last_verification: observed
+        ? freshVerification(part.partialResult)
+        : failedVerification(error),
+    });
   }
+  keepPart(step, part, created);
+  await ctx.store.save(change);
+  return undefined;
+}
+
+function keepPart(step, part, created) {
   step.status = "created";
   step.created_id = created.id;
-  return { created };
+  part.record(created);
+}
+
+// Whether a part whose create lost its answer can be told from what is new in
+// its place: nothing new, and nothing was created; one alike, and it is that
+// part. Anything else is for the owner to tell apart.
+function settleLostPart(step, part, added) {
+  if (added.length === 0) {
+    step.status = "pending";
+    return true;
+  }
+  if (added.length > 1 || !part.isAlike(added[0])) return false;
+  keepPart(step, part, added[0]);
+  return true;
+}
+
+// The filling goes on from where it stopped: refused parts are tried again.
+function resumeFilling(change, steps, direction) {
+  for (const step of steps) {
+    if (step.status === "refused") step.status = "pending";
+  }
+  change.status = direction === "apply" ? "applying" : "restoring";
+  change.conflict_reason = undefined;
+  change.write_intent = {
+    ...change.write_intent,
+    direction,
+    phase: "sending",
+    at: new Date().toISOString(),
+    rejection: undefined,
+  };
+}
+
+function byOrder(left, right) {
+  return (left.order ?? 0) - (right.order ?? 0) || left.id - right.id;
+}
+
+// The columns beside the confirmed ones of a dashboard this change created,
+// or null once its name or a confirmed column is no longer as it left them.
+function columnsBesideCreated(change, live) {
+  const confirmed = change.created_columns ?? [];
+  const columns = live.columns.toSorted(byOrder);
+  const storedName = change.applied_snapshot?.name;
+  const sameName =
+    storedName === undefined
+      ? matchesDashboardName(
+          change.applied_dashboard_name ?? change.requested_name,
+          live.name,
+        )
+      : live.name === storedName;
+  return sameName &&
+    confirmed.every(
+      ({ id, name }, index) =>
+        columns[index]?.id === id &&
+        matchesDashboardName(name, columns[index].name),
+    )
+    ? columns.slice(confirmed.length)
+    : null;
+}
+
+function requestedColumn(ctx, change, step) {
+  const dashboardId = change.created_dashboard_id;
+  return {
+    ...REQUESTED_COLUMNS,
+    observe: () => observedDashboard(ctx, dashboardId),
+    send: () =>
+      ctx.client.createDashboardColumn({ dashboardId, name: step.name }),
+    isAlike: ({ name }) => matchesDashboardName(step.name, name),
+    record: ({ id, name }) => {
+      step.acknowledged = true;
+      change.created_columns.push({
+        ref: dashboardColumnRef(ctx.hubSerial, dashboardId, id),
+        id,
+        name,
+        ...(name !== step.name
+          ? { hub_normalized_name: { requested: step.name, stored: name } }
+          : {}),
+      });
+    },
+  };
 }
 
 async function applyDashboardCreate(ctx, change) {
   if (change.created_dashboard_id !== undefined) {
-    return getDashboardCreate(ctx, change);
+    return change.creation_complete === false && !isPendingRestoreIntent(change)
+      ? continueDashboardCreate(ctx, change)
+      : getDashboardCreate(ctx, change);
   }
   const settled = await settleSentApply(change, () =>
     getDashboardCreate(ctx, change),
@@ -1954,53 +2026,66 @@ async function createRequestedColumns(ctx, change, created) {
     acknowledged: false,
   }));
   await ctx.store.save(change);
+  return createPendingColumns(ctx, change);
+}
 
+async function continueDashboardCreate(ctx, change) {
+  const live = await ctx.client.getDashboard(change.created_dashboard_id);
+  if (live === null) return finishCreatedDashboard(ctx, change, live);
+  const added = columnsBesideCreated(change, live);
+  const lost = change.column_steps.find(({ status }) => status === "sent");
+  const own =
+    added !== null &&
+    (lost
+      ? settleLostPart(lost, requestedColumn(ctx, change, lost), added)
+      : added.length === 0);
+  if (!own) return finishChangedDashboard(ctx, change, live);
+  resumeFilling(change, change.column_steps, "apply");
+  return createPendingColumns(ctx, change);
+}
+
+async function createPendingColumns(ctx, change) {
   for (const step of change.column_steps) {
+    if (step.status !== "pending") continue;
     step.sent = true;
-    const { created: column, settled } = await sendCreateStep(
+    const stopped = await sendPart(
       ctx,
       change,
       step,
-      {
-        ...REQUESTED_COLUMNS,
-        observe: () => observedDashboard(ctx, created.id),
-        send: () =>
-          ctx.client.createDashboardColumn({
-            dashboardId: created.id,
-            name: step.name,
-          }),
-      },
+      requestedColumn(ctx, change, step),
     );
-    if (settled) return settled;
-    step.acknowledged = true;
-    change.created_columns.push({
-      ref: dashboardColumnRef(ctx.hubSerial, created.id, column.id),
-      id: column.id,
-      name: column.name,
-      ...(column.name !== step.name
-        ? {
-            hub_normalized_name: {
-              requested: step.name,
-              stored: column.name,
-            },
-          }
-        : {}),
-    });
-    await ctx.store.save(change);
+    if (stopped) return stopped;
   }
+  return finishCreatedDashboard(
+    ctx,
+    change,
+    await ctx.client.getDashboard(change.created_dashboard_id),
+  );
+}
 
-  const live = await ctx.client.getDashboard(created.id);
-  if (!live) {
+function finishCreatedDashboard(ctx, change, live) {
+  if (live === null) {
     return ctx.finishNative(change, "conflict", undefined, {
       creation_complete: false,
       conflict_reason: "created_dashboard_missing",
       last_verification: freshVerification("created_dashboard_missing"),
     });
   }
+  if (columnsBesideCreated(change, live)?.length !== 0) {
+    return finishChangedDashboard(ctx, change, live);
+  }
   return ctx.finishNative(change, "applied", undefined, {
     creation_complete: true,
     applied_snapshot: dashboardSnapshot(live),
     last_verification: freshVerification("created_dashboard_observed"),
+  });
+}
+
+function finishChangedDashboard(ctx, change, live) {
+  return ctx.finishNative(change, "conflict", undefined, {
+    observed_snapshot: dashboardSnapshot(live),
+    conflict_reason: "dashboard_changed_since",
+    last_verification: freshVerification("dashboard_changed_since"),
   });
 }
 
@@ -2451,14 +2536,6 @@ export async function getDashboardChange(ctx, change) {
   }
 }
 
-function hasIncompleteColumnSteps(change) {
-  return (
-    change.creation_complete === false ||
-    (Array.isArray(change.column_steps) &&
-      change.column_steps.some((step) => step.status !== "created"))
-  );
-}
-
 async function getDashboardCreate(ctx, change) {
   if (
     change.status === "prepared" ||
@@ -2514,24 +2591,16 @@ async function getDashboardCreate(ctx, change) {
       verification: freshVerification(change.conflict_reason ?? "conflict"),
     });
   }
-  if (change.status === "uncertain" || hasIncompleteColumnSteps(change)) {
-    if (change.status === "applying") {
-      return ctx.finishNative(change, "uncertain", undefined, {
-        observed_snapshot: dashboardSnapshot(live),
-        conflict_reason: "dashboard_column_creation_outcome_unknown",
-        last_verification: freshVerification("partial_dashboard_observed"),
-      });
-    }
-    return publicDashboardChange(change, {
-      verification: freshVerification("partial_dashboard_observed"),
-    });
-  }
-  if (change.status === "applying") {
-    return ctx.finishNative(change, "applied", undefined, {
-      creation_complete: true,
-      applied_snapshot: dashboardSnapshot(live),
-      last_verification: freshVerification("created_dashboard_observed"),
-    });
+  if (["applying", "uncertain"].includes(change.status)) {
+    return (change.column_steps ?? []).some(
+      ({ status }) => status !== "created",
+    )
+      ? ctx.finishNative(change, "uncertain", undefined, {
+          observed_snapshot: dashboardSnapshot(live),
+          conflict_reason: REQUESTED_COLUMNS.unknownReason,
+          last_verification: freshVerification(REQUESTED_COLUMNS.partialResult),
+        })
+      : finishCreatedDashboard(ctx, change, live);
   }
   return publicDashboardChange(change, {
     verification: freshVerification("created_dashboard_observed"),
@@ -3599,10 +3668,6 @@ async function restoreDashboardCreate(ctx, change) {
       last_verification: freshVerification("created_dashboard_missing"),
     });
   }
-  const expectedName =
-    change.applied_snapshot?.name ??
-    change.applied_dashboard_name ??
-    change.requested_name;
   const totalWidgets = live.columns.reduce(
     (sum, column) => sum + column.widgets.length,
     0,
@@ -3614,27 +3679,17 @@ async function restoreDashboardCreate(ctx, change) {
       last_verification: freshVerification("dashboard_not_empty"),
     });
   }
-  const confirmedColumns = change.created_columns ?? [];
-  const inFlightStep = (change.column_steps ?? []).find(
-    (step) => step.status === "sent" && step.acknowledged !== true,
+  const added = columnsBesideCreated(change, live);
+  const lost = (change.column_steps ?? []).find(
+    ({ status }) => status === "sent",
   );
-  const prefixMatches =
-    live.columns.length >= confirmedColumns.length &&
-    confirmedColumns.every(
-      (column, index) =>
-        live.columns[index].id === column.id &&
-        live.columns[index].name === column.name,
-    );
-  const columnsMatch =
-    prefixMatches &&
-    (live.columns.length === confirmedColumns.length ||
-      (inFlightStep !== undefined &&
-        live.columns.length === confirmedColumns.length + 1 &&
-        matchesDashboardName(
-          inFlightStep.name,
-          live.columns[confirmedColumns.length].name,
-        )));
-  if (live.name !== expectedName || !columnsMatch) {
+  const own =
+    added !== null &&
+    (added.length === 0 ||
+      (lost !== undefined &&
+        added.length === 1 &&
+        matchesDashboardName(lost.name, added[0].name)));
+  if (!own) {
     const later = await findLaterAppliedChange(
       ctx,
       { ...change, target_ref: change.created_dashboard_ref },
@@ -3736,31 +3791,94 @@ function widgetRecreationSteps(widgets) {
   }));
 }
 
-// A part whose earlier create lost its answer is never sent again blindly.
-async function recreationStopped(ctx, change, observe, missing) {
+// A part whose create lost its answer is told from what the hub holds now;
+// answers only when that cannot be done.
+async function settleLostRecreation(ctx, change, step, part) {
   let observed;
   try {
-    observed = await observe();
+    observed = await part.observe();
   } catch (error) {
     return ctx.finishNative(change, "uncertain", undefined, {
-      ...RECREATED_PARTS.incomplete,
-      conflict_reason: RECREATED_PARTS.unknownReason,
+      ...part.incomplete,
+      conflict_reason: part.unknownReason,
       last_verification: failedVerification(error),
     });
   }
   if (observed === null) {
     return ctx.finishNative(change, "conflict", undefined, {
-      ...RECREATED_PARTS.incomplete,
-      conflict_reason: missing,
-      last_verification: freshVerification(missing),
+      ...part.incomplete,
+      conflict_reason: part.missing,
+      last_verification: freshVerification(part.missing),
     });
   }
-  return ctx.finishNative(change, "uncertain", undefined, {
-    ...RECREATED_PARTS.incomplete,
-    observed_snapshot: observed,
-    conflict_reason: RECREATED_PARTS.unknownReason,
-    last_verification: freshVerification(RECREATED_PARTS.partialResult),
-  });
+  return settleLostPart(step, part, part.beside(observed))
+    ? undefined
+    : ctx.finishNative(change, "uncertain", undefined, {
+        ...part.incomplete,
+        observed_snapshot: observed,
+        conflict_reason: part.unknownReason,
+        last_verification: freshVerification(UNTOLD_PART),
+      });
+}
+
+const createdIds = (steps) => new Set(steps.map(({ created_id: id }) => id));
+
+function recreatedColumn(ctx, change, step) {
+  const dashboardId = change.recreated_dashboard_id;
+  const known = createdIds(change.recreation_plan);
+  return {
+    ...RECREATED_PARTS,
+    missing: "recreated_dashboard_missing",
+    observe: () => observedDashboard(ctx, dashboardId),
+    send: () =>
+      ctx.client.createDashboardColumn({
+        dashboardId,
+        ...(step.name !== "" ? { name: step.name } : {}),
+        order: step.order,
+      }),
+    beside: ({ columns }) => columns.filter(({ id }) => !known.has(id)),
+    isAlike: ({ name }) => matchesDashboardName(step.name, name),
+    record: ({ id, name }) => {
+      step.created_ref = dashboardColumnRef(ctx.hubSerial, dashboardId, id);
+      change.recreated_columns.push({ ref: step.created_ref, id, name });
+    },
+  };
+}
+
+function recreatedWidget(ctx, change, step, column) {
+  const known = createdIds(column.steps);
+  return {
+    ...RECREATED_PARTS,
+    missing: column.missing,
+    observe: column.observe,
+    send: () =>
+      ctx.client.createDashboardWidget({
+        dashboardId: column.dashboardId,
+        columnId: column.id,
+        ...(step.name !== "" ? { name: step.name } : {}),
+        order: step.order,
+        kindKey: step.type,
+        payload: step.payload,
+      }),
+    beside: (observed) =>
+      column.widgetsOf(observed).filter(({ id }) => !known.has(id)),
+    isAlike: (widget) =>
+      sameWidgetContent(widget, step, { allowNormalizedName: true }),
+    record: ({ id, name, type }) => {
+      step.created_ref = dashboardWidgetRef(
+        ctx.hubSerial,
+        column.dashboardId,
+        id,
+      );
+      change.recreated_widgets.push({
+        ref: step.created_ref,
+        id,
+        column_ref: column.ref,
+        name,
+        type,
+      });
+    },
+  };
 }
 
 async function finishRecreation(ctx, change, observe, missing, observedResult) {
@@ -3792,9 +3910,9 @@ async function readWidgetTargets(ctx, steps) {
   };
 }
 
-// Puts the pending widgets of one column back; answers only when stopped.
-async function recreateWidgets(ctx, change, steps, targets, column, observe) {
-  for (const step of steps) {
+// Puts the widgets of one column back; answers only when stopped.
+async function recreateWidgets(ctx, change, targets, column) {
+  for (const step of column.steps) {
     if (step.status !== "pending") continue;
     const missingRefs = findMissingWidgetRefs(
       targets.catalog,
@@ -3815,33 +3933,13 @@ async function recreateWidgets(ctx, change, steps, targets, column, observe) {
       await ctx.store.save(change);
       continue;
     }
-    const { created, settled } = await sendCreateStep(ctx, change, step, {
-      ...RECREATED_PARTS,
-      observe,
-      send: () =>
-        ctx.client.createDashboardWidget({
-          dashboardId: column.dashboardId,
-          columnId: column.id,
-          ...(step.name !== "" ? { name: step.name } : {}),
-          order: step.order,
-          kindKey: step.type,
-          payload: step.payload,
-        }),
-    });
-    if (settled) return settled;
-    step.created_ref = dashboardWidgetRef(
-      ctx.hubSerial,
-      column.dashboardId,
-      created.id,
+    const stopped = await sendPart(
+      ctx,
+      change,
+      step,
+      recreatedWidget(ctx, change, step, column),
     );
-    change.recreated_widgets.push({
-      ref: step.created_ref,
-      id: created.id,
-      column_ref: column.ref,
-      name: created.name,
-      type: created.type,
-    });
-    await ctx.store.save(change);
+    if (stopped) return stopped;
   }
   return undefined;
 }
@@ -3850,69 +3948,54 @@ async function runDashboardDeleteRecreation(ctx, change) {
   const plan = change.recreation_plan ?? [];
   const dashboardId = change.recreated_dashboard_id;
   const observe = () => observedDashboard(ctx, dashboardId);
-  const steps = plan.flatMap((column) => [column, ...column.widgets]);
+  const columnOf = (columnStep) => ({
+    dashboardId,
+    id: columnStep.created_id,
+    ref: columnStep.created_ref,
+    name: columnStep.name,
+    steps: columnStep.widgets,
+    missing: "recreated_dashboard_missing",
+    observe,
+    widgetsOf: ({ columns }) =>
+      columns.find(({ id }) => id === columnStep.created_id)?.widgets ?? [],
+  });
 
-  if (steps.some(({ status }) => status === "sent")) {
-    return recreationStopped(
+  for (const columnStep of plan) {
+    const lost = [columnStep, ...columnStep.widgets].find(
+      ({ status }) => status === "sent",
+    );
+    if (!lost) continue;
+    const stopped = await settleLostRecreation(
       ctx,
       change,
-      observe,
-      "recreated_dashboard_missing",
+      lost,
+      lost === columnStep
+        ? recreatedColumn(ctx, change, lost)
+        : recreatedWidget(ctx, change, lost, columnOf(columnStep)),
     );
+    if (stopped) return stopped;
   }
-  // On explicit retry after a hub refusal, re-enable refused steps to pending.
-  for (const step of steps) {
-    if (step.status === "refused") step.status = "pending";
-  }
+  resumeFilling(
+    change,
+    plan.flatMap((columnStep) => [columnStep, ...columnStep.widgets]),
+    "restore",
+  );
 
   const targets = await readWidgetTargets(
     ctx,
     plan.flatMap(({ widgets }) => widgets),
   );
   for (const columnStep of plan) {
-    if (columnStep.status === "pending") {
-      const { created, settled } = await sendCreateStep(
-        ctx,
-        change,
-        columnStep,
-        {
-          ...RECREATED_PARTS,
-          observe,
-          send: () =>
-            ctx.client.createDashboardColumn({
-              dashboardId,
-              ...(columnStep.name !== "" ? { name: columnStep.name } : {}),
-              order: columnStep.order,
-            }),
-        },
-      );
-      if (settled) return settled;
-      columnStep.created_ref = dashboardColumnRef(
-        ctx.hubSerial,
-        dashboardId,
-        created.id,
-      );
-      change.recreated_columns.push({
-        ref: columnStep.created_ref,
-        id: created.id,
-        name: created.name,
-      });
-      await ctx.store.save(change);
-    }
-    if (columnStep.status !== "created") continue;
-    const stopped = await recreateWidgets(
-      ctx,
-      change,
-      columnStep.widgets,
-      targets,
-      {
-        dashboardId,
-        id: columnStep.created_id,
-        ref: columnStep.created_ref,
-        name: columnStep.name,
-      },
-      observe,
-    );
+    const stopped =
+      (columnStep.status === "pending"
+        ? await sendPart(
+            ctx,
+            change,
+            columnStep,
+            recreatedColumn(ctx, change, columnStep),
+          )
+        : undefined) ??
+      (await recreateWidgets(ctx, change, targets, columnOf(columnStep)));
     if (stopped) return stopped;
   }
   return finishRecreation(
@@ -4127,31 +4210,35 @@ async function runColumnDeleteRecreation(ctx, change) {
     id: change.recreated_column_id,
     ref: change.recreated_column_ref,
     name: change.baseline_snapshot.name,
-  };
-  const observe = () => observedColumn(ctx, column.dashboardId, column.id);
-
-  if (steps.some(({ status }) => status === "sent")) {
-    return recreationStopped(ctx, change, observe, "recreated_column_missing");
-  }
-  for (const step of steps) {
-    if (step.status === "refused") step.status = "pending";
-  }
-
-  const stopped = await recreateWidgets(
-    ctx,
-    change,
     steps,
-    await readWidgetTargets(ctx, steps),
-    column,
-    observe,
-  );
+    missing: "recreated_column_missing",
+    observe: () =>
+      observedColumn(ctx, change.dashboard_id, change.recreated_column_id),
+    widgetsOf: ({ widgets }) => widgets,
+  };
+  const lost = steps.find(({ status }) => status === "sent");
+  const unsettled =
+    lost &&
+    (await settleLostRecreation(
+      ctx,
+      change,
+      lost,
+      recreatedWidget(ctx, change, lost, column),
+    ));
+  if (unsettled) return unsettled;
+  resumeFilling(change, steps, "restore");
   return (
-    stopped ??
+    (await recreateWidgets(
+      ctx,
+      change,
+      await readWidgetTargets(ctx, steps),
+      column,
+    )) ??
     finishRecreation(
       ctx,
       change,
-      observe,
-      "recreated_column_missing",
+      column.observe,
+      column.missing,
       "recreated_column_observed",
     )
   );
@@ -4614,10 +4701,12 @@ function unknownCreateLook(change) {
     change.candidate_widgets ??
     [];
   return [DASHBOARD_CREATE, DASHBOARD_DELETE].includes(change.kind) &&
-    !candidate
+    !(candidate ?? change.recreated_dashboard_ref)
     ? { tool: "home_overview", arguments: { list: "dashboards" } }
     : inspectEntityNext(
-        candidate?.ref ?? `${change.home_ref}/dashboard/${change.dashboard_id}`,
+        candidate?.ref ??
+          change.recreated_dashboard_ref ??
+          `${change.home_ref}/dashboard/${change.dashboard_id}`,
       );
 }
 
@@ -4645,7 +4734,7 @@ export function publicDashboardChange(change, options = {}) {
       : {}),
     ...(verification ? { verification } : {}),
     ...unsettledWriteNext(change, verification, {
-      goesOn: isPartlyFilled(change),
+      goesOn: isPartlyFilled(change) && verification?.result !== UNTOLD_PART,
       inspect: unknownCreateLook(change),
     }),
     ...(change.recovered_after_uncertain_write
