@@ -232,6 +232,7 @@ export class SprutHubClient {
   #observationClient;
   // Listeners of the events the hub pushes (onNativeEvent).
   #nativeEventListeners = new Set();
+  #connectionGoneListeners = new Set();
   #pending = new Map();
   #renewSession;
   // The last token the hub answered a request with.
@@ -858,6 +859,12 @@ export class SprutHubClient {
     return () => {
       this.#nativeEventListeners.delete(listener);
     };
+  }
+
+  // Calls listener when a connection is lost or given up: no events come until
+  // the next request opens another.
+  onConnectionGone(listener) {
+    this.#connectionGoneListeners.add(listener);
   }
 
   async getEntity(entityReference, include = []) {
@@ -5098,6 +5105,7 @@ export class SprutHubClient {
     for (const state of this.#homeStates.values()) {
       state.connectionGone(record, reason);
     }
+    for (const listener of this.#connectionGoneListeners) listener();
   }
 
   #handleConnectionLoss(socket) {

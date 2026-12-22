@@ -205,6 +205,7 @@ test("a watcher hears the home's notifications, also after its connection was cu
     changes.map(({ isUp }) => isUp),
     [true, false, true],
   );
+  assert.equal(changes[1].code, "connection_closed");
   hub.notify("Дверь открыта");
   await until(() => texts.length === 2, "a notification after the cut");
   assert.deepEqual(texts, ["В ванной протечка", "Дверь открыта"]);

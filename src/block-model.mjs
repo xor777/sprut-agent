@@ -200,8 +200,8 @@ export function scenarioTargetRuns(mode) {
   return SCENARIO_RUN_MODES.has(mode);
 }
 
-// Notify modes with the web client's labels. Where the hub shows a MESSAGE
-// is not known from the client.
+// Notify modes with the web client's labels. The hub pushes a MESSAGE to
+// every connected client (2026-12-22-notifications N1).
 export const NOTIFY_MODES = {
   MESSAGE: "system_notification_editor_label_Системное",
   PUSH: "send_through_notification_services_editor_label_Отправить",

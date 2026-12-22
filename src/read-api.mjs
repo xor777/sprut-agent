@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { validateReadSelection } from "./read-selection.mjs";
 import { SprutHubError, sanitizeAgentOutput } from "./spruthub-client.mjs";
 import { SprutHubConnection } from "./spruthub-connection.mjs";
@@ -10,13 +11,74 @@ const RETRYABLE_CODES = new Set([
   "timeout",
 ]);
 
+// Below QUIET_MS (home-state.mjs), after which the client replaces a silent
+// connection: a home at rest keeps its own.
+const CHECK_EVERY_MS = 55_000;
+const FIRST_RETRY_MS = 1_000;
+const LAST_RETRY_MS = 60_000;
+
 export function createSprutHubReader({
   env = process.env,
   connection = new SprutHubConnection({ env }),
 } = {}) {
   let client;
+  const closed = new AbortController();
 
   return {
+    // Follows the home until close(). onNotification gets each message the hub
+    // shows its clients, a scenario's notify with mode MESSAGE among them, as
+    // { text, created, icon, level }; what comes without a connection is lost.
+    // onConnection gets true when the home answers and false with the error
+    // when it does not or the connection is gone.
+    async watch({
+      onNotification,
+      onConnection = () => {},
+      checkEveryMs = CHECK_EVERY_MS,
+    }) {
+      const { signal } = closed;
+      let retryMs = FIRST_RETRY_MS;
+      let gone;
+      let isListening = false;
+      while (!signal.aborted) {
+        try {
+          const active = await connection.getClient();
+          if (signal.aborted) return await active.close();
+          client = active;
+          if (!isListening) {
+            isListening = true;
+            active.onNativeEvent(({ server }) => {
+              if (server?.message) {
+                onNotification(safeResult(server.message, connection));
+              }
+            });
+            active.onConnectionGone(() =>
+              gone?.abort(
+                new SprutHubError(
+                  "connection_closed",
+                  "The connection to SprutHub is gone.",
+                ),
+              ),
+            );
+          }
+          // The hub sends events only to who has asked the home something, and
+          // a connection may die without closing.
+          await active.listRooms();
+          gone = new AbortController();
+          retryMs = FIRST_RETRY_MS;
+          onConnection(true);
+          await sleep(checkEveryMs, null, {
+            signal: AbortSignal.any([signal, gone.signal]),
+          });
+        } catch (error) {
+          if (signal.aborted) return;
+          // An interrupted wait carries the loss as its cause.
+          onConnection(false, publicError(error.cause ?? error));
+          await sleep(retryMs, null, { signal }).catch(() => {});
+          retryMs = Math.min(retryMs * 2, LAST_RETRY_MS);
+        }
+      }
+    },
+
     async read(selection) {
       const normalized = validateReadSelection(selection);
       let activeClient;
@@ -67,6 +129,7 @@ export function createSprutHubReader({
     },
 
     async close() {
+      closed.abort();
       if (!client) return;
       const activeClient = client;
       client = undefined;
