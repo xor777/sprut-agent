@@ -3071,6 +3071,13 @@ test("a command that did not get through is told, and the remote shows what is, 
     bot.lines().some((line) => /не прошла|не подтвердил/.test(line)),
     false,
   );
+
+  // A command lost on the way is sent again when pressed again.
+  const chandelierOn = bot.button("Выкл", 0);
+  bot.hub.loseNext("characteristic.update");
+  assert.match(await bot.press(1001, chandelierOn), /^Люстра: .*не подтвердил/);
+  await bot.press(1001, chandelierOn);
+  await waitFor(() => bot.lines()[2] === "Вкл|−|+");
 });
 
 test("only the owner's press in the remote's own chat counts", async (t) => {
