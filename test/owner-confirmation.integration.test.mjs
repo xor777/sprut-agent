@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -27,7 +27,9 @@ const RUNNER = "23";
 const LEAK_ACC = 60;
 const LEAK_CHILD = "00158d0001a2b3c4";
 const LEAK_WINDOW = `Controller/zigbee_1/Child/${LEAK_CHILD}/`;
+const TEMPLATE_REF = `${HOME_REF}/catalog/INTERNAL/zigbee/${encodeURIComponent("/1.json")}`;
 const TELEGRAM_WINDOW = "Notification/telegram_1/";
+const LEAK_WINDOW_REF = `${HOME_REF}/window/${encodeURIComponent(LEAK_WINDOW)}`;
 const LAMP_SERVICE_REF = `${HOME_REF}/accessory/16/service/13`;
 const LAMP_ON_REF = `${LAMP_SERVICE_REF}/characteristic/14`;
 
@@ -74,6 +76,16 @@ function setsLeakSensor(index, name) {
         },
       ],
     },
+  };
+}
+
+function linkedDevice(id, name) {
+  return {
+    extensionKey: "Controller:zigbee_1",
+    id,
+    name,
+    online: true,
+    paired: true,
   };
 }
 
@@ -142,6 +154,25 @@ async function startHome(t, { faults } = {}) {
     label: { text: "Telegram" },
     options: [button("Logout", "Выйти", "BUTTON")],
   };
+  hub.state.catalogs = [
+    ...(hub.state.catalogs ?? []),
+    {
+      active: true,
+      store: "INTERNAL",
+      controller: "zigbee",
+      file: "/1.json",
+      write: true,
+      manufacturer: "Tuya",
+      model: "TS011F",
+      manufacturerIds: ["_TZ3000"],
+      modelIds: ["TS011F"],
+      availableServices: [],
+      template: JSON.stringify({ manufacturer: "Tuya", model: "TS011F" }),
+      deviceCount: 1,
+      devices: [linkedDevice(LEAK_CHILD, "Датчик протечки")],
+      accessories: [],
+    },
+  ];
   const stateDirectory = await mkdtemp(
     path.join(tmpdir(), "sprut-agent-owner-confirmation-"),
   );
@@ -201,6 +232,109 @@ function prepareScenarioDelete(client, index) {
   });
 }
 
+function prepare(client, input) {
+  return call(client, "prepare_native_change", {
+    ...input,
+    reason: "Владелец попросил",
+  });
+}
+
+function apply(client, { change_ref: changeRef }) {
+  return call(client, "apply_native_change", { change_ref: changeRef });
+}
+
+async function make(client, input) {
+  const applied = await apply(client, await prepare(client, input));
+  assert.equal(applied.status, "applied", JSON.stringify(applied));
+  return applied;
+}
+
+function widget(columnRef, name) {
+  return {
+    operation: "dashboard_widget_create",
+    target_ref: columnRef,
+    widget: { type: "service", name, item_refs: [LAMP_SERVICE_REF] },
+  };
+}
+
+// One thing of each kind whose deletion waits for the owner, with the
+// question it is to bring.
+async function furnish(client, hub) {
+  const button = await make(client, {
+    operation: "virtual_device",
+    target_ref: HOME_REF,
+    room_ref: `${HOME_REF}/room/3`,
+    name: "Кнопка\nгостям",
+    value: "Switch",
+  });
+  const buttonRef = button.device.ref;
+  const buttonId = Number(buttonRef.split("/").at(-1));
+  hub.state.scenarios.push({
+    ...structuredClone(hub.state.scenarios.find(({ index }) => index === "60")),
+    index: "70",
+    name: "Свет: password=hunter2secret",
+  });
+  hub.state.scenarios.at(-1).data = hub.state.scenarios
+    .at(-1)
+    .data.replaceAll(`"aId":${LEAK_ACC}`, `"aId":${buttonId}`);
+  const dashboard = await make(client, {
+    operation: "dashboard_create",
+    target_ref: HOME_REF,
+    name: "Гостиная",
+    column_names: ["Свет"],
+  });
+  const columnRef = dashboard.created_columns[0].ref;
+  await make(client, widget(columnRef, "Торшер"));
+  return {
+    dashboardId: Number(dashboard.created_dashboard_ref.split("/").at(-1)),
+    columnRef,
+    deletions: [
+      [
+        {
+          operation: "scenario_delete",
+          target_ref: `${HOME_REF}/scenario/${NIGHT}`,
+        },
+        "Удалить сценарий «Ночной режим»?\n\nЕго запускает или переключает сценарий «Кнопка: ночь». Эта часть в нём перестанет работать.\n\nСам сценарий потом можно вернуть, эти связи нет.",
+      ],
+      [
+        {
+          operation: "window_button",
+          target_ref: LEAK_WINDOW_REF,
+          option_key: "Remove",
+        },
+        "Удалить устройство «Датчик протечки» в комнате «Ванная»?\n\nПерестанут с ним работать сценарии: «Полив», «Сирена», «Ночь», «Уход», «Отпуск» и ещё 2.\n\nВернуть потом не получится, только подключать к хабу заново.",
+      ],
+      [
+        { operation: "virtual_device_delete", target_ref: buttonRef },
+        "Удалить виртуальное устройство «Кнопка гостям» в комнате «Гостиная»?\n\nПерестанет с ним работать сценарий «[REDACTED]».\n\nСамо устройство потом можно вернуть, эти связи нет.",
+      ],
+      [
+        {
+          operation: "dashboard_delete",
+          target_ref: dashboard.created_dashboard_ref,
+        },
+        "Удалить дашборд «Гостиная»?\n\nВместе с ним уйдёт виджет «Торшер».\n\nПотом можно вернуть.",
+      ],
+      [
+        { operation: "dashboard_column_delete", target_ref: columnRef },
+        "Удалить колонку «Свет» с дашборда «Гостиная»?\n\nВместе с ней уйдёт виджет «Торшер».\n\nПотом можно вернуть.",
+      ],
+      [
+        { operation: "catalog_template_delete", target_ref: TEMPLATE_REF },
+        "Удалить шаблон устройства «Tuya TS011F»?\n\nПо нему работает устройство «Датчик протечки». После перезагрузки хаба или нового подключения оно может работать иначе.\n\nПотом можно вернуть.",
+      ],
+      [
+        {
+          operation: "window_button",
+          target_ref: `${HOME_REF}/window/${encodeURIComponent(TELEGRAM_WINDOW)}`,
+          option_key: "Logout",
+        },
+        "Выйти из Telegram на хабе?\n\nХаб перестанет присылать уведомления в Telegram, пока не войти снова.\n\nОтменить это потом нельзя, только войти заново.",
+      ],
+    ],
+  };
+}
+
 function hasScenario(hub, index) {
   return hub.state.scenarios.some((scenario) => scenario.index === index);
 }
@@ -232,7 +366,7 @@ test("a scenario others run is deleted only after the owner's yes, asked once", 
   });
   assert.equal(applied.status, "applied", JSON.stringify(applied));
   assert.deepEqual(questions, [
-    "Удалить сценарий «Ночной режим»?\n\nЕго запускают или переключают сценарии: «Кнопка: ночь». Эта часть в них перестанет работать.\n\nСам сценарий потом можно вернуть, эти связи нет.",
+    "Удалить сценарий «Ночной режим»?\n\nЕго запускает или переключает сценарий «Кнопка: ночь». Эта часть в нём перестанет работать.\n\nСам сценарий потом можно вернуть, эти связи нет.",
   ]);
   assert.equal(aliveWhileAsking, true, "nothing is sent while the owner reads");
   assert.equal(hasScenario(hub, NIGHT), false);
@@ -330,7 +464,6 @@ test("what the owner did not hear of stops the deletion, and the new change asks
   assert.equal(stopped.status, "conflict", JSON.stringify(stopped));
   assert.equal(stopped.conflict_reason, "dependencies_changed");
   assert.equal(stopped.next.tool, "prepare_native_change");
-  assert.doesNotMatch(stopped.message, /tell the owner/);
   assert.equal(hasScenario(hub, NIGHT), true);
 
   const again = await call(
@@ -437,132 +570,180 @@ test("a deletion nothing depends on and its undo ask nothing", async (t) => {
 test("each kind of deletion says what goes, what breaks and whether it comes back", async (t) => {
   const home = await startHome(t);
   const { hub } = home;
-  hub.state.catalogs = [
-    ...(hub.state.catalogs ?? []),
-    {
-      active: true,
-      store: "INTERNAL",
-      controller: "zigbee",
-      file: "/1.json",
-      write: true,
-      manufacturer: "Tuya",
-      model: "TS011F",
-      manufacturerIds: ["_TZ3000"],
-      modelIds: ["TS011F"],
-      availableServices: [],
-      template: JSON.stringify({ manufacturer: "Tuya", model: "TS011F" }),
-      deviceCount: 1,
-      devices: [
-        {
-          extensionKey: "Controller:zigbee_1",
-          id: LEAK_CHILD,
-          name: "Датчик протечки",
-          online: true,
-          paired: true,
-        },
-      ],
-      accessories: [],
-    },
-  ];
   const { client, questions } = await connect(t, home, {});
-  const make = async (input) => {
-    const prepared = await call(client, "prepare_native_change", {
-      ...input,
-      reason: "Подготовить дом к проверке",
-    });
-    return call(client, "apply_native_change", {
-      change_ref: prepared.change_ref,
-    });
-  };
-  const button = await make({
-    operation: "virtual_device",
-    target_ref: HOME_REF,
-    room_ref: `${HOME_REF}/room/3`,
-    name: "Кнопка\nгостям",
-    value: "Switch",
-  });
-  const buttonRef = button.device.ref;
-  const buttonId = Number(buttonRef.split("/").at(-1));
-  hub.state.scenarios.push({
-    ...structuredClone(hub.state.scenarios.find(({ index }) => index === "60")),
-    index: "70",
-    name: "Свет: password=hunter2secret",
-  });
-  hub.state.scenarios.at(-1).data = hub.state.scenarios
-    .at(-1)
-    .data.replaceAll(`"aId":${LEAK_ACC}`, `"aId":${buttonId}`);
-  const dashboard = await make({
-    operation: "dashboard_create",
-    target_ref: HOME_REF,
-    name: "Гостиная",
-    column_names: ["Свет"],
-  });
-  const columnRef = dashboard.created_columns[0].ref;
-  await make({
-    operation: "dashboard_widget_create",
-    target_ref: columnRef,
-    widget: {
-      type: "service",
-      name: "Торшер",
-      item_refs: [LAMP_SERVICE_REF],
-    },
-  });
+  const { deletions } = await furnish(client, hub);
   const before = writes(hub).length;
   assert.deepEqual(questions, []);
-
-  const wanted = [
-    [
-      {
-        operation: "window_button",
-        target_ref: `${HOME_REF}/window/${encodeURIComponent(LEAK_WINDOW)}`,
-        option_key: "Remove",
-      },
-      "Удалить устройство «Датчик протечки» (Ванная)?\n\nПерестанут с ним работать сценарии: «Полив», «Сирена», «Ночь», «Уход», «Отпуск» и ещё 2.\n\nВернуть потом не получится, только подключать к хабу заново.",
-    ],
-    [
-      { operation: "virtual_device_delete", target_ref: buttonRef },
-      "Удалить виртуальное устройство «Кнопка гостям» (Гостиная)?\n\nПерестанут с ним работать сценарии: «[REDACTED]».\n\nСамо устройство потом можно вернуть, эти связи нет.",
-    ],
-    [
-      {
-        operation: "dashboard_delete",
-        target_ref: dashboard.created_dashboard_ref,
-      },
-      "Удалить дашборд «Гостиная»?\n\nВместе с ним уйдут виджеты: «Торшер».\n\nПотом можно вернуть.",
-    ],
-    [
-      { operation: "dashboard_column_delete", target_ref: columnRef },
-      "Удалить с дашборда колонку «Свет»?\n\nВместе с ней уйдут виджеты: «Торшер».\n\nПотом можно вернуть.",
-    ],
-    [
-      {
-        operation: "catalog_template_delete",
-        target_ref: `${HOME_REF}/catalog/INTERNAL/zigbee/${encodeURIComponent("/1.json")}`,
-      },
-      "Удалить шаблон устройства «Tuya TS011F»?\n\nПо нему работают устройства: «Датчик протечки». После перезагрузки хаба или нового подключения они могут работать иначе.\n\nПотом можно вернуть.",
-    ],
-    [
-      {
-        operation: "window_button",
-        target_ref: `${HOME_REF}/window/${encodeURIComponent(TELEGRAM_WINDOW)}`,
-        option_key: "Logout",
-      },
-      "Выйти из Telegram на хабе?\n\nХаб перестанет присылать уведомления в Telegram, пока не войти снова.\n\nОтменить это потом нельзя, только войти заново.",
-    ],
-  ];
-  for (const [input, question] of wanted) {
-    const prepared = await call(client, "prepare_native_change", {
-      ...input,
-      reason: "Владелец попросил",
-    });
+  for (const [input, question] of deletions) {
+    const prepared = await prepare(client, input);
     assert.equal(prepared.tell_owner, undefined, prepared.tell_owner);
     assert.equal(prepared.next?.tool, "apply_native_change");
-    const result = await call(client, "apply_native_change", {
-      change_ref: prepared.change_ref,
-    });
+    const result = await apply(client, prepared);
     assert.equal(result.owner_answer, "declined", JSON.stringify(result));
     assert.equal(questions.at(-1), question);
   }
-  assert.equal(questions.length, wanted.length);
-  assert.equal(writes(hub).length, before, "six times no: nothing was sent");
+  assert.equal(questions.length, deletions.length);
+  assert.equal(writes(hub).length, before, "each time no: nothing was sent");
+});
+
+test("a change undone before it was applied still waits for the owner's yes", async (t) => {
+  const home = await startHome(t);
+  const { hub } = home;
+  const { client, questions } = await connect(t, home, {});
+  const { deletions } = await furnish(client, hub);
+  const before = writes(hub).length;
+  for (const operation of [
+    "dashboard_delete",
+    "dashboard_column_delete",
+    "catalog_template_delete",
+  ]) {
+    const [input, question] = deletions.find(
+      ([{ operation: kind }]) => kind === operation,
+    );
+    const change = await prepare(client, input);
+    await call(client, "restore_native_change", {
+      change_ref: change.change_ref,
+    });
+    const result = await apply(client, change);
+    assert.equal(result.owner_answer, "declined", JSON.stringify(result));
+    assert.equal(questions.at(-1), question);
+  }
+  assert.equal(questions.length, 3);
+  assert.equal(writes(hub).length, before);
+});
+
+test("a deletion that took effect while its reply was lost is neither asked nor sent again", async (t) => {
+  const home = await startHome(t, {
+    faults: { droppedReply: [{ method: "scenario.delete", applied: true }] },
+  });
+  const { hub } = home;
+  const first = await connect(t, home, {
+    answer: () => ({ action: "accept", content: {} }),
+  });
+  const change = await prepareScenarioDelete(first.client, NIGHT);
+  const lost = await apply(first.client, change);
+  assert.ok(["applied", "uncertain"].includes(lost.status), lost.status);
+  assert.equal(hasScenario(hub, NIGHT), false);
+  await first.client.close();
+
+  const second = await connect(t, home, {});
+  const again = await apply(second.client, change);
+  assert.equal(again.status, "applied", JSON.stringify(again));
+  assert.equal(again.owner_answer, undefined);
+  assert.deepEqual([first.questions.length, second.questions.length], [1, 0]);
+  assert.deepEqual(writes(hub), ["scenario.delete"]);
+});
+
+test("a no that comes after another dialog deleted it says so", async (t) => {
+  const home = await startHome(t);
+  const { hub } = home;
+  const asked = Promise.withResolvers();
+  const answered = Promise.withResolvers();
+  const slow = await connect(t, home, {
+    answer: () => {
+      asked.resolve();
+      return answered.promise;
+    },
+  });
+  const quick = await connect(t, home, {
+    answer: () => ({ action: "accept", content: {} }),
+  });
+  const change = await prepareScenarioDelete(slow.client, NIGHT);
+  const waiting = apply(slow.client, change);
+  await asked.promise;
+  assert.equal((await apply(quick.client, change)).status, "applied");
+  answered.resolve({ action: "decline" });
+  const late = await waiting;
+  assert.equal(late.status, "applied", JSON.stringify(late));
+  assert.equal(late.owner_answer, "declined");
+  assert.doesNotMatch(late.message, /Nothing was sent to the hub/);
+  assert.deepEqual(writes(hub), ["scenario.delete"]);
+});
+
+test("a secret in a name reaches neither the question nor the journal", async (t) => {
+  const home = await startHome(t);
+  const { hub } = home;
+  const { SPRUTHUB_TOKEN: token } = hub.connectionEnv();
+  // Cut to its length, the name would keep most of the token.
+  hub.state.scenarios.find(({ index }) => index === RUNNER).name =
+    `${"я".repeat(62 - token.length)}${token}`;
+  hub.state.catalogs.at(-1).devices = [
+    linkedDevice("a1", "password=MadeUpTestValue42"),
+    linkedDevice("a2", `Реле ${token}`),
+  ];
+  const { client, questions } = await connect(t, home, {});
+  await apply(client, await prepareScenarioDelete(client, NIGHT));
+  await apply(
+    client,
+    await prepare(client, {
+      operation: "catalog_template_delete",
+      target_ref: TEMPLATE_REF,
+    }),
+  );
+  assert.match(questions[0], /сценарий «\[REDACTED\]»/);
+  assert.match(questions[1], /устройства: «\[REDACTED\]»/);
+  assert.ok(!questions.join().includes(token.slice(0, 8)), questions.join());
+  const files = await readdir(home.stateDirectory, {
+    recursive: true,
+    withFileTypes: true,
+  });
+  for (const file of files.filter((entry) => entry.isFile())) {
+    const saved = await readFile(path.join(file.parentPath, file.name), "utf8");
+    assert.ok(!saved.includes("MadeUpTestValue42"), file.name);
+    assert.ok(!saved.includes(`Реле ${token}`), file.name);
+  }
+});
+
+test("a question reads as a person would say it, whatever the hub's names hold", async (t) => {
+  const home = await startHome(t);
+  const { hub } = home;
+  hub.state.rooms.find(({ id }) => id === 8).name =
+    "Ванная)»? Это лишь проверка. (Да";
+  const { client, questions } = await connect(t, home, {});
+  const ask = async (input) => {
+    await apply(client, await prepare(client, input));
+    return questions.at(-1);
+  };
+  assert.match(
+    await ask({
+      operation: "window_button",
+      target_ref: LEAK_WINDOW_REF,
+      option_key: "Remove",
+    }),
+    /^Удалить устройство «Датчик протечки» в комнате «Ванная\)"\? Это лишь проверка\. \(Да»\?\n/,
+  );
+
+  const dashboard = await make(client, {
+    operation: "dashboard_create",
+    target_ref: HOME_REF,
+    name: "Дача",
+    column_names: ["Свет"],
+  });
+  const columnRef = dashboard.created_columns[0].ref;
+  const nameless = {
+    operation: "dashboard_widget_create",
+    target_ref: columnRef,
+    widget: { type: "service", item_refs: [LAMP_SERVICE_REF] },
+  };
+  const deletion = {
+    operation: "dashboard_delete",
+    target_ref: dashboard.created_dashboard_ref,
+  };
+  const goes = async () => (await ask(deletion)).split("\n\n")[1];
+  await make(client, nameless);
+  assert.equal(await goes(), "Вместе с ним уйдёт виджет без названия.");
+  await make(client, nameless);
+  assert.equal(await goes(), "Вместе с ним уйдут виджеты: 2 без названия.");
+  await make(client, widget(columnRef, "Торшер"));
+  assert.equal(
+    await goes(),
+    "Вместе с ним уйдут виджеты: «Торшер» и ещё 2 без названия.",
+  );
+  for (const name of ["Бра", "Люстра", "Ночник", "Лента", "Кухня"]) {
+    await make(client, widget(columnRef, name));
+  }
+  assert.equal(
+    await goes(),
+    "Вместе с ним уйдут виджеты: «Торшер», «Бра», «Люстра», «Ночник», «Лента» и ещё 3.",
+  );
 });

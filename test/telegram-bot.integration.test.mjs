@@ -2437,8 +2437,8 @@ test("the owner refuses by button or answers a question in words", async (t) => 
 
   for (const [words, action, shown] of [
     ["Да!", "accept", "Удаляю."],
-    ["да, удаляй", "accept", "Удаляю."],
-    ["Удали", "accept", "Удаляю."],
+    ["удаляй", "accept", "Удаляю."],
+    [" Удали. ", "accept", "Удаляю."],
     ["Нет.", "decline", "Не удаляю."],
     ["не надо", "decline", "Не удаляю."],
   ]) {
@@ -2462,18 +2462,54 @@ test("the owner refuses by button or answers a question in words", async (t) => 
 
 test("anything else the owner writes closes the question without a yes and is then answered", async (t) => {
   const bot = await startOwnerQuestionBot(t);
+  const stranger = { id: 6666, is_bot: false, first_name: "Гость" };
+  let asked = 0;
+  for (const [words, extra] of [
+    ["да подожди, что за сценарий?", {}],
+    ["да?", {}],
+    ["да 👎", {}],
+    // Somebody else's yes, passed on.
+    [
+      "да",
+      { forward_origin: { type: "user", date: 1, sender_user: stranger } },
+    ],
+    // A yes to an older message of the chat.
+    ["удаляй", { reply_to_message: { message_id: 1 } }],
+  ]) {
+    bot.write(1001, "[ASK_OWNER]");
+    asked += 1;
+    await waitFor(
+      () =>
+        bot.tg.sentMessages(1001).filter(({ reply_markup: m }) => m).length ===
+        asked,
+    );
+    const { yes } = await bot.question();
+    bot.write(1001, words, extra);
+    // The question's turn ends with «владелец: …», the message gets its own.
+    await waitFor(() => bot.texts(1001).length === asked * 3);
+    assert.match(bot.texts(1001).at(-1), new RegExp(words.split("?")[0]));
+    const answers = await bot.answers();
+    assert.deepEqual(answers.at(-1), { action: "cancel" }, words);
+    assert.equal(answers.length, asked);
+    assert.match(
+      bot.tg.editedMessages(1001).at(-1).text,
+      /\n\nВопрос снят, ничего не удалил\.$/,
+    );
+    assert.equal(await bot.press(1001, yes), "Эта кнопка уже не действует.");
+  }
+  // A reply to the question itself is an answer.
   bot.write(1001, "[ASK_OWNER]");
-  const { yes } = await bot.question();
-  bot.write(1001, "да подожди, что за сценарий?");
-  await waitFor(() =>
-    bot.texts(1001).some((text) => text.includes("что за сценарий?")),
+  await waitFor(
+    () =>
+      bot.tg.sentMessages(1001).filter(({ reply_markup: m }) => m).length ===
+      asked + 1,
   );
-  assert.deepEqual(await bot.answers(), [{ action: "cancel" }]);
-  assert.match(
-    bot.tg.editedMessages(1001)[0].text,
-    /\n\nВопрос снят, ничего не удалил\.$/,
-  );
-  assert.equal(await bot.press(1001, yes), "Эта кнопка уже не действует.");
+  // The mock numbers a message by the calls made before it.
+  const messageId =
+    bot.tg.calls.findLastIndex(({ body }) => body?.reply_markup) + 1;
+  bot.write(1001, "да", { reply_to_message: { message_id: messageId } });
+  await waitFor(async () => (await bot.answers()).length === asked + 1);
+  assert.equal((await bot.answers()).at(-1).action, "accept");
 });
 
 test("a question without an answer expires, and a late press does nothing", async (t) => {
