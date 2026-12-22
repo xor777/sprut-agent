@@ -949,6 +949,39 @@ rl.on("line", async (line) => {
       return;
     }
 
+    if (prompt.includes("[LATE_COMMENTARY]")) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      send({
+        jsonrpc: "2.0",
+        method: "item/completed",
+        params: {
+          threadId,
+          turnId,
+          item: {
+            type: "agentMessage",
+            phase: "commentary",
+            text: "Смотрю датчики.",
+          },
+        },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      send({
+        jsonrpc: "2.0",
+        method: "item/completed",
+        params: {
+          threadId,
+          turnId,
+          item: {
+            type: "agentMessage",
+            phase: "final_answer",
+            text: "Все датчики на связи.",
+          },
+        },
+      });
+      finish("completed");
+      return;
+    }
+
     if (prompt.includes("[LONG_SILENT]")) {
       await new Promise((resolve) => setTimeout(resolve, 210));
       send({
@@ -2713,7 +2746,7 @@ test("TelegramBotRunner keeps a single silent in-place progress status on long t
   );
 
   // 1. Long turn with NO commentary (also warms up the app-server child):
-  //    silent fallback "Работаю над запросом…", kept in chat, final reply sent after it
+  //    the owner sees "typing" and then the reply, never a stock phrase in between
   const callsBeforeSilent = harness.tg.calls.length;
   harness.tg.pushUpdate(makePrivateMessageUpdate(701, 1001, "[LONG_SILENT]"));
   await waitFor(() =>
@@ -2731,17 +2764,42 @@ test("TelegramBotRunner keeps a single silent in-place progress status on long t
         c.body.chat_id === 1001,
     );
   assert.deepEqual(
-    silentTurnCalls.map((c) => c.method),
-    ["sendMessage", "sendMessage"],
+    silentTurnCalls.map((c) => c.body.text),
+    ["Готово без комментариев."],
+    "a slow turn without notes must bring only the reply",
   );
-  assert.equal(silentTurnCalls[0].body.disable_notification, true);
-  assert.equal(silentTurnCalls[0].body.text, "Работаю над запросом…");
-  assert.equal(silentTurnCalls[1].body.disable_notification, undefined);
-  assert.equal(silentTurnCalls[1].body.text, "Готово без комментариев.");
+  assert.equal(silentTurnCalls[0].body.disable_notification, undefined);
+  assert.ok(
+    harness.tg.calls
+      .slice(callsBeforeSilent)
+      .some((c) => c.method === "sendChatAction" && c.body.action === "typing"),
+    "the owner must still see that the bot is busy",
+  );
+
+  // 1b. The first note comes after the delay: it is shown when it comes
+  const callsBeforeLate = harness.tg.calls.length;
+  harness.tg.pushUpdate(
+    makePrivateMessageUpdate(702, 1001, "[LATE_COMMENTARY]"),
+  );
+  await waitFor(() =>
+    harness.tg
+      .sentMessages(1001)
+      .some((m) => m.text === "Все датчики на связи."),
+  );
+  const lateSends = harness.tg.calls
+    .slice(callsBeforeLate)
+    .filter((c) => c.method === "sendMessage" && c.body.chat_id === 1001);
+  assert.deepEqual(
+    lateSends.map((c) => [c.body.text, c.body.disable_notification]),
+    [
+      ["Смотрю датчики.", true],
+      ["Все датчики на связи.", undefined],
+    ],
+  );
 
   // 2. Fast turn on warm session (< progressDelayMs): ZERO progress messages, ZERO edits, ZERO deletes
   const callsBeforeFast = harness.tg.calls.length;
-  harness.tg.pushUpdate(makePrivateMessageUpdate(702, 1001, "Быстрый запрос"));
+  harness.tg.pushUpdate(makePrivateMessageUpdate(703, 1001, "Быстрый запрос"));
   await waitFor(() =>
     harness.tg
       .sentMessages(1001)
@@ -2769,7 +2827,7 @@ test("TelegramBotRunner keeps a single silent in-place progress status on long t
   const callsBeforeCommentary = harness.tg.calls.length;
   harness.tg.pushUpdate(
     makePrivateMessageUpdate(
-      703,
+      704,
       1001,
       `[LONG_COMMENTARY] SECRET=${TEST_TOKEN}`,
     ),
@@ -2854,14 +2912,14 @@ test("TelegramBotRunner keeps a single silent in-place progress status on long t
     "all progress edits must finish before the final reply",
   );
 
-  // 4. Long turn that times out -> status message kept in chat, error reply sent after it
+  // 4. Long turn that times out without a note -> only the error reply
   const callsBeforeTimeout = harness.tg.calls.length;
-  harness.tg.pushUpdate(makePrivateMessageUpdate(704, 1001, "[HANG]"));
+  harness.tg.pushUpdate(makePrivateMessageUpdate(705, 1001, "[HANG]"));
   await waitFor(() => {
     const after = harness.tg.calls
       .slice(callsBeforeTimeout)
       .filter((c) => c.method === "sendMessage" && c.body.chat_id === 1001);
-    return after.length >= 2;
+    return after.length >= 1;
   });
   const timeoutCalls = harness.tg.calls
     .slice(callsBeforeTimeout)
@@ -2872,10 +2930,9 @@ test("TelegramBotRunner keeps a single silent in-place progress status on long t
     );
   assert.deepEqual(
     timeoutCalls.map((c) => c.method),
-    ["sendMessage", "sendMessage"],
+    ["sendMessage"],
   );
-  assert.equal(timeoutCalls[0].body.disable_notification, true);
-  assert.equal(timeoutCalls[1].body.disable_notification, undefined);
+  assert.equal(timeoutCalls[0].body.disable_notification, undefined);
 
   await runner.stop();
 
@@ -2893,7 +2950,7 @@ test("TelegramBotRunner keeps a single silent in-place progress status on long t
   await runnerSlowEdit.start();
   harness.onCleanup(() => runnerSlowEdit.stop());
 
-  harness.tg.pushUpdate(makePrivateMessageUpdate(705, 1001, "Прогрев flush"));
+  harness.tg.pushUpdate(makePrivateMessageUpdate(706, 1001, "Прогрев flush"));
   await waitFor(() =>
     harness.tg
       .sentMessages(1001)
@@ -2902,7 +2959,7 @@ test("TelegramBotRunner keeps a single silent in-place progress status on long t
 
   const callsBeforeFlush = harness.tg.calls.length;
   harness.tg.pushUpdate(
-    makePrivateMessageUpdate(706, 1001, "[LONG_COMMENTARY] SECRET=none"),
+    makePrivateMessageUpdate(707, 1001, "[LONG_COMMENTARY] SECRET=none"),
   );
   await waitFor(() =>
     harness.tg.calls
