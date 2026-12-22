@@ -2507,6 +2507,7 @@ async function applyDashboardWidgetMove(ctx, change) {
 // records back to applied.
 
 export async function getDashboardChange(ctx, change) {
+  Object.assign(change, followRecreated(change, await ctx.store.list()));
   switch (change.kind) {
     case DASHBOARD_CREATE:
       return getDashboardCreate(ctx, change);
@@ -3535,8 +3536,130 @@ async function getDashboardWidgetMove(ctx, change) {
 
 // ---- Restore (Undo) --------------------------------------------------------
 
-async function findLaterAppliedChange(ctx, change, kinds) {
+// ---- Objects put back under new ids ------------------------------------------
+
+const DELETION_KINDS = new Set([
+  DASHBOARD_DELETE,
+  DASHBOARD_COLUMN_DELETE,
+  DASHBOARD_WIDGET_DELETE,
+]);
+
+// An undone deletion puts its dashboard, column or widgets back under new ids.
+// The undo of an earlier change follows them there. Deletions are taken in the
+// order they were undone: each knows the ids that held when it was, and keeps
+// them, as the others are followed by them.
+function followRecreated(change, stored) {
+  if (change.native_write_sent !== true || isUndoneDeletion(change)) {
+    return change;
+  }
+  let followed = change;
+  for (const deletion of undoneDeletions(stored)) {
+    if (
+      deletion.home_ref === change.home_ref &&
+      deletion.dashboard_id ===
+        (followed.dashboard_id ?? followed.created_dashboard_id) &&
+      isAppliedAfter(deletion, change)
+    ) {
+      followed = withNewIds(followed, recreatedIds(deletion));
+    }
+  }
+  return followed;
+}
+
+function isUndoneDeletion({ kind, write_intent: intent }) {
+  return DELETION_KINDS.has(kind) && intent?.direction === "restore";
+}
+
+function undoneDeletions(stored) {
+  return stored
+    .filter(isUndoneDeletion)
+    .toSorted((left, right) =>
+      left.write_intent.at.localeCompare(right.write_intent.at),
+    );
+}
+
+async function listFollowed(ctx) {
   const stored = await ctx.store.list();
+  const undone = undoneDeletions(stored);
+  return stored
+    .filter(({ kind }) => isDashboardChangeKind(kind))
+    .map((change) => followRecreated(change, undone));
+}
+
+// The new ids of what the undo of a deletion has put back so far, by old id.
+function recreatedIds(deletion) {
+  const { kind, baseline_snapshot: before } = deletion;
+  const ids = { dashboard: new Map(), column: new Map(), widget: new Map() };
+  const note = (type, id, createdId) => {
+    if (createdId !== undefined) ids[type].set(id, createdId);
+  };
+  const noteWidgets = (widgets, steps) => {
+    for (const [index, step] of (steps ?? []).entries()) {
+      note("widget", widgets[index].id, step.created_id);
+    }
+  };
+  if (kind === DASHBOARD_DELETE) {
+    note("dashboard", deletion.dashboard_id, deletion.recreated_dashboard_id);
+    for (const [index, step] of (deletion.recreation_plan ?? []).entries()) {
+      note("column", before.columns[index].id, step.created_id);
+      noteWidgets(before.columns[index].widgets, step.widgets);
+    }
+  } else if (kind === DASHBOARD_COLUMN_DELETE) {
+    note("column", deletion.column_id, deletion.recreated_column_id);
+    noteWidgets(before.widgets, deletion.recreation_widgets);
+  } else {
+    note("widget", deletion.widget_id, deletion.recreated_widget_id);
+  }
+  return ids;
+}
+
+const ID_FIELDS = {
+  dashboard_id: "dashboard",
+  created_dashboard_id: "dashboard",
+  column_id: "column",
+  source_column_id: "column",
+  created_column_id: "column",
+  widget_id: "widget",
+  created_widget_id: "widget",
+};
+const LISTED_IDS = {
+  columns: "column",
+  created_columns: "column",
+  widgets: "widget",
+};
+
+// A copy of a stored change, or of a part of it, with the new ids. The content
+// of a widget is left as it is: it names devices, not parts of the dashboard.
+function withNewIds(value, ids, listed) {
+  if (Array.isArray(value)) {
+    return value.map((entry) => withNewIds(entry, ids, listed));
+  }
+  if (!isRecord(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([field, held]) => {
+      const type = field === "id" ? listed : ID_FIELDS[field];
+      if (type) return [field, ids[type].get(held) ?? held];
+      if (field === "payload") return [field, held];
+      if (typeof held === "string" && field.endsWith("ref")) {
+        return [field, withNewRef(held, ids)];
+      }
+      return [field, withNewIds(held, ids, LISTED_IDS[field])];
+    }),
+  );
+}
+
+function withNewRef(ref, ids) {
+  return ref.replace(
+    /\/dashboard\/(\d+)(?:\/(column|widget)\/(\d+))?$/,
+    (_, dashboardId, type, id) =>
+      `/dashboard/${ids.dashboard.get(Number(dashboardId)) ?? dashboardId}${
+        type ? `/${type}/${ids[type].get(Number(id)) ?? id}` : ""
+      }`,
+  );
+}
+
+async function findLaterAppliedChange(ctx, change, kinds) {
+  const stored = await listFollowed(ctx);
   const kindSet = new Set(kinds);
   return latestApplied(
     stored.filter(
@@ -3552,7 +3675,7 @@ async function findLaterAppliedChange(ctx, change, kinds) {
 }
 
 async function findLaterAppliedDashboardLayoutChange(ctx, change) {
-  const stored = await ctx.store.list();
+  const stored = await listFollowed(ctx);
   const affectedColumnIds = new Set(
     (change.baseline_columns ?? []).map(({ column_id }) => column_id),
   );
@@ -3591,6 +3714,7 @@ async function findLaterAppliedDashboardLayoutChange(ctx, change) {
 
 export async function restoreDashboardChange(ctx, change) {
   if (change.status === "restored") return ctx.publicStored(change);
+  Object.assign(change, followRecreated(change, await ctx.store.list()));
   // Single shared pre-write gate across all 10 dashboard operations:
   // prepared, hub-refused not_applied, or pre-write conflict (native_write_sent=false)
   // must NEVER write to the hub or recreate/overwrite owner state.
