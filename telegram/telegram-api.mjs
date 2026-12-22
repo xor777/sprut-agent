@@ -331,28 +331,13 @@ export class TelegramApi {
       link_preview_options: DISABLED_LINK_PREVIEW,
     };
 
-    const callEdit = async (params) => {
-      try {
-        return await this.call("editMessageText", params, callOptions);
-      } catch (error) {
-        if (
-          error instanceof TelegramApiError &&
-          error.status === 400 &&
-          TELEGRAM_NOT_MODIFIED_ERROR_RE.test(error.message)
-        ) {
-          return null;
-        }
-        throw error;
-      }
-    };
-
     if (parseMode === null || parseMode === false) {
       const plainChunk = splitTelegramMessage(
         trimmed,
         MAX_TELEGRAM_MESSAGE_LENGTH,
       )[0];
       if (!plainChunk) return null;
-      return callEdit({ ...baseParams, text: plainChunk });
+      return this.#edit({ ...baseParams, text: plainChunk }, callOptions);
     }
 
     const chunk = splitTelegramHtmlChunks(
@@ -362,46 +347,48 @@ export class TelegramApi {
     if (!chunk) return null;
 
     try {
-      return await callEdit({
-        ...baseParams,
-        text: chunk.html,
-        parse_mode: "HTML",
-      });
+      return await this.#edit(
+        { ...baseParams, text: chunk.html, parse_mode: "HTML" },
+        callOptions,
+      );
     } catch (error) {
       if (
         error instanceof TelegramApiError &&
         error.status === 400 &&
         TELEGRAM_HTML_PARSE_ERROR_RE.test(error.message)
       ) {
-        return callEdit({ ...baseParams, text: chunk.plain });
+        return this.#edit({ ...baseParams, text: chunk.plain }, callOptions);
       }
       throw error;
     }
   }
 
-  // https://core.telegram.org/bots/api/rich-messages.md; names are data, so
-  // nothing in them becomes a link.
-  sendRichMessage(chatId, html, options = {}) {
-    return this.call(
-      "sendRichMessage",
-      {
-        chat_id: chatId,
-        rich_message: { html: this.#scrub(html), skip_entity_detection: true },
-      },
-      options,
-    );
-  }
-
-  async editRichMessage(chatId, messageId, html, options = {}) {
+  // Sends a rich message, or puts it in place of messageId. Names in it are
+  // data, so nothing becomes a link.
+  // https://core.telegram.org/bots/api/rich-messages.md
+  sendRichMessage(chatId, html, { messageId, ...callOptions } = {}) {
     const params = {
       chat_id: chatId,
-      message_id: messageId,
       rich_message: { html: this.#scrub(html), skip_entity_detection: true },
     };
+    return messageId === undefined
+      ? this.call("sendRichMessage", params, callOptions)
+      : this.#edit({ ...params, message_id: messageId }, callOptions);
+  }
+
+  // An edit that changes nothing is not a failure.
+  async #edit(params, callOptions) {
     try {
-      await this.call("editMessageText", params, options);
+      return await this.call("editMessageText", params, callOptions);
     } catch (error) {
-      if (!TELEGRAM_NOT_MODIFIED_ERROR_RE.test(error?.message)) throw error;
+      if (
+        error instanceof TelegramApiError &&
+        error.status === 400 &&
+        TELEGRAM_NOT_MODIFIED_ERROR_RE.test(error.message)
+      ) {
+        return null;
+      }
+      throw error;
     }
   }
 

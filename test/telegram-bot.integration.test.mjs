@@ -3011,12 +3011,19 @@ test("an unconfirmed command is told whatever is pressed after it, and never sho
   // One percent short is not the rounding of a lamp that did not move.
   assert.match(await bot.press(1001, bot.button("+", 1)), notConfirmed);
 
+  // The scenario ran, only the hub's reply was lost.
+  const run = await bot.press(1001, bot.button("Всё выключить"));
+  assert.match(run, /^Всё выключить: хаб не подтвердил запуск/);
+
+  bot.point(16, 14).control.value = { boolValue: true };
+
   // The hub goes silent before the lamp can be read again.
   const pressed = Promise.all([
     bot.press(1001, lampOff),
     bot.press(1001, bot.button("Обновить")),
   ]);
   const writes = bot.commands().length;
+  // Pressed again, it is sent again.
   await waitFor(() => bot.commands().length > writes);
   for (let read = 0; read < 12; read += 1) {
     bot.hub.refuseNext("accessory.get", { code: -32603, message: "busy" });
@@ -3024,10 +3031,6 @@ test("an unconfirmed command is told whatever is pressed after it, and never sho
   await pressed;
   await waitFor(() => bot.lines().some((line) => /не ответил/.test(line)));
   assert.equal(bot.lines()[4], "Вкл|−|+");
-
-  // The scenario ran, only the hub's reply was lost.
-  const run = await bot.press(1001, bot.button("Всё выключить"));
-  assert.match(run, /^Всё выключить: хаб не подтвердил запуск/);
 });
 
 test("a command that did not get through is told, and the remote shows what is, not what was wished", async (t) => {

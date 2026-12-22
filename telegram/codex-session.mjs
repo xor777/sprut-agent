@@ -40,9 +40,6 @@ const TELEGRAM_APPROVAL_POLICY = Object.freeze({
     skill_approval: false,
   }),
 });
-// The bot's own tools for the model. Codex gives them to a thread only when it
-// starts: one begun before them is not resumed, but replaced once.
-const DYNAMIC_TOOLS = [REMOTE_TOOL];
 const V2_APPROVAL_METHODS = new Set([
   "item/commandExecution/requestApproval",
   "item/fileChange/requestApproval",
@@ -576,8 +573,11 @@ class CodexAppServerClient {
             ? { action: "accept", content: {}, _meta: { persist: "session" } }
             : { action: "decline" },
         });
-      } else if (msg.method === "item/tool/call") {
-        this.#runOwnTool(msg);
+      } else if (
+        msg.method === "item/tool/call" &&
+        msg.params?.tool === REMOTE_TOOL.name
+      ) {
+        this.#showRemote(msg);
       } else if (V2_APPROVAL_METHODS.has(msg.method)) {
         this.#write({
           jsonrpc: "2.0",
@@ -625,36 +625,30 @@ class CodexAppServerClient {
       }
       turnCtx.clock.resume();
     }
-    try {
-      this.#write({
-        jsonrpc: "2.0",
-        id,
-        result: action === "accept" ? { action, content: {} } : { action },
-      });
-    } catch {
-      // Codex is gone, and the turn with it.
-    }
+    this.#answer(
+      id,
+      action === "accept" ? { action, content: {} } : { action },
+    );
   }
 
-  // The model calls a tool of the bot (DYNAMIC_TOOLS).
-  async #runOwnTool({ id, params }) {
-    let answer = { success: false, text: "Такого инструмента здесь нет." };
+  // The model calls the bot's own tool.
+  async #showRemote({ id, params }) {
+    let success = true;
+    let text;
     try {
-      const { onTool } = this.#activeTurns.get(params.threadId) ?? {};
-      if (onTool && DYNAMIC_TOOLS.some(({ name }) => name === params.tool)) {
-        answer = await onTool(params.arguments);
-      }
+      const { onTool } = this.#activeTurns.get(params.threadId);
+      text = await onTool(params.arguments);
     } catch (error) {
-      this.#logger(`[telegram] ${params.tool} failed: ${error?.message}`);
-      answer = { success: false, text: `Не получилось: ${error?.message}` };
+      success = false;
+      text = `Пульт не показан: ${error?.message}`;
+      this.#logger(`[telegram] ${text}`);
     }
-    const contentItems = [{ type: "inputText", text: answer.text }];
+    this.#answer(id, { success, contentItems: [{ type: "inputText", text }] });
+  }
+
+  #answer(id, result) {
     try {
-      this.#write({
-        jsonrpc: "2.0",
-        id,
-        result: { success: answer.success, contentItems },
-      });
+      this.#write({ jsonrpc: "2.0", id, result });
     } catch {
       // Codex is gone, and the turn with it.
     }
@@ -787,8 +781,6 @@ export class CodexSessionManager {
   #packageVersion;
   #interruptGraceMs;
   #sessions = new Map();
-  // Threads being started or resumed, by chat.
-  #openingThreads = new Map();
   #chatQueues = new Map();
   #saveQueue = Promise.resolve();
   #client = null;
@@ -1021,21 +1013,19 @@ export class CodexSessionManager {
     };
   }
 
-  // A message and a press on a remote may need the thread at the same time.
-  #ensureThread(client, chatKey) {
-    const opening = this.#openingThreads.get(chatKey);
-    if (opening) return opening;
-    const run = this.#openThread(client, chatKey).finally(() =>
-      this.#openingThreads.delete(chatKey),
-    );
-    this.#openingThreads.set(chatKey, run);
-    return run;
-  }
-
   #rememberThread(chatKey, threadId) {
     const updatedAt = new Date().toISOString();
     this.#sessions.set(chatKey, { threadId, hasTools: true, updatedAt });
     return this.#saveSessions();
+  }
+
+  // A message, a press on a remote and /new take turns with the chat's thread.
+  // Codex gives show_remote only to a thread that starts with it: one begun
+  // before that is not resumed, but replaced once.
+  #ensureThread(client, chatKey) {
+    return this.#enqueueChat(`thread:${chatKey}`, () =>
+      this.#openThread(client, chatKey),
+    );
   }
 
   async #openThread(client, chatKey) {
@@ -1065,7 +1055,7 @@ export class CodexSessionManager {
 
     const result = await client.request("thread/start", {
       ...this.#threadParams(),
-      dynamicTools: DYNAMIC_TOOLS,
+      dynamicTools: [REMOTE_TOOL],
     });
     const threadId = result?.thread?.id ?? result?.threadId ?? result?.id;
     if (typeof threadId !== "string" || threadId.length === 0) {
@@ -1092,19 +1082,15 @@ export class CodexSessionManager {
 
   // The app-server and the chat's thread loaded in it.
   async #ready(chatKey) {
-    const client = await this.#ensureClient();
-    try {
-      return { client, threadId: await this.#ensureThread(client, chatKey) };
-    } catch (error) {
-      if (!(error instanceof CodexTransportError) || this.#closed) {
-        throw error;
+    for (let isRetry = false; ; isRetry = true) {
+      const client = await this.#ensureClient();
+      try {
+        return { client, threadId: await this.#ensureThread(client, chatKey) };
+      } catch (error) {
+        // App-server died while idle right before thread setup; respawn once.
+        const isGone = error instanceof CodexTransportError && !this.#closed;
+        if (isRetry || !isGone) throw error;
       }
-      // App-server died while idle right before thread setup; respawn once.
-      const next = await this.#ensureClient();
-      return {
-        client: next,
-        threadId: await this.#ensureThread(next, chatKey),
-      };
     }
   }
 
@@ -1121,7 +1107,7 @@ export class CodexSessionManager {
 
   // onQuestion(message, { signal }) puts a question of sprut-agent to the owner
   // and resolves to accept, decline or cancel; onTool(args) runs show_remote
-  // and resolves to { success, text }.
+  // and resolves to the text for the model.
   sendTurn(chatId, input, { onProgress, onQuestion, onTool } = {}) {
     const chatKey = String(chatId);
     return this.#enqueueChat(chatKey, async () => {
@@ -1143,19 +1129,19 @@ export class CodexSessionManager {
     });
   }
 
+  // After the turns before it, and not while the thread is being opened.
   resetThread(chatId) {
     const chatKey = String(chatId);
-    return this.#enqueueChat(chatKey, async () => {
-      if (!this.#prepared) {
-        await this.prepareEnvironment();
-      }
-      const existing = this.#sessions.get(chatKey);
-      if (existing?.threadId && this.#client) {
-        this.#client.loadedThreads.delete(existing.threadId);
-      }
+    const reset = async () => {
+      if (!this.#prepared) await this.prepareEnvironment();
+      const { threadId } = this.#sessions.get(chatKey) ?? {};
+      this.#client?.loadedThreads.delete(threadId);
       this.#sessions.delete(chatKey);
       await this.#saveSessions();
-    });
+    };
+    return this.#enqueueChat(chatKey, () =>
+      this.#enqueueChat(`thread:${chatKey}`, reset),
+    );
   }
 
   getStatus(chatId) {
