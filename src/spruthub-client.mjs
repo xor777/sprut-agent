@@ -2363,11 +2363,12 @@ export class SprutHubClient {
     return normalizeNativeDashboardWidget(widget, dashboardId);
   }
 
+  // The hub clears a name that is not sent, so it always is.
   async updateDashboardWidget(dashboardId, id, { name, kindKey, payload }) {
     const update = {
       dashboardId,
       id,
-      ...(name !== undefined ? { name } : {}),
+      name: name ?? "",
       ...(kindKey !== undefined ? { [kindKey]: payload } : {}),
     };
     const response = await this.#request(

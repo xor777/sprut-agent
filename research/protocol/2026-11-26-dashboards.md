@@ -24,7 +24,7 @@
      - `chart: { items: [{ aId, sId, cId }], group?: "MINUTE" | "HOUR" | "DAY" }` (`HistoryGroup` из `History.proto`; на хабе без приложения «История» виджет создаётся без ошибки, но точки истории приходят из «Истории»)
      - `service: { items: [{ aId, sId }], showRooms?: boolean }`
      - `clock: {}` (а также `weather: {}`, `tile: {}`, `camera: { items: [{ aId, sId }] }`, `shortcut: { items: [{ id }] }` по proto)
-   - `update: { dashboardId, id, name?, <kind>: {...} }` возвращает `{}`; перечитывание `dashboardWidget.get({ dashboardId, id })` подтверждает новое `name` и payload.
+   - `update: { dashboardId, id, name?, <kind>: {...} }` возвращает `{}`; перечитывание `dashboardWidget.get({ dashboardId, id })` подтверждает новое `name` и payload. Без `name` хаб стирает имя виджета (живая проба 22.12.2026), поэтому клиент передаёт его всегда.
    - `delete: { dashboardId, id }` возвращает `{}`.
 6. **Полное чтение панели (`dashboard.get: { id }`):**
    - Возвращает полную вложенную структуру `{ id, order, name, columns: [{ dashboardId, id, order, name, widgets: [...] }] }` за один RPC.
