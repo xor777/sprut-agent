@@ -58,9 +58,10 @@ const labelOf = ({ rows }, ref) =>
 
 // The buttons of a characteristic, by what the hub says of it: [text, action,
 // the value it asks for, whether that is so now].
-function controlsOf({ type, capabilities, current_value: { value } }) {
+function controlsOf({ type, available, capabilities, current_value }) {
+  const { value } = current_value;
   const { write, min, max, step, unit, valid_values: options } = capabilities;
-  if (!write) return [];
+  if (!write || available === false) return [];
   // Active is a switch in numbers: purifiers, valves, fans.
   if (typeof value === "boolean" || type === "Active") {
     const isOn = Boolean(value);
@@ -238,7 +239,7 @@ export class Remotes {
     const readings = remote.rows
       .filter(({ refs }) => !refs.some(hasButtons))
       .map(({ label }) => `«${label}»`);
-    return `Пульт отправлен хозяину отдельным сообщением. Что в нём, он видит сам, не перечисляй.${readings.length > 0 ? ` Без кнопок, только показания: ${readings.join(", ")}.` : ""}`;
+    return `Пульт отправлен хозяину отдельным сообщением. Что в нём, он видит сам, не перечисляй.${readings.length > 0 ? ` Без кнопок, там только показания или нет связи: ${readings.join(", ")}.` : ""}`;
   }
 
   // A press of the owner; chatId is their own chat, null for any other.
@@ -287,6 +288,8 @@ export class Remotes {
     const call = (tool, args) => this.#bot.callTool(remote.chatId, tool, args);
     const home_ref = homeRefOf(ref);
     if (isScenario(ref)) {
+      // It may change any device: the next press counts from the home again.
+      remote.sent.clear();
       const { change_ref, error } = await call("prepare_native_change", {
         home_ref,
         operation: "scenario_run",
