@@ -1883,3 +1883,159 @@ test("a GLOBAL turned off says its functions stay until the hub restarts", async
     assert.match(answer.message ?? "", /until the hub restarts/);
   }
 });
+
+test("«верни как было» for several changes keeps what each undo says on its own, also when repeated", async (t) => {
+  const { hub, client } = await setup(t);
+  const data = JSON.parse(scenarioOf(hub, CORRIDOR).data);
+  data.targets[0].then[1].time = 180_000;
+  const edited = await prepareOn(
+    client,
+    "block_data_update",
+    scenarioRef(CORRIDOR),
+    { data },
+  );
+  await apply(client, edited);
+  const deleted = await prepareOn(
+    client,
+    "scenario_delete",
+    scenarioRef(LOGIC),
+  );
+  await apply(client, deleted);
+  const together = {
+    change_refs: [edited.change_ref, deleted.change_ref],
+  };
+  for (const note of [undefined, "already_restored"]) {
+    const { results } = await call(client, "restore_native_change", together);
+    const of = ({ change_ref: ref }) =>
+      results.find((item) => item.change_ref === ref);
+    assert.equal(of(edited).status, "restored");
+    assert.equal(of(edited).note, note);
+    assert.deepEqual(of(edited).running_delay?.targets, [CORRIDOR_LAMP_ON]);
+    assert.equal(of(deleted).note, note);
+    assert.equal(of(deleted).next?.arguments.operation, "logic_assignment");
+    assert.equal(of(deleted).not_restored?.logic_assignments.length, 1);
+  }
+});
+
+// Edits the saved record of a change as an earlier version would have left it.
+async function editJournal(stateDirectory, { change_ref: ref }, edit) {
+  const journal = path.join(
+    stateDirectory,
+    (await readdir(stateDirectory)).find((name) =>
+      /^automation-changes-\w+\.json$/.test(name),
+    ),
+  );
+  const saved = JSON.parse(await readFile(journal, "utf8"));
+  edit(saved.changes[ref.split("/").at(-1)]);
+  await writeFile(journal, JSON.stringify(saved), { mode: 0o600 });
+}
+
+function addRepeat(hub) {
+  const scenario = scenarioOf(hub, BLOCK);
+  const data = JSON.parse(scenario.data);
+  data.targets.find(({ type }) => type === "if").then_delay = 60_000;
+  scenario.data = JSON.stringify(data);
+}
+
+test("a delay added after a scenario's switch was prepared is named when it is turned off, by apply or by undo", async (t) => {
+  const { hub, client } = await setup(t);
+  const off = await prepareOn(client, "scenario_active", scenarioRef(BLOCK), {
+    value: false,
+  });
+  assert.equal(off.running_delay, undefined);
+  const plain = scenarioOf(hub, BLOCK).data;
+  addRepeat(hub);
+  const turnedOff = await apply(client, off);
+  assert.equal(turnedOff.status, "applied");
+  assert.ok(turnedOff.running_delay?.targets.length > 0);
+
+  scenarioOf(hub, BLOCK).data = plain;
+  const on = await prepareOn(client, "scenario_active", scenarioRef(BLOCK), {
+    value: true,
+  });
+  await apply(client, on);
+  addRepeat(hub);
+  const undone = await call(client, "restore_native_change", {
+    change_ref: on.change_ref,
+  });
+  assert.equal(undone.status, "restored");
+  assert.ok(undone.running_delay?.targets.length > 0);
+});
+
+test("a switch prepared by an earlier version warns of a delay and of a GLOBAL's functions too", async (t) => {
+  const { hub, client, stateDirectory } = await setup(t);
+  addRepeat(hub);
+  for (const [index, expected] of [
+    [BLOCK, ({ running_delay: delay }) => delay?.targets.length > 0],
+    [GLOBAL, ({ message }) => /until the hub restarts/.test(message ?? "")],
+  ]) {
+    const off = await prepareOn(client, "scenario_active", scenarioRef(index), {
+      value: false,
+    });
+    await editJournal(stateDirectory, off, (stored) => {
+      delete stored.scenario_type;
+      delete stored.delayed_targets;
+    });
+    const applied = await apply(client, off);
+    assert.equal(applied.status, "applied");
+    assert.ok(expected(applied), JSON.stringify(applied));
+  }
+});
+
+test("a logic already assigned but off leads to turning it on; one that is on says nothing", async (t) => {
+  const { hub, client } = await setup(t);
+  const logicRef = `${homeRef}/accessory/23/service/13/logic/${LOGIC}`;
+  const again = () =>
+    call(client, "prepare_native_change", {
+      operation: "logic_assignment",
+      target_ref: logicRef,
+      reason: "Владелец попросил",
+    });
+  hub.state.logics = [{ aId: 23, sId: 13, type: LOGIC, active: false }];
+  const off = await again();
+  assert.equal(off.status, "already_desired");
+  assert.match(off.message ?? "", /off/);
+  assert.equal(off.next?.arguments.operation, "logic_active");
+  hub.state.logics[0].active = true;
+  const on = await again();
+  assert.equal(on.status, "already_desired");
+  assert.equal(on.next, undefined);
+});
+
+test("an undo that turns a logic on while its LOGIC scenario is off leads to the scenario", async (t) => {
+  const { hub, client } = await setup(t);
+  hub.state.logics = [{ aId: 23, sId: 13, type: LOGIC, active: true }];
+  const off = await prepareOn(
+    client,
+    "logic_active",
+    `${homeRef}/accessory/23/service/13/logic/${LOGIC}`,
+    { value: false },
+  );
+  await apply(client, off);
+  scenarioOf(hub, LOGIC).active = false;
+  const undone = await call(client, "restore_native_change", {
+    change_ref: off.change_ref,
+  });
+  assert.equal(undone.status, "restored");
+  assert.equal(hub.state.logics[0].active, true);
+  assert.match(undone.message ?? "", /scenario/);
+  assert.equal(undone.next?.arguments.operation, "scenario_active");
+});
+
+test("the undo of a LOGIC deleted while off says its devices can be assigned only once it is on", async (t) => {
+  const { hub, client } = await setup(t);
+  scenarioOf(hub, LOGIC).active = false;
+  const deleted = await prepareOn(
+    client,
+    "scenario_delete",
+    scenarioRef(LOGIC),
+  );
+  await apply(client, deleted);
+  const undone = await call(client, "restore_native_change", {
+    change_ref: deleted.change_ref,
+  });
+  assert.equal(undone.status, "restored");
+  assert.equal(undone.not_restored?.logic_assignments.length, 1);
+  assert.match(undone.message ?? "", /scenario_active/);
+  assert.equal(undone.next, undefined, "it was off before too");
+});

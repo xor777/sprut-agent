@@ -1673,14 +1673,12 @@ test("a comparison without differences names what it did not compare, also for a
   const saved = await callOk(client, "configuration_point", { scope: "home" });
   // Changed at home, but not kept in a point.
   hub.state.logics[0].active = !hub.state.logics[0].active;
-  const compare = async () =>
-    (
-      await callOk(client, "configuration_point", {
-        point_ref: saved.point_ref,
-        compare: true,
-      })
-    ).comparison;
-  const comparison = await compare();
+  const compare = () =>
+    callOk(client, "configuration_point", {
+      point_ref: saved.point_ref,
+      compare: true,
+    });
+  const { comparison } = await compare();
   assert.equal(comparison.has_changes, false);
   assert.match(comparison.not_the_whole_home, /excluded_categories/);
   const names = Object.keys(comparison);
@@ -1698,7 +1696,8 @@ test("a comparison without differences names what it did not compare, also for a
   const stored = JSON.parse(await readFile(file, "utf8"));
   stored.excluded_categories = ["device_window_options", "logic_options"];
   await writeFile(file, JSON.stringify(stored));
-  const old = await compare();
+  const { comparison: old, entity } = await compare();
   assert.equal(old.has_changes, false);
   assert.ok(old.excluded_categories.includes("dashboards"));
+  assert.deepEqual(entity.excluded_categories, old.excluded_categories);
 });
