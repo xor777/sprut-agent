@@ -563,10 +563,7 @@ export async function compareHomeSnapshots({
     bridges,
     climate_setpoints: climateSetpoints,
     not_compared: notCompared,
-    attribution_summary: finalizeAttributionSummary(
-      summary,
-      attribution.unavailable,
-    ),
+    attribution_summary: publicSummary(summary),
     attribution_note: ATTRIBUTION_NOTE,
     ...(attribution.unavailable ? { attribution_unavailable: true } : {}),
   };
@@ -611,10 +608,7 @@ export async function attributeSelectedComparison({
 
   return {
     entities: attributed,
-    attribution_summary: finalizeAttributionSummary(
-      summary,
-      attribution.unavailable,
-    ),
+    attribution_summary: publicSummary(summary),
     attribution_note: ATTRIBUTION_NOTE,
     ...(attribution.unavailable ? { attribution_unavailable: true } : {}),
   };
@@ -1332,16 +1326,8 @@ function createAttributionSummary() {
   };
 }
 
-function finalizeAttributionSummary(summary, unavailable) {
-  return {
-    agent: summary.agent,
-    manual_or_external: summary.manual_or_external,
-    agent_and_later_change: summary.agent_and_later_change,
-    ...(unavailable && summary.unavailable > 0
-      ? { unavailable: summary.unavailable }
-      : {}),
-  };
-}
+const publicSummary = ({ unavailable, ...summary }) =>
+  unavailable > 0 ? { ...summary, unavailable } : summary;
 
 function attributeCategoryDiff(
   diff,
@@ -1431,9 +1417,18 @@ function buildVerdict(context, matchedEntries, allCovered) {
     latest.status === "conflict" &&
     latest.conflict_reason !== "later_owned_change";
   const hasLaterSignal = !allCovered || latestHasForeignConflict;
+  const unknown = uniqueEntries.every(
+    ({ change }) =>
+      change.button_kind === "physical_device_remove" &&
+      typeof leftController(change) !== "boolean",
+  );
   return {
     publicVerdict: {
-      attribution: hasLaterSignal ? "agent_and_later_change" : "agent",
+      attribution: unknown
+        ? "unavailable"
+        : hasLaterSignal
+          ? "agent_and_later_change"
+          : "agent",
       matching_agent_changes: uniqueEntries
         .slice(0, MAX_MATCHING_AGENT_CHANGES)
         .map((entry) =>
@@ -1481,13 +1476,19 @@ function isAccessoryAddedEvent(entry) {
   return eventKind === "restore" && change.kind === "virtual_device_delete";
 }
 
+// Whether a device left its controller after Remove, as last read, if it was.
+const leftController = (change) =>
+  change.child_absent_read ?? change.observed_effect?.child_absent;
+
 function isAccessoryRemovedEvent(entry) {
   const { change, eventKind } = entry;
   if (eventKind === "apply") {
     return (
       change.kind === "virtual_device_delete" ||
       (change.kind === "window_button" &&
-        change.button_kind === "physical_device_remove")
+        change.button_kind === "physical_device_remove" &&
+        // Pressed, but the device stayed: someone else removed it later.
+        leftController(change) !== false)
     );
   }
   return (

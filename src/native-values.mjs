@@ -347,21 +347,12 @@ export const NATIVE_VALUE_KINDS = {
       return { contract: logicActiveContract() };
     },
     async inspect(service, input) {
-      const target = parseLogicRef(input.target_ref, service.hubSerial);
-      const [active, scenarioOff] = await Promise.all([
-        readLogicActive(service.client, target),
-        logicScenarioOff(service.client, target),
-      ]);
-      return { fields: { target, logic_scenario_off: scenarioOff }, ...active };
+      const fields = {
+        target: parseLogicRef(input.target_ref, service.hubSerial),
+      };
+      return { fields, ...(await readLogicActive(service.client, fields)) };
     },
-    async read(service, change) {
-      const [active, scenarioOff] = await Promise.all([
-        readLogicActive(service.client, change.target),
-        logicScenarioOff(service.client, change.target),
-      ]);
-      change.logic_scenario_off = scenarioOff;
-      return active;
-    },
+    read: (service, change) => readLogicActive(service.client, change),
     write: (service, change, value) =>
       service.client.updateLogicActive({
         ...change.target,
@@ -421,11 +412,7 @@ export const NATIVE_VALUE_KINDS = {
           ...(typeof scenario.name === "string"
             ? { target_name: scenario.name }
             : {}),
-          scenario_type: scenario.type,
-          delayed_targets: storedDelayedTargets(
-            scenario,
-            configuredHomeRef(service.hubSerial),
-          ),
+          ...switchedScenario(service, scenario),
         },
         ...state,
       };
@@ -440,15 +427,23 @@ export const NATIVE_VALUE_KINDS = {
     // The write goes to the options window this read found, so a change
     // journaled before the window path gets it on its first read too.
     async read(service, change, { requireWrite = false } = {}) {
-      const {
-        windowKey,
-        scenario: _scenario,
-        ...state
-      } = await readScenarioActive(service.client, change.target, {
-        requireWrite,
-      });
+      const { windowKey, scenario, ...state } = await readScenarioActive(
+        service.client,
+        change.target,
+        { requireWrite },
+      );
       change.options_window_key = windowKey;
+      observedSwitches.set(change, switchedScenario(service, scenario));
       return state;
+    },
+    // What turning it off drops is kept once, right before that write: a
+    // later read of the scenario says nothing of it.
+    beforeWrite(_service, change, direction) {
+      const { requested_value: requested, baseline_value: before } = change;
+      const on = (direction === "apply" ? requested : before).value;
+      const dropped = on ? {} : observedSwitches.get(change);
+      change.scenario_type = dropped.scenario_type;
+      change.delayed_targets = dropped.delayed_targets;
     },
     // SprutHub 3.0.0 acknowledged scenario.update {active} and kept the flag
     // (owner hub, 2026-09-24); the official web client switches a scenario
@@ -1525,9 +1520,14 @@ export async function readLogicOption(client, target, optionKey) {
   return matches[0];
 }
 
-export async function readLogicActive(client, target) {
-  const logic = await client.getLogic(target);
+// The change also keeps whether its LOGIC scenario is off at this read.
+async function readLogicActive(client, change) {
+  const [logic, scenarioOff] = await Promise.all([
+    client.getLogic(change.target),
+    logicScenarioOff(client, change.target),
+  ]);
   if (!logic) throw logicNotFound();
+  change.logic_scenario_off = scenarioOff;
   return { value: logicActiveValue(logic), contract: logicActiveContract() };
 }
 
@@ -1542,6 +1542,17 @@ async function logicScenarioOff(client, { type }) {
     if (!(error instanceof SprutHubError)) throw error;
     return undefined;
   }
+}
+
+// What turning the scenario off drops, as it is at this read.
+function switchedScenario({ hubSerial }, scenario) {
+  return {
+    scenario_type: scenario.type,
+    delayed_targets: storedDelayedTargets(
+      scenario,
+      configuredHomeRef(hubSerial),
+    ),
+  };
 }
 
 // beforeChangeRef is the scenario ref of a contract or prepare read: no change
@@ -1805,6 +1816,7 @@ export async function readServiceVisible(client, target) {
 
 const SERVICE_GRID_PATTERN = /^[1-3]x[1-3]$/i;
 const observedServiceGridOrders = new WeakMap();
+const observedSwitches = new WeakMap();
 
 export function normalizeServiceGridValue(value) {
   refuseRedactionMark(value, "value");

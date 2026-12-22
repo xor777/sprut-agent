@@ -44,22 +44,23 @@ export function leftToDo(change) {
     ...nextForLogic(change),
     ...(change.kind === "scenario_active" &&
     change.scenario_type === "GLOBAL" &&
-    leavesOff(change)
+    leaves(change) === false
       ? { message: GLOBAL_MEMORY_NOTE }
       : {}),
   };
 }
 
-// An undo writes the other value.
-function leavesOff({ status, requested_value: requested }) {
-  return requested.value === (status === "restored");
+// The value the change or its undo leaves.
+function leaves({ status, ...change }) {
+  return change[status === "restored" ? "baseline_value" : "requested_value"]
+    .value;
 }
 
 // The delays of what the change (or its undo) writes over or takes away.
 function lostDelayTargets(change) {
   const undone = change.status === "restored";
   if (change.kind === "scenario_active") {
-    return leavesOff(change) ? change.delayed_targets : null;
+    return leaves(change) ? null : change.delayed_targets;
   }
   let data;
   if (["block_data_update", "block_action_pause"].includes(change.kind)) {
@@ -95,8 +96,8 @@ function nextForLogic(change) {
   if (
     change.kind === "logic_active" &&
     change.logic_scenario_off &&
-    ["prepared", "applied"].includes(change.status) &&
-    change.requested_value.value === true
+    ["prepared", "applied", "restored"].includes(change.status) &&
+    leaves(change) === true
   ) {
     return {
       message:
@@ -111,10 +112,10 @@ function nextForLogic(change) {
   const [assignment] =
     (change.kind === "scenario_delete" &&
       change.status === "restored" &&
-      change.deleted_snapshot?.active &&
       change.not_restored?.logic_assignments) ||
     [];
-  return assignment
+  if (!assignment) return {};
+  return change.deleted_snapshot.active
     ? {
         next: prepare(
           "logic_assignment",
@@ -123,7 +124,10 @@ function nextForLogic(change) {
           "to have it work on its devices again: repeat for each of not_restored.logic_assignments",
         ),
       }
-    : {};
+    : {
+        message:
+          "The scenario was off and is off again. To have it work on the devices of not_restored.logic_assignments, turn it on first (scenario_active), then assign it to each (logic_assignment).",
+      };
 }
 
 export function classifyScenarioRunDelivery(error) {

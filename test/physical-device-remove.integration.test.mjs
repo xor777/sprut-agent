@@ -2042,3 +2042,101 @@ test("every card found for a removed device stays known until each is read gone"
     accessoryRef(SECOND_CARD),
   ]);
 });
+
+// SprutHub took the press; what of the device stayed is put back right after.
+async function pressRemoveThatLeaves(t, { window: windowStays, childError }) {
+  const controller = { unread: false };
+  const { hub, client } = await setup(t, {
+    onRequest: ({ method }) => {
+      if (childError && method === "window.update") controller.unread = true;
+      if (!controller.unread || !method.startsWith("extensionChild.")) return;
+      hub.refuseNext(method, { code: -32603, message: "Temporary failure" });
+    },
+  });
+  const zigbee = hub.state.extensions.find(
+    ({ extensionKey }) => extensionKey === ZIGBEE_EXT_KEY,
+  );
+  const window = structuredClone(hub.state.windows[ZIGBEE_CLEAN_WINDOW]);
+  const point = await callOk(client, "configuration_point", { scope: "home" });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  const prepared = await callOk(client, "prepare_native_change", {
+    operation: "window_button",
+    target_ref: windowRef(ZIGBEE_CLEAN_WINDOW),
+    option_key: "Remove",
+    reason: "Удалить розетку у стола",
+  });
+  const change = { change_ref: prepared.change_ref };
+  await callOk(client, "apply_native_change", change);
+  if (!childError)
+    zigbee.children.push({ id: ZIGBEE_CLEAN_ID, name: "Розетка" });
+  if (windowStays) {
+    hub.state.removedWindows.delete(ZIGBEE_CLEAN_WINDOW);
+    hub.state.windows[ZIGBEE_CLEAN_WINDOW] = window;
+  }
+  // The card deleted by hand, and what a comparison with the point says of it.
+  const deleteCard = () => {
+    hub.state.accessories = hub.state.accessories.filter(
+      ({ id }) => id !== ZIGBEE_CLEAN_ACC,
+    );
+  };
+  const attribution = async () => {
+    const { comparison } = await callOk(client, "configuration_point", {
+      point_ref: point.point_ref,
+      compare: true,
+    });
+    const [removed] = comparison.accessories.removed;
+    assert.equal(removed.ref, accessoryRef(ZIGBEE_CLEAN_ACC));
+    assert.equal(comparison.attribution_summary[removed.attribution], 1);
+    return removed.attribution;
+  };
+  return { client, change, controller, deleteCard, attribution };
+}
+
+for (const [what, options, childAbsent, status] of [
+  ["still in its controller", {}, false, "failed"],
+  ["not read in its controller", { childError: true }, null, "uncertain"],
+]) {
+  test(`a device ${what} after Remove is not reported removed, though its window is gone`, async (t) => {
+    const { client, change } = await pressRemoveThatLeaves(t, options);
+    const read = await callOk(client, "get_native_change", change);
+    assert.equal(read.observed_effect.window_absent, true);
+    assert.equal(read.observed_effect.child_absent, childAbsent);
+    assert.equal(read.status, status);
+    assert.ok(read.message);
+    assert.deepEqual(read.next, {
+      tool: "get_native_change",
+      arguments: change,
+    });
+    const history = await callOk(client, "get_native_change", {
+      entity_ref: accessoryRef(ZIGBEE_CLEAN_ACC),
+    });
+    assert.equal(history.changes[0].recorded_status, status);
+  });
+}
+
+test("a device deleted by hand after a Remove that did not work is not attributed to the agent", async (t) => {
+  const { client, change, controller, deleteCard, attribution } =
+    await pressRemoveThatLeaves(t, { window: true });
+  const read = await callOk(client, "get_native_change", change);
+  assert.equal(read.status, "failed");
+  deleteCard();
+  assert.equal(await attribution(), "manual_or_external");
+  // A later read that fails proves nothing new.
+  controller.unread = true;
+  await callOk(client, "get_native_change", change);
+  assert.equal(await attribution(), "manual_or_external");
+});
+
+test("a device gone after a Remove whose controller was never read is not known to be the agent's doing until it is read", async (t) => {
+  const { client, change, controller, deleteCard, attribution } =
+    await pressRemoveThatLeaves(t, { childError: true });
+  deleteCard();
+  assert.equal(await attribution(), "unavailable");
+  controller.unread = false;
+  const read = await callOk(client, "get_native_change", change);
+  assert.equal(read.observed_effect.child_absent, true);
+  assert.equal(await attribution(), "agent");
+  controller.unread = true;
+  await callOk(client, "get_native_change", change);
+  assert.equal(await attribution(), "agent");
+});

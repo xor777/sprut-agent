@@ -710,6 +710,8 @@ export async function observeWindowButtonEffect(client, change) {
           Date.now() + client.timeoutMs,
         );
         childAbsent = child === null;
+        // Kept in the change: a later read that fails does not undo it.
+        if (change.native_write_sent) change.child_absent_read = childAbsent;
       } catch (error) {
         childError = readbackErrorSummary(error);
       }
@@ -917,11 +919,19 @@ export async function observeWindowButtonEffect(client, change) {
 }
 
 const LOOK_AGAIN = "get_native_change reads it again without pressing.";
+const STILL_THERE = `the device is still in its controller (observed_effect.child_absent: false): it is not deleted, and its cards are not to be deleted yet. ${LOOK_AGAIN}`;
 
 // The hub took the press; what was read after it may still say it did not
-// work ("failed"), or not say what happened ("uncertain"). null when the
-// press was not taken or nothing speaks against it.
+// work ("failed"), or not say what happened ("uncertain"), as when no reply
+// came to the press. null when the press was not taken or nothing speaks
+// against it.
 export function buttonShortfall(change) {
+  if (change.status === "uncertain") {
+    return {
+      status: "uncertain",
+      message: `SprutHub did not answer the button press, so whether it worked is not known; it is not sent again. Judge by observed_effect${change.observed_effect?.child_absent === false ? `: ${STILL_THERE}` : `. ${LOOK_AGAIN}`}`,
+    };
+  }
   if (change.status !== "applied" || change.native_acknowledged !== true) {
     return null;
   }
@@ -972,16 +982,20 @@ export function buttonShortfall(change) {
             message: `The button was pressed, but the device is not joined yet${effect.online === false ? ": it is offline. Have the owner check its power and network" : ""}. ${LOOK_AGAIN} If it stays so, press joinButton again with a new change.`,
           };
     case "physical_device_remove":
-      if (effect.window_absent === true || effect.child_absent === true) {
-        return null;
+      if (effect.child_absent === true) return null;
+      return effect.child_absent === false
+        ? failed(`The button was pressed, but ${STILL_THERE}`)
+        : unknown;
+    default: {
+      // Thermostats number the states differently: only the name tells.
+      const label = effect.calibration_status?.label ?? "";
+      if (/ошибк|error/i.test(label)) {
+        return failed(
+          `The button was pressed, but the thermostat reports «${label}»: the valve is not calibrated. ${LOOK_AGAIN} If it stays so, have the owner check how the thermostat sits on the valve, then press again with a new change.`,
+        );
       }
-      return unread
-        ? unknown
-        : failed(
-            `The button was pressed, but the device is still in its controller. ${LOOK_AGAIN}`,
-          );
-    default:
       return unread ? unknown : null;
+    }
   }
 }
 
@@ -999,10 +1013,7 @@ export function publicWindowButtonChange(change, { verification } = {}) {
     ...(shortfall
       ? {
           message: shortfall.message,
-          next: {
-            tool: "get_native_change",
-            arguments: { change_ref: `spruthub-change://native/${change.id}` },
-          },
+          next: nativeChangeNext(`spruthub-change://native/${change.id}`),
         }
       : {}),
     change_ref: `spruthub-change://native/${change.id}`,
@@ -1083,30 +1094,15 @@ export function publicWindowButtonChange(change, { verification } = {}) {
 // Remove takes the device out of its controller; the hub keeps its cards.
 function remainingCardNext(change) {
   const effect = change.observed_effect;
-  const cards = effect?.accessories_remaining ?? [];
-  const isPartial =
-    change.native_write_sent &&
-    change.last_verification?.result === "device_removal_partial";
-  if (isPartial && effect.child_absent === false) {
-    return {
-      message:
-        "The device is still in its controller (observed_effect.child_absent: false), though part of it is gone: it is not deleted, and its cards are not to be deleted yet. get_native_change reads it again.",
-      next: nativeChangeNext(`spruthub-change://native/${change.id}`),
-    };
-  }
-  if (
-    effect?.cards_known === false &&
-    effect.window_absent !== false &&
-    cards.length === 0
-  ) {
+  if (effect?.child_absent !== true) return {};
+  const cards = effect.accessories_remaining ?? [];
+  if (effect.cards_known === false && cards.length === 0) {
     return {
       message:
         "SprutHub did not say which card on the hub was this device's, and none was found: whether one stays is not known, so do not call the device deleted whole. get_native_change looks again.",
     };
   }
-  if (!isPartial || effect.child_absent !== true || cards.length === 0) {
-    return {};
-  }
+  if (!change.native_write_sent || cards.length === 0) return {};
   return {
     message: `The device left its controller, but ${cards.length} card(s) of it stay on the hub (observed_effect.accessories_remaining): it is not deleted whole. To get rid of it, delete each card; next is the first. To pair it again (a new template), keep them.`,
     next: {

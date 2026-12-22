@@ -1423,6 +1423,12 @@ test("window_button lost reply marks change uncertain (hub_effect: unknown) and 
   assert.equal(uncertain.native_write_sent, true);
   assert.equal(uncertain.native_acknowledged, false);
   assert.equal(hub.writes().length, 1);
+  const lookAgain = {
+    tool: "get_native_change",
+    arguments: { change_ref: prep.change_ref },
+  };
+  assert.match(uncertain.message ?? "", /not known/);
+  assert.deepEqual(uncertain.next, lookAgain);
 
   // Retrying apply_native_change MUST NOT resend window.update!
   const retried = await callOk(client, "apply_native_change", {
@@ -1439,6 +1445,8 @@ test("window_button lost reply marks change uncertain (hub_effect: unknown) and 
   assert.equal(inspected.status, "uncertain");
   assert.equal(inspected.hub_effect, "unknown");
   assert.equal(inspected.observed_effect.extension_state, "LOADED");
+  assert.match(inspected.message ?? "", /not known/);
+  assert.deepEqual(inspected.next, lookAgain);
   assert.equal(hub.writes().length, 1);
 });
 
@@ -1734,4 +1742,45 @@ test("a Telegram Login the hub took but Telegram refused is not a success, here 
     entity_ref: extensionRef(TELEGRAM_EXTENSION_KEY),
   });
   assert.equal(history.changes[0].recorded_status, "failed");
+});
+
+// Owner hub (research/protocol/2026-11-25-backup-and-window-buttons.md, Z4):
+// the same number means success on one thermostat and an error on another.
+test("a calibration the thermostat calls an error is not a success; an unknown value stays as read", async (t) => {
+  let label = "Ошибка";
+  const { hub, client } = await setup(t, {
+    onRequest: ({ method }) => {
+      if (method !== "window.get" || !hub.writes().length) return;
+      const status = hub.state.windows[ZIGBEE_THERMOSTAT_WINDOW].options.find(
+        ({ key }) => key === CALIBRATION_STATUS_KEY,
+      );
+      status.value = { intValue: 2 };
+      status.validValues = label
+        ? [{ name: label, value: { intValue: 2 } }]
+        : [];
+    },
+  });
+  const calibrate = async () => {
+    const prepared = await callOk(client, "prepare_native_change", {
+      operation: "window_button",
+      target_ref: windowRef(ZIGBEE_THERMOSTAT_WINDOW),
+      option_key: CALIBRATION_KEY,
+      reason: "Откалибровать клапан",
+    });
+    return callOk(client, "apply_native_change", {
+      change_ref: prepared.change_ref,
+    });
+  };
+  for (label of ["Ошибка", "Calibration error"]) {
+    const failed = await calibrate();
+    assert.equal(failed.status, "failed");
+    assert.ok(failed.message.includes(label));
+    assert.equal(failed.next?.tool, "get_native_change");
+  }
+  for (label of ["Откалиброван", null]) {
+    const taken = await calibrate();
+    assert.equal(taken.status, "applied");
+    assert.equal(taken.observed_effect.calibration_status.value, 2);
+    assert.equal(taken.message, undefined);
+  }
 });

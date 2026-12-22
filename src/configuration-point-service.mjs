@@ -999,8 +999,7 @@ function publicPointEntity(point, serial, { compactHome = false } = {}) {
       capture_started_at: point.capture_started_at,
       capture_finished_at: point.capture_finished_at,
       counts: homeSnapshotCounts(point.home_snapshot),
-      excluded_categories:
-        point.excluded_categories ?? HOME_SNAPSHOT_EXCLUDED_CATEGORIES,
+      excluded_categories: HOME_SNAPSHOT_EXCLUDED_CATEGORIES,
       ...(compactHome ? {} : { home_snapshot: point.home_snapshot }),
       not_captured: point.not_captured,
     };

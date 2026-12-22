@@ -40,7 +40,11 @@ import {
 } from "./scenario-changes.mjs";
 import { SCENARIO_DELETE } from "./scenario-delete.mjs";
 import { SprutHubError, zonedTimestamp } from "./spruthub-client.mjs";
-import { VIRTUAL_DEVICE, VIRTUAL_DEVICE_DELETE } from "./virtual-device.mjs";
+import {
+  deletionRestorable,
+  VIRTUAL_DEVICE,
+  VIRTUAL_DEVICE_DELETE,
+} from "./virtual-device.mjs";
 import { buttonShortfall, WINDOW_BUTTON } from "./window-buttons.mjs";
 import { canOwnCreatedAccessories } from "./xiaomi-join.mjs";
 
@@ -82,7 +86,7 @@ export function summaryRestoreSupported(change) {
     return change.creation_owned === true;
   }
   if (change.kind === VIRTUAL_DEVICE_DELETE) {
-    return change.status === "applied";
+    return deletionRestorable(change);
   }
   if (change.kind === "logic_assignment") {
     return isConflict

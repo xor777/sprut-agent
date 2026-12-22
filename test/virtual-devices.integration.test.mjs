@@ -1486,3 +1486,147 @@ test("a dashboard widget of the device is named before it is deleted and after u
   assert.equal(kept.name, "Гости");
   assert.equal(kept.service.items?.length ?? 0, 0);
 });
+
+async function widgetOf(hub, client, service) {
+  const { applied: dashboard } = await prepareAndApply(client, {
+    operation: "dashboard_create",
+    target_ref: homeRef,
+    name: "Прихожая",
+  });
+  const column = hub.state.dashboards.at(-1).columns[0];
+  const { applied } = await prepareAndApply(client, {
+    operation: "dashboard_widget_create",
+    target_ref: `${dashboard.created_dashboard_ref}/column/${column.id}`,
+    widget: { type: "service", name: "Гости", item_refs: [service] },
+  });
+  return {
+    ref: applied.created_widget_ref,
+    name: "Гости",
+    dashboard: "Прихожая",
+  };
+}
+
+test("«верни как было» names a refused setting and an empty widget, also when repeated, and only the refusal leaves it incomplete", async (t) => {
+  for (const refusedSetting of [true, false]) {
+    const { hub, client } = await setup(t);
+    await guestModeWithSettings(client);
+    await widgetOf(hub, client, `${accessoryRef(GUEST_MODE)}/service/13`);
+    const { applied } = await prepareAndApply(client, {
+      operation: "virtual_device_delete",
+      target_ref: accessoryRef(GUEST_MODE),
+    });
+    if (refusedSetting) {
+      hub.refuseNext("characteristic.update", {
+        code: -32603,
+        message: "Internal error",
+      });
+    }
+    for (const note of [undefined, "already_restored"]) {
+      const answer = await call(client, "restore_native_change", {
+        change_refs: [applied.change_ref],
+      });
+      assert.equal(answer.status, refusedSetting ? "incomplete" : "ok");
+      const [item] = answer.results;
+      assert.equal(item.status, "restored");
+      assert.equal(item.note, note);
+      assert.ok(item.recreated_device?.ref);
+      const named = JSON.stringify(item.not_restored);
+      assert.match(named, /«Гости»[^"]*«Прихожая»/);
+      assert.equal(/notification of On/.test(named), refusedSetting);
+    }
+  }
+});
+
+test("reading an undo that stopped before the settings does not close it: the next undo finishes the same device", async (t) => {
+  const { hub, client, before } = await setup(t);
+  await guestModeWithSettings(client);
+  const { applied } = await prepareAndApply(client, {
+    operation: "virtual_device_delete",
+    target_ref: accessoryRef(GUEST_MODE),
+  });
+  const change = { change_ref: applied.change_ref };
+  hub.refuseNext("accessory.get", { code: -32603, message: "Internal error" });
+  const stopped = await refused(client, "restore_native_change", change);
+  assert.equal(stopped.error.hub_effect ?? stopped.hub_effect, "partial");
+
+  for (let read = 0; read < 2; read += 1) {
+    const unfinished = await call(client, "get_native_change", change);
+    assert.notEqual(unfinished.status, "restored");
+    assert.match(unfinished.message ?? "", /tile size/);
+    assert.equal(unfinished.restore_supported, true);
+    const { changes } = await call(client, "get_native_change", {
+      entity_ref: accessoryRef(GUEST_MODE),
+    });
+    const line = changes.find(
+      ({ change_ref: ref }) => ref === applied.change_ref,
+    );
+    assert.equal(line.restore_supported, true);
+    assert.deepEqual(unfinished.next, {
+      tool: "restore_native_change",
+      arguments: change,
+    });
+  }
+  const restored = await call(client, "restore_native_change", change);
+  assert.equal(restored.status, "restored");
+  assert.equal(restored.next, undefined);
+  const devices = created(hub, before);
+  assert.equal(devices.length, 1);
+  assert.deepEqual(settingsOf(devices[0]), {
+    width: 2,
+    height: 1,
+    visible: false,
+    notify: true,
+  });
+});
+
+test("undo of a creation names the dashboard widget left without the device, without a question", async (t) => {
+  const { hub, client } = await setup(t);
+  const device = await createDevice(client, {
+    name: "Режим гостей 2",
+    type: "Switch",
+  });
+  const widget = await widgetOf(hub, client, device.device.service_ref);
+  for (const reference of [
+    { change_ref: device.change_ref },
+    { change_refs: [device.change_ref] },
+  ]) {
+    const answer = await call(client, "restore_native_change", reference);
+    const undone = answer.results?.[0] ?? answer;
+    assert.equal(undone.status, "restored");
+    assert.equal(undone.tell_owner, undefined);
+    assert.deepEqual(undone.dashboard_widgets, [widget]);
+  }
+  assert.equal(hub.state.dashboards.at(-1).columns[0].widgets.length, 1);
+});
+
+test("an undo of a creation that did not delete the device, or may not have, does not call its widget empty", async (t) => {
+  const { hub, client } = await setup(t);
+  const device = await createDevice(client, {
+    name: "Режим гостей 2",
+    type: "Switch",
+  });
+  const widget = await widgetOf(hub, client, device.device.service_ref);
+  const change = { change_ref: device.change_ref };
+  const assertNotCalledEmpty = (answer, status) => {
+    assert.equal(answer.status, status);
+    assert.equal(answer.dashboard_widgets, undefined);
+    assert.doesNotMatch(answer.limitations.join(" "), /dashboard_widgets/);
+  };
+
+  hub.refuseNext("accessory.delete", { code: -32603, message: "Refused" });
+  await refused(client, "restore_native_change", change);
+  assertNotCalledEmpty(
+    await call(client, "get_native_change", change),
+    "applied",
+  );
+
+  hub.loseNext("accessory.delete");
+  assertNotCalledEmpty(
+    await call(client, "restore_native_change", change),
+    "uncertain",
+  );
+
+  const undone = await call(client, "restore_native_change", change);
+  assert.equal(undone.status, "restored");
+  assert.deepEqual(undone.dashboard_widgets, [widget]);
+});
