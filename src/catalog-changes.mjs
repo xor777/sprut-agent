@@ -715,6 +715,26 @@ function recordUnknownCatalogCreate(ctx, change, before, reason) {
   });
 }
 
+// A template is this change's while it holds what the change asked for: the
+// hub keeps a template as it was sent (PLAN.md, a live create and update).
+// What a later read shows never makes it so, as it may be the owner's edit;
+// applied_snapshot of a 0.9.2 journal can hold such a read.
+function isOwnTemplate(change, live) {
+  return sameCatalogTemplate(live.template, change.requested_template);
+}
+
+function finishEditedTemplate(ctx, change, live) {
+  return ctx.finishNative(change, "conflict", undefined, {
+    cleanup_failed: undefined,
+    cleanup_error: undefined,
+    rollback_failed: undefined,
+    rollback_error: undefined,
+    observed_sha256: templateFingerprint(live.template),
+    conflict_reason: "catalog_template_changed_since",
+    last_verification: freshVerification("catalog_template_changed_since"),
+  });
+}
+
 async function cleanupRejectedCreatedTemplate(ctx, change, created, hubError) {
   const file = created.file;
   const createdRef = catalogRef(
@@ -781,6 +801,9 @@ async function cleanupRejectedCreatedTemplate(ctx, change, created, hubError) {
     });
   }
 
+  if (!isOwnTemplate(change, afterDelete)) {
+    return finishEditedTemplate(ctx, change, afterDelete);
+  }
   // Broken file is confirmed still on the hub -> keep ownership so
   // restore_native_change can delete it cleanly!
   return ctx.finishNative(change, "applied", undefined, {
@@ -817,24 +840,6 @@ async function applyCatalogTemplateCreate(ctx, change) {
             "catalog_create_outcome_unknown",
           )
         : finishCatalogTemplateCreate(ctx, change, created),
-  });
-}
-
-// A created file is this change's while it holds what was asked for, or what
-// the hub answered it stored. Anything else is a later edit by the owner.
-function holdsCreatedTemplate(change, live) {
-  return [change.requested_template, change.applied_snapshot?.template].some(
-    (own) => sameCatalogTemplate(live.template, own),
-  );
-}
-
-function finishEditedCreation(ctx, change, live) {
-  return ctx.finishNative(change, "conflict", undefined, {
-    cleanup_failed: undefined,
-    cleanup_error: undefined,
-    observed_sha256: templateFingerprint(live.template),
-    conflict_reason: "catalog_template_changed_since",
-    last_verification: freshVerification("catalog_template_changed_since"),
   });
 }
 
@@ -875,8 +880,8 @@ async function finishCatalogTemplateCreate(ctx, change, created) {
       last_verification: freshVerification("created_catalog_template_missing"),
     });
   }
-  if (!holdsCreatedTemplate(change, live)) {
-    return finishEditedCreation(ctx, change, live);
+  if (!isOwnTemplate(change, live)) {
+    return finishEditedTemplate(ctx, change, live);
   }
   const readbackError = hubTemplateError(live);
   if (readbackError !== null) {
@@ -893,6 +898,7 @@ async function finishCatalogTemplateCreate(ctx, change, created) {
 }
 
 async function rollbackRejectedUpdatedTemplate(ctx, change, updated, hubError) {
+  change.applied_snapshot = catalogSnapshot(updated);
   let rollbackError = null;
   try {
     await ctx.client.updateCatalogTemplate({
@@ -916,17 +922,18 @@ async function rollbackRejectedUpdatedTemplate(ctx, change, updated, hubError) {
       hub_template_error: hubError,
       rollback_failed: true,
       ...(rollbackError ? { rollback_error: rollbackError } : {}),
-      applied_snapshot: catalogSnapshot(updated),
       last_verification: failedVerification(readError),
     });
   }
 
-  if (
+  const rolledBack =
     afterRollback !== null &&
     sameCatalogTemplate(
       afterRollback.template,
       change.baseline_snapshot.template,
-    ) &&
+    );
+  if (
+    rolledBack &&
     (change.baseline_snapshot.active !== true ||
       hubTemplateError(afterRollback) === null)
   ) {
@@ -944,11 +951,13 @@ async function rollbackRejectedUpdatedTemplate(ctx, change, updated, hubError) {
   }
 
   if (afterRollback !== null) {
+    if (!rolledBack && !isOwnTemplate(change, afterRollback)) {
+      return finishEditedTemplate(ctx, change, afterRollback);
+    }
     return ctx.finishNative(change, "applied", undefined, {
       hub_template_error: hubError,
       rollback_failed: true,
       ...(rollbackError ? { rollback_error: rollbackError } : {}),
-      applied_snapshot: catalogSnapshot(afterRollback),
       observed_sha256: templateFingerprint(afterRollback.template),
       last_verification: freshVerification("hub_template_rollback_failed"),
     });
@@ -958,7 +967,6 @@ async function rollbackRejectedUpdatedTemplate(ctx, change, updated, hubError) {
     hub_template_error: hubError,
     rollback_failed: true,
     ...(rollbackError ? { rollback_error: rollbackError } : {}),
-    applied_snapshot: catalogSnapshot(updated),
     last_verification: freshVerification("catalog_template_missing"),
   });
 }
@@ -1083,7 +1091,7 @@ async function reconcileCatalogTemplateUpdate(
   const previousTemplate =
     direction === "apply"
       ? change.baseline_snapshot.template
-      : change.applied_snapshot?.template;
+      : change.requested_template;
 
   if (sameCatalogTemplate(live.template, targetTemplate)) {
     const hubError = hubTemplateError(live);
@@ -1164,11 +1172,7 @@ async function reconcileCatalogTemplateUpdate(
           observed,
         );
   }
-  return ctx.finishNative(change, "conflict", undefined, {
-    observed_sha256: templateFingerprint(live.template),
-    conflict_reason: "catalog_template_changed_since",
-    last_verification: freshVerification("catalog_template_changed_since"),
-  });
+  return finishEditedTemplate(ctx, change, live);
 }
 
 async function reconcileCatalogTemplateDeleteApply(
@@ -1306,8 +1310,8 @@ async function getCatalogTemplateCreate(ctx, change) {
     });
   }
   if (change.status === "applying" || change.status === "uncertain") {
-    if (!holdsCreatedTemplate(change, live)) {
-      return finishEditedCreation(ctx, change, live);
+    if (!isOwnTemplate(change, live)) {
+      return finishEditedTemplate(ctx, change, live);
     }
     const hubError = hubTemplateError(live);
     if (hubError !== null) {
@@ -1331,8 +1335,7 @@ async function getCatalogTemplateCreate(ctx, change) {
   return publicCatalogChange(change, {
     observedSha256: templateFingerprint(live.template),
     verification: freshVerification(
-      change.applied_snapshot &&
-        sameCatalogTemplate(live.template, change.applied_snapshot.template)
+      isOwnTemplate(change, live)
         ? "created_catalog_template_observed"
         : "catalog_template_changed_since",
     ),
@@ -1388,8 +1391,7 @@ async function getCatalogTemplateUpdate(ctx, change) {
   return publicCatalogChange(change, {
     observedSha256: templateFingerprint(live.template),
     verification: freshVerification(
-      change.applied_snapshot &&
-        sameCatalogTemplate(live.template, change.applied_snapshot.template)
+      isOwnTemplate(change, live)
         ? "applied_catalog_template_observed"
         : "catalog_template_changed_since",
     ),
@@ -1629,7 +1631,7 @@ async function restoreCatalogTemplateCreate(ctx, change) {
       });
     }
   }
-  if (!holdsCreatedTemplate(change, live)) {
+  if (!isOwnTemplate(change, live)) {
     const later = pendingRestore
       ? await findLaterAppliedCatalogChange(
           ctx,
@@ -1736,7 +1738,7 @@ async function restoreCatalogTemplateUpdate(ctx, change) {
       ),
     });
   }
-  if (!sameCatalogTemplate(live.template, change.applied_snapshot.template)) {
+  if (!isOwnTemplate(change, live)) {
     const later = pendingRestore
       ? await findLaterAppliedCatalogChange(ctx, change, change.target_ref, [
           CATALOG_TEMPLATE_UPDATE,
