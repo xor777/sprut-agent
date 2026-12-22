@@ -27,12 +27,12 @@ const PAIR_CONFIRMATION =
   "Запомнил тебя. Теперь запусти бота как обычно и пиши сюда.";
 const DEAD_BUTTON_REPLY = "Эта кнопка уже не действует.";
 const NO_LABEL = "Не надо";
-const NO_WORDS = /^(?:нет|не надо|не удаляй)(?: (?:нет|не надо|не удаляй))*$/;
+const NO_WORDS = /^(?:нет|не надо|не удаляй)[.!]?$/iu;
 // sprut-agent's questions about a deletion start with «Удалить»; the rest are
 // about pressing a button on the hub.
 const DELETE_WORDING = {
   yesLabel: "Удалить",
-  yesWords: /^(?:да|удаляй|удали)(?: (?:да|удаляй|удали))*$/,
+  yesWords: /^(?:да|удаляй|удали)[.!]?$/iu,
   accept: "Удаляю.",
   decline: "Не удаляю.",
   expired: "Ответа нет, ничего не удалил.",
@@ -40,7 +40,7 @@ const DELETE_WORDING = {
 };
 const PRESS_WORDING = {
   yesLabel: "Да",
-  yesWords: /^да(?: да)*$/,
+  yesWords: /^да[.!]?$/iu,
   accept: "Делаю.",
   decline: "Не делаю.",
   expired: "Ответа нет, ничего не сделал.",
@@ -500,10 +500,10 @@ export class TelegramBotRunner {
         msg.message_id > messageId,
     );
     if (open.length === 0) return false;
-    const words = String(msg.text ?? "")
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}]+/gu, " ")
-      .trim();
+    // Passed on from somebody, or said to another message: not an answer.
+    const repliedTo = msg.reply_to_message?.message_id ?? open[0].messageId;
+    const isAnswer = !msg.forward_origin && repliedTo === open[0].messageId;
+    const words = isAnswer ? String(msg.text ?? "").trim() : "";
     if (open.length === 1 && open[0].wording.yesWords.test(words)) {
       open[0].settle("accept");
       return true;
