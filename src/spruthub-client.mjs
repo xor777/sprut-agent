@@ -486,13 +486,19 @@ export class SprutHubClient {
         deadline,
       );
       state.replaceAccessory(id, accessory, observedAt, token);
+    } catch (error) {
+      if (!isNativeNotFoundCandidate(error)) throw error;
+      // The hub failed on this read without saying that the accessory is
+      // gone; the home's list shows whether it is, and its values.
+      state.invalidate("accessory_unread");
     } finally {
       state.endRead(token);
     }
   }
 
   // One accessory with its services and values; null when the hub says it
-  // is not there (a live -32603 or get:null).
+  // is not there («Not found» or get: null). Any other refusal is thrown: it
+  // does not say that the accessory is gone.
   async nativeAccessory(serial, id, deadline) {
     let response;
     try {
@@ -500,7 +506,7 @@ export class SprutHubClient {
         serial,
       });
     } catch (error) {
-      if (!isNativeNotFoundCandidate(error)) throw error;
+      if (!isHubNotFound(error)) throw error;
       return { accessory: null, observedAt: new Date().toISOString() };
     }
     const container = response.result?.accessory;
@@ -634,15 +640,15 @@ export class SprutHubClient {
   // actions included: a search's state is read here (state and
   // endTimestamp, 2026-10-12-device-pairing P1, P2).
   async nativeExtension(serial, key, deadline) {
-    const response = await this.#request(
+    const { entity: extension, response } = await this.#requestNamed(
       { extension: { get: { extensionKey: key } } },
       deadline,
-      { serial },
-    );
-    const extension = extractEntity(
-      response,
-      ["extension", "get"],
+      serial,
       "extension",
+      {
+        tool: "home_overview",
+        arguments: { home_ref: homeRef(serial), list: "extensions" },
+      },
     );
     if (extensionKey(extension) !== key) throw incompatibleExtensionIdentity();
     normalizeExtensionDetail(serial, extension, null);
@@ -1449,11 +1455,13 @@ export class SprutHubClient {
   }
 
   async getAccessory(id) {
-    const response = await this.#request(
+    const { entity: accessory } = await this.#requestNamed(
       { accessory: { get: { id } } },
       Date.now() + this.timeoutMs,
+      this.serial,
+      "accessory",
+      devicesOfHome(this.serial),
     );
-    const accessory = response.result?.accessory?.get;
     validateAccessory(accessory);
     if (accessory.id !== id) {
       throw new SprutHubError(
@@ -2732,20 +2740,20 @@ export class SprutHubClient {
     return extractNativeList(response, ["logic", "list", "logics"]);
   }
 
-  async getLogic({ aId, sId, type }) {
-    const deadline = Date.now() + this.timeoutMs;
+  async getLogic(
+    { aId, sId, type },
+    { serial = this.serial, deadline = Date.now() + this.timeoutMs } = {},
+  ) {
     let response;
     try {
       response = await this.#request(
         { logic: { get: { aId, sId, type } } },
         deadline,
+        { serial },
       );
     } catch (error) {
       if (!isNativeNotFoundCandidate(error)) throw error;
-      const logics = extractNativeList(
-        await this.#request({ logic: { list: { aId, sId } } }, deadline),
-        ["logic", "list", "logics"],
-      );
+      const logics = await this.#readLogics(serial, aId, sId, deadline);
       if (logics.some((logic) => logic?.type === type)) throw error;
       return null;
     }
@@ -2766,10 +2774,14 @@ export class SprutHubClient {
     return container.get;
   }
 
-  async getLogicOptions({ aId, sId, type }) {
+  async getLogicOptions(
+    { aId, sId, type },
+    { serial = this.serial, deadline = Date.now() + this.timeoutMs } = {},
+  ) {
     const response = await this.#request(
       { logic: { getOptions: { aId, sId, type } } },
-      Date.now() + this.timeoutMs,
+      deadline,
+      { serial },
     );
     return extractNativeList(response, ["logic", "getOptions", "options"]);
   }
@@ -3129,10 +3141,17 @@ export class SprutHubClient {
   }
 
   async #readRoomEntity(parsed, deadline) {
-    const [roomResponse, accessoriesResponse] = await Promise.all([
-      this.#request({ room: { get: { id: parsed.roomId } } }, deadline, {
-        serial: parsed.serial,
-      }),
+    const [{ entity: room }, accessoriesResponse] = await Promise.all([
+      this.#requestNamed(
+        { room: { get: { id: parsed.roomId } } },
+        deadline,
+        parsed.serial,
+        "room",
+        {
+          tool: "home_overview",
+          arguments: { home_ref: homeRef(parsed.serial) },
+        },
+      ),
       this.#request(
         {
           accessory: {
@@ -3146,7 +3165,6 @@ export class SprutHubClient {
         { serial: parsed.serial },
       ),
     ]);
-    const room = extractEntity(roomResponse, ["room", "get"], "room");
     validateRoom(room, parsed.roomId);
     const accessories = extractNativeList(accessoriesResponse, [
       "accessory",
@@ -3224,16 +3242,36 @@ export class SprutHubClient {
     }
   }
 
+  // The object a ref names, by its get. The hub's «Not found» is an answer,
+  // as get: null is: the object is gone; next is the call that lists what is
+  // there now.
+  async #requestNamed(params, deadline, serial, kind, next) {
+    let response;
+    try {
+      response = await this.#request(params, deadline, { serial });
+    } catch (error) {
+      if (!isHubNotFound(error)) throw error;
+      // What the hub said stays with the error, for the journal and for the
+      // callers that ask whether the hub refused a read.
+      const { hubError, protocolErrorCode, requestSent } = error;
+      throw Object.assign(entityNotFound(kind, { next }), {
+        hubError,
+        protocolErrorCode,
+        requestSent,
+      });
+    }
+    const [domain] = Object.keys(params);
+    const entity = extractEntity(response, [domain, "get"], kind, next);
+    return { entity, response };
+  }
+
   async #readAccessoryEntity(parsed, requested, deadline) {
-    const response = await this.#request(
+    const { entity: accessory, response } = await this.#requestNamed(
       { accessory: { get: { id: parsed.accessoryId } } },
       deadline,
-      { serial: parsed.serial },
-    );
-    const accessory = extractEntity(
-      response,
-      ["accessory", "get"],
+      parsed.serial,
       "accessory",
+      devicesOfHome(parsed.serial),
     );
     const observedAt = response.responseReceivedAt;
     validateAccessory(accessory);
@@ -3298,7 +3336,14 @@ export class SprutHubClient {
     const service = accessory.services?.find(
       ({ sId }) => sId === parsed.serviceId,
     );
-    if (!service) throw entityNotFound("service");
+    if (!service) {
+      throw entityNotFound("service", {
+        next: entityRead(accessoryRef(parsed.serial, accessory.id)),
+      });
+    }
+    const inService = entityRead(
+      serviceRef(parsed.serial, accessory.id, service.sId),
+    );
     if (parsed.kind === "service") {
       const [logics, logicTypes] = await Promise.all([
         this.#readLogics(parsed.serial, accessory.id, service.sId, deadline),
@@ -3334,12 +3379,14 @@ export class SprutHubClient {
       };
     }
     if (parsed.kind === "logic") {
-      const logic = await this.getLogic({
+      const assignment = {
         aId: accessory.id,
         sId: service.sId,
         type: parsed.logicType,
-      });
-      if (!logic) throw entityNotFound("logic");
+      };
+      const home = { serial: parsed.serial, deadline };
+      const logic = await this.getLogic(assignment, home);
+      if (!logic) throw entityNotFound("logic", { next: inService });
       const entity = {
         kind: "logic",
         ...normalizeLogic(parsed.serial, accessory.id, service.sId, logic),
@@ -3349,17 +3396,12 @@ export class SprutHubClient {
             : null,
       };
       if (requested.has("options")) {
-        entity.options = (
-          await this.getLogicOptions({
-            aId: accessory.id,
-            sId: service.sId,
-            type: parsed.logicType,
-          })
-        ).map((option) =>
-          normalizeLogicOption(option, {
-            operation: "logic_option",
-            targetRef: entity.ref,
-          }),
+        entity.options = (await this.getLogicOptions(assignment, home)).map(
+          (option) =>
+            normalizeLogicOption(option, {
+              operation: "logic_option",
+              targetRef: entity.ref,
+            }),
         );
       }
       return {
@@ -3370,7 +3412,9 @@ export class SprutHubClient {
     const characteristic = service.characteristics?.find(
       ({ cId }) => cId === parsed.characteristicId,
     );
-    if (!characteristic) throw entityNotFound("characteristic");
+    if (!characteristic) {
+      throw entityNotFound("characteristic", { next: inService });
+    }
     const entity = normalizeCharacteristicDetail(
       parsed.serial,
       accessory,
@@ -4522,19 +4566,18 @@ export class SprutHubClient {
   }
 
   async #readExtensionChildEntity(parsed, deadline) {
-    const response = await this.#request(
+    const { entity: child } = await this.#requestNamed(
       {
         extensionChild: {
           get: { extensionKey: parsed.extensionKey, id: parsed.childId },
         },
       },
       deadline,
-      { serial: parsed.serial },
-    );
-    const child = extractEntity(
-      response,
-      ["extensionChild", "get"],
+      parsed.serial,
       "extension child",
+      entityRead(extensionRef(parsed.serial, parsed.extensionKey), [
+        "children",
+      ]),
     );
     if (
       extensionKey(child) !== parsed.extensionKey ||
@@ -4561,7 +4604,7 @@ export class SprutHubClient {
         { serial: parsed.serial },
       );
     } catch (error) {
-      if (isWindowNotFoundError(error)) throw entityNotFound("window");
+      if (isHubNotFound(error)) throw entityNotFound("window");
       throw error;
     }
     const window = extractEntity(response, ["window", "get"], "window");
@@ -5531,14 +5574,14 @@ function isNativeNotFoundCandidate(error) {
   );
 }
 
-// SprutHub answers window.get for a deleted/unlisted window with -32603
-// "Not found: 'Window not found: ...'" (2026-10-14-bridge-export-write 11).
-// Match that text so transient -32603 internal failures stay request_rejected.
-function isWindowNotFoundError(error) {
+// The hub's own words that what a request names is not there: -32603 «Not
+// found: 'Accessory 170'» (2026-10-23-virtual-devices 22), for a window «Not
+// found: 'Window not found: …'» (2026-10-14-bridge-export-write 11). -32603
+// with another text is a failure inside the hub and proves nothing.
+function isHubNotFound(error) {
   return (
     isNativeNotFoundCandidate(error) &&
-    typeof error.hubError?.message === "string" &&
-    /\bwindow not found\b/i.test(error.hubError.message)
+    /^Not found\b/i.test(error.hubError?.message ?? "")
   );
 }
 
@@ -5596,7 +5639,7 @@ function incompatibleEntityList() {
   );
 }
 
-function extractEntity(response, path, kind) {
+function extractEntity(response, path, kind, next) {
   let container = response.result;
   for (const key of path.slice(0, -1)) container = container?.[key];
   const key = path.at(-1);
@@ -5606,7 +5649,9 @@ function extractEntity(response, path, kind) {
       `SprutHub returned an incompatible ${kind} response.`,
     );
   }
-  if (container[key] === null) throw entityNotFound(kind);
+  if (container[key] === null) {
+    throw entityNotFound(kind, next ? { next } : {});
+  }
   return container[key];
 }
 
@@ -5614,9 +5659,21 @@ function entityNotFound(kind, details = {}) {
   return new SprutHubError(
     "entity_not_found",
     `The selected SprutHub ${kind} was not found.`,
-    "home_overview",
+    details.next?.tool ?? "home_overview",
     details,
   );
+}
+
+// Where to look for what a ref no longer finds.
+function devicesOfHome(serial) {
+  return { tool: "find_devices", arguments: { home_ref: homeRef(serial) } };
+}
+
+function entityRead(ref, include) {
+  return {
+    tool: "get_entity",
+    arguments: { entity_ref: ref, ...(include ? { include } : {}) },
+  };
 }
 
 function validateHome(home) {
