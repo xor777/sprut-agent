@@ -5488,6 +5488,27 @@ test("two dashboards of one shortcut undone together wait for each other when a 
   assert.deepEqual(shownMenus(hub), before);
 });
 
+test("a deletion the hub refused at first is undone in the order the deletions happened", async (t) => {
+  const { hub, client } = await setup(t);
+  const refs = await manyMenus(client);
+  const before = shownMenus(hub);
+  const { change_ref: guests } = await call(client, "prepare_native_change", {
+    operation: "dashboard_delete",
+    target_ref: refs.guests,
+    reason: "Удалить дашборд",
+  });
+  hub.refuseNext("dashboard.delete", { code: -32001, message: "busy" });
+  await callError(client, "apply_native_change", { change_ref: guests });
+  const cottage = await prepareAndApplyDeletion(client, refs.cottage);
+  const applied = await call(client, "apply_native_change", {
+    change_ref: guests,
+  });
+  assert.equal(applied.status, "applied");
+  const undone = await undoAll(client, [guests, cottage]);
+  assert.equal(undone.status, "ok", JSON.stringify(undone.results));
+  assert.deepEqual(shownMenus(hub), before);
+});
+
 const editShortcut = (hub, ref, edit) => {
   const [dashboardId, id] = ref.match(/\d+/g).slice(-2).map(Number);
   return hub.request({
@@ -5515,7 +5536,7 @@ const SHORTCUT_BY_HAND = {
     reason: "widget_missing",
   },
   renamed: {
-    act: (hub, refs) => editShortcut(hub, refs.three, { name: "Моё имя" }),
+    act: (hub, refs) => editShortcut(hub, refs.three, { name: "Дом · Гости" }),
   },
   moved: {
     act: (hub, refs) => {
@@ -5576,7 +5597,13 @@ for (const [what, { act, reason }] of Object.entries(SHORTCUT_BY_HAND)) {
           answer.skipped_shortcuts.map(({ widget_ref, ...rest }) => rest),
           named,
         );
-        assert.ok(answer.message);
+        // The next step is one the hub can take.
+        assert.match(
+          answer.message,
+          reason === "widget_missing"
+            ? /dashboard_widget_create/
+            : /dashboard_widget_update/,
+        );
       }
       assert.deepEqual(
         again.map(({ status }) => status),
