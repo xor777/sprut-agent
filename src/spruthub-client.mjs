@@ -8802,6 +8802,8 @@ export function redactSensitiveText(text, role = "data") {
     /\bOAuth\s+(?=[\w.~+/=-]*\d)(?=[\w.~+/=-]*[a-z])[\w.~+/=-]{20,}/i.test(
       text,
     ) ||
+    // Without a digit: a string of OAuth and one long word, nothing else.
+    /(["'`])OAuth\s+[a-z]{20,}\\?\1/i.test(text) ||
     containsBasicCredentials(text) ||
     // A URL with a user name and password, as in a BLOCK request.
     /\b[a-z][a-z\d+.-]*:\/\/[^\s/?#@:]+:[^\s/?#@]+@/i.test(text) ||
@@ -8835,34 +8837,66 @@ export function redactSensitiveText(text, role = "data") {
   return containsCredential ? "[REDACTED]" : text;
 }
 
-// Basic <base64 of user:password>. The word before other text («Basic
-// automation») decodes to no such pair.
+// Basic <base64 of user:password>, in UTF-8 or in one byte a character
+// (Latin-1, Windows-1251). A word after Basic («Basic automation») decodes
+// to no such pair. One-byte encodings take almost any byte for a letter, so
+// there each side has two characters or more.
 function containsBasicCredentials(text) {
   for (const [, value] of text.matchAll(
     /\bBasic\s+([A-Za-z\d+/]{4,}={0,2})/gi,
   )) {
-    const pair = Buffer.from(value, "base64").toString("utf8");
-    if (pair.includes(":") && !/[\p{C}\uFFFD]/u.test(pair)) return true;
+    const bytes = Buffer.from(value, "base64");
+    const pair = bytes.toString("utf8");
+    if (
+      (pair.includes(":") && !/[\p{C}\uFFFD]/u.test(pair)) ||
+      /^[ -9;-~\xa0-\xff]{2,}:[ -~\xa0-\xff]{2,}$/.test(
+        bytes.toString("latin1"),
+      )
+    ) {
+      return true;
+    }
   }
   return false;
 }
 
-// A header's name and value as two strings: .header("X-API-Key", "…"),
-// headers.set("Authorization", "…"), ["X-API-Key", "…"], also inside a
-// string of code (\"). The name says that the value is a secret; a value
-// joined with something else or put in by a template is not held here. Where
-// nothing but the name tells that it is a header, words after it are not
-// taken for a value: a list of header names has them.
-const HEADER_PAIR =
-  /(?:(headers?(?:\s*\.\s*(?:set|append|add|put))?)\s*)?[([]\s*\\?(["'`])([\w-]{1,64})\\?\2\s*,\s*\\?(["'`])([^"'`\\\r\n]+)\\?\4\s*[,)\]]/gi;
+// A header's name and value as two strings, alone in brackets or first in
+// them: .header("X-API-Key", "…"), headers.set("Authorization", "…"),
+// ["X-API-Key", "…"], { name: "X-API-Key", value: "…" }; also with comments
+// between them and inside a string of code (\"). A string joined with
+// something else is not taken for the value: "Bearer " + token.
+const HEADER_PAIR = (() => {
+  const gap = String.raw`(?:\s|/\*(?:[^*]|\*(?!/)){0,500}\*/|//[^\n]{0,500}\n)*`;
+  const label = String.raw`(?:\\?["']?(?:name|key|value)\\?["']?\s*:\s*)?`;
+  const string = (group, characters) =>
+    String.raw`${label}\\?(?<${group}Quote>["'\x60])(?<${group}>${characters})\\?\k<${group}Quote>`;
+  return new RegExp(
+    String.raw`(?:(?<call>headers?(?:\s*\.\s*(?:set|append|add|put))?)\s*)?[([{]${gap}` +
+      string("name", String.raw`[\w-]{1,64}`) +
+      `${gap},${gap}` +
+      string("value", String.raw`[^"'\x60\\\r\n]+`) +
+      String.raw`${gap}[,)\]}]`,
+    "gi",
+  );
+})();
+// Words, or a header's name: Accept, X-Api-Key-V2.
+const WORD_OR_HEADER_NAME = /^\p{L}+(?:-\p{L}+\d{0,2})*$/u;
+// Letters only, but no word: MyFakePrivateKeyForTestingOnly.
+const LONG_MIXED_CASE = /^(?=[A-Z]*[a-z]+[A-Z])[A-Za-z]{20,}$/;
 
+// The name says that the value is a secret. Where nothing but the name tells
+// that it is a header, words after it are not taken for one: a list of
+// header names has them, and one of names with their labels.
 function containsHeaderSecret(text) {
-  for (const [, call, , name, , value] of text.matchAll(HEADER_PAIR)) {
+  for (const { groups } of text.matchAll(HEADER_PAIR)) {
+    const { call, name, value } = groups;
     if (!isSensitiveAssignmentKey(name) || value.includes("${")) continue;
+    if (call !== undefined) return true;
+    if (!/^(?:authorization|[a-z\d]+(?:-[a-z\d]+)+)$/i.test(name)) continue;
+    const parts = value.match(/[^\s,]+/g) ?? [];
     if (
-      call !== undefined ||
-      (/^(?:authorization|[a-z\d]+(?:-[a-z\d]+)+)$/i.test(name) &&
-        !/^[a-z]+(?:-[a-z]+)*$/i.test(value))
+      parts.some(
+        (part) => !WORD_OR_HEADER_NAME.test(part) || LONG_MIXED_CASE.test(part),
+      )
     ) {
       return true;
     }
