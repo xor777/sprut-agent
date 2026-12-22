@@ -538,3 +538,84 @@ test("what came to depend on a scenario after prepare stops its deletion and is 
   assert.equal(deleted.status, "applied", JSON.stringify(deleted));
   assert.equal(scenarioOf(hub, NIGHT), undefined);
 });
+
+// Each names a dependant at prepare; then the owner makes it depend in one
+// more way.
+const ONE_MORE_WAY = {
+  "code that uses one more name of the GLOBAL": {
+    index: COLORS,
+    more: (hub) => {
+      const movie = scenarioOf(hub, MOVIE);
+      const data = JSON.parse(movie.data);
+      data.targets.push({ type: "code", code: "global.dimAll();" });
+      movie.data = JSON.stringify(data);
+    },
+    named: ({ code_users: users }) =>
+      users.find(({ name }) => name === "Сцена: кино").uses,
+    expected: ["colorScene", "dimAll"],
+  },
+  "a BLOCK that also switches the scenario on": {
+    index: NIGHT,
+    more: (hub) => editRunner(hub, { index: NIGHT, mode: "ACTIVATE" }),
+    named: ({ scenario_targets: targets }) => targets.map(({ mode }) => mode),
+    expected: ["ACTIVATE", "FIRE"],
+  },
+  "a BLOCK that runs the scenario from one more place": {
+    index: NIGHT,
+    more: (hub) => editRunner(hub, { index: NIGHT, mode: "FIRE" }),
+    named: ({ scenario_targets: targets }) => targets.map(({ mode }) => mode),
+    expected: ["FIRE", "FIRE"],
+  },
+  "a LOGIC switched on where it was off": {
+    index: LEAK,
+    before: (hub) => setLeakLogic(hub, false),
+    more: (hub) => setLeakLogic(hub, true),
+    named: ({ logic_assignments: assignments }) =>
+      assignments.map(({ active }) => active),
+    expected: [true],
+  },
+};
+
+function editRunner(hub, target) {
+  const runner = scenarioOf(hub, RUNNER);
+  const data = JSON.parse(runner.data);
+  data.targets[0].then.unshift({ type: "scenario", ...target });
+  runner.data = JSON.stringify(data);
+}
+
+function setLeakLogic(hub, active) {
+  for (const logic of hub.state.logics) {
+    if (logic.type === LEAK) logic.active = active;
+  }
+}
+
+for (const [way, { index, before, more, named, expected }] of Object.entries(
+  ONE_MORE_WAY,
+)) {
+  test(`${way} after prepare stops the deletion; named again, it may go or move`, async (t) => {
+    const { hub, client } = await setup(t);
+    before?.(hub);
+    const prepared = await prepareDelete(client, index);
+    assert.equal(typeof prepared.tell_owner, "string");
+    const untouched = structuredClone(hub.state.scenarios);
+    more(hub);
+    const held = await call(client, "apply_native_change", {
+      change_ref: prepared.change_ref,
+    });
+    assert.equal(held.status, "conflict");
+    assert.equal(held.conflict_reason, "dependencies_changed");
+    assert.deepEqual(named(held.dependencies), expected);
+    assert.ok(scenarioOf(hub, index));
+    assert.deepEqual(writes(hub), []);
+
+    // Told of both, the owner takes the second one back: that is no news.
+    const again = await prepareDelete(client, index);
+    hub.state.scenarios = untouched;
+    before?.(hub);
+    const deleted = await call(client, "apply_native_change", {
+      change_ref: again.change_ref,
+    });
+    assert.equal(deleted.status, "applied");
+    assert.equal(scenarioOf(hub, index), undefined);
+  });
+}

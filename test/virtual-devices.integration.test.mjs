@@ -748,6 +748,72 @@ test("code that keeps a virtual device in its list of ids is named before it is 
   assert.deepEqual(writes(hub, "accessory.delete"), []);
 });
 
+// What the owner agreed to lose is the way a named dependant uses the device:
+// one more way is news to them.
+const ONE_MORE_WAY = {
+  "code that held its id in a list and now calls the hub with it": {
+    prepare: ({ state }) =>
+      state.scenarios.push({
+        index: "30",
+        name: "Гостевые сцены",
+        desc: "",
+        type: "GLOBAL",
+        active: true,
+        data: `global.LIGHTS = [15, ${GUEST_MODE}];\nglobal.scene = function () { global.LIGHTS.forEach(function (id) { Hub.getAccessory(id); }); };`,
+      }),
+    more: ({ state }) => {
+      state.scenarios.at(-1).data +=
+        `\nglobal.guests = function () { return Hub.getCharacteristic(${GUEST_MODE}, 15).getValue(); };`;
+    },
+    named: ({ code }) => code.flatMap(({ found_by }) => found_by),
+    expected: ["accessory_id", "accessory_id_list"],
+  },
+  "a logic assigned to one more service of it": {
+    patch: (fixture) => {
+      const guest = fixture.accessories.find(({ id }) => id === GUEST_MODE);
+      guest.services.push({
+        ...structuredClone(guest.services[0]),
+        sId: 16,
+        characteristics: [
+          { cId: 17, type: "Name", value: "Режим гостей 2" },
+          { cId: 18, type: "On", value: false },
+        ],
+      });
+      return fixture;
+    },
+    prepare: ({ state }) => assignLeakLogic(state, 13),
+    more: ({ state }) => assignLeakLogic(state, 16),
+    named: ({ logics }) => logics.length,
+    expected: 2,
+  },
+};
+
+function assignLeakLogic(state, sId) {
+  const assigned = state.logics.find(({ type }) => type === "9");
+  state.logics.push({ ...assigned, aId: GUEST_MODE, sId });
+}
+
+for (const [way, ways] of Object.entries(ONE_MORE_WAY)) {
+  test(`${way} after prepare stops the deletion of a virtual device`, async (t) => {
+    const { hub, client } = await setup(t, { patch: ways.patch });
+    ways.prepare(hub);
+    const prepared = await call(client, "prepare_native_change", {
+      operation: "virtual_device_delete",
+      target_ref: accessoryRef(GUEST_MODE),
+      reason: "Удалить режим гостей",
+    });
+    assert.equal(typeof prepared.tell_owner, "string");
+    ways.more(hub);
+    const held = await call(client, "apply_native_change", {
+      change_ref: prepared.change_ref,
+    });
+    assert.equal(held.status, "conflict");
+    assert.equal(held.conflict_reason, "dependencies_changed");
+    assert.deepEqual(ways.named(held.dependencies), ways.expected);
+    assert.deepEqual(writes(hub, "accessory.delete"), []);
+  });
+}
+
 // A home with more code scenarios than one search reads: what was not read
 // is named, but only a reference found stops the undo of a creation.
 test("code left unread does not stop the undo of a creation", async (t) => {
