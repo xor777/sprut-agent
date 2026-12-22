@@ -1,8 +1,10 @@
 import {
   characteristicContract,
+  isHubStoredName,
   logicActiveContract,
   ROOM_NAME_MAX_LENGTH,
   ROOM_NAME_REFUSED_CHARACTER,
+  requiredHubName,
   requiredNativeName,
   roomNameLimits,
   SERVICE_GRID_LIMITATION,
@@ -451,6 +453,7 @@ export const NATIVE_VALUE_KINDS = {
     ],
   },
   room_name: {
+    hubName: true,
     restoration: scalarValueRestoration,
     knownSetting: () => false,
     inspect: inspectRoomName,
@@ -465,6 +468,7 @@ export const NATIVE_VALUE_KINDS = {
     limitations: nativeNameLimitations,
   },
   service_name: {
+    hubName: true,
     restoration: scalarValueRestoration,
     knownSetting: () => false,
     inspect: (service, input) =>
@@ -1600,18 +1604,21 @@ export async function readScenarioActive(
 }
 
 export function nativeNameDraft(state, value, operation) {
-  const name = requiredNativeName(value, operation).trim();
+  const name = requiredHubName(value, operation, "value").trim();
   return {
     ...state,
-    requested: validateCharacteristicValue(name, state.contract),
+    // A name the hub would store as the current one changes nothing.
+    requested: isHubStoredName(name, state.value.value)
+      ? state.value
+      : validateCharacteristicValue(name, state.contract),
   };
 }
 
-// knownSetting stays false for names: SprutHub may store a normalized name,
-// and that readback must not look like the owner's edit.
+// knownSetting stays false for names: a name the hub stored in a way of its
+// own must not look like the owner's edit.
 export function nativeNameLimitations(change) {
   return [
-    `SprutHub may store a different name than requested. Such a readback stays uncertain, not a manual change, and this change does not write the name again; to set it again, prepare a new ${change.kind} change from the stored name.`,
+    `SprutHub drops punctuation, № and emoji from a name and keeps 32 characters; hub_normalized_name tells the stored one. A name stored in any other way stays uncertain and is not written again; to set it again, prepare a new ${change.kind} change.`,
   ];
 }
 
@@ -1630,7 +1637,9 @@ export async function inspectRoomName(service, input) {
 export async function prepareRoomName(service, input) {
   const draft = nativeNameDraft(
     await inspectRoomName(service, input),
-    roomNameWithinLimit(requiredNativeName(input.value, "room_name").trim()),
+    roomNameWithinLimit(
+      requiredHubName(input.value, "room_name", "value").trim(),
+    ),
     "room_name",
   );
   if (valuesEqual(draft.value, draft.requested)) return draft;

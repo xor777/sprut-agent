@@ -36,8 +36,10 @@ import {
   attachInlineContract,
   blockActionPauseContract,
   blockContract,
+  isHubStoredName,
   logicAssignmentContract,
   logicSourceContract,
+  requiredHubName,
   requiredNativeName,
   roomCreateContract,
   scenarioRunContract,
@@ -241,6 +243,7 @@ import {
 } from "./physical-device-remove.mjs";
 import {
   accessoryPlacementMatches,
+  accessoryPlacementReached,
   accessoryPlacementSnapshot,
   placementOwnedSinceApply,
   publicAccessoryPlacement,
@@ -898,7 +901,7 @@ export class AutomationService {
         : undefined;
     const requestedName =
       input.name !== undefined
-        ? requiredNativeName(input.name, "accessory placement")
+        ? requiredHubName(input.name, "accessory_placement")
         : undefined;
     const [accessory, destinationRoom] = await Promise.all([
       this.client.getAccessory(target.id),
@@ -932,7 +935,7 @@ export class AutomationService {
       room_name: room.name,
       binding: structuredClone(baseline.binding),
     };
-    if (accessoryPlacementMatches(baseline, requested)) {
+    if (accessoryPlacementReached(baseline, requested)) {
       return {
         status: "already_desired",
         operation: input.operation,
@@ -968,10 +971,12 @@ export class AutomationService {
   async #prepareRoomCreate(input) {
     parseConfiguredHomeRef(input.target_ref, this.hubSerial);
     const name = roomNameWithinLimit(
-      requiredNativeName(input.name, "room creation").trim(),
+      requiredHubName(input.name, "room_create").trim(),
     );
     const rooms = await this.#listRoomRecords();
-    const matching = rooms.filter((room) => room.name === name);
+    const matching = rooms.filter(
+      (room) => room.name === name || isHubStoredName(name, room.name),
+    );
     if (matching.length > 0) {
       return {
         status: "already_desired",
@@ -3640,7 +3645,18 @@ export class AutomationService {
     }
     const expected =
       direction === "restore" ? change.baseline_value : change.requested_value;
-    if (valuesEqual(current, expected)) {
+    const storedAs =
+      nativeValueKind(change.kind).hubName &&
+      isHubStoredName(expected.value, current.value);
+    if (storedAs && direction === "apply") {
+      // What the hub made of the name is what this change set and undoes.
+      change.hub_normalized_name = {
+        requested: expected.value,
+        stored: current.value,
+      };
+      change.requested_value = current;
+    }
+    if (storedAs || valuesEqual(current, expected)) {
       const completedStatus =
         direction === "restore"
           ? "restored"
@@ -4181,7 +4197,7 @@ export class AutomationService {
         },
       );
     }
-    const requestedExactly = accessoryPlacementMatches(
+    const requestedReached = accessoryPlacementReached(
       current,
       change.requested_snapshot,
     );
@@ -4205,7 +4221,7 @@ export class AutomationService {
         },
       );
     }
-    if (requestedExactly) {
+    if (requestedReached) {
       change.applied_snapshot = structuredClone(current);
       return this.#finishAccessoryReconciliation(
         change,
@@ -4409,7 +4425,7 @@ export class AutomationService {
         },
       );
     }
-    if (accessoryPlacementMatches(current, change.baseline_snapshot)) {
+    if (accessoryPlacementReached(current, change.baseline_snapshot)) {
       return this.#finishAccessoryReconciliation(
         change,
         "expected_observed",
@@ -4731,7 +4747,9 @@ export class AutomationService {
 
   async #matchingRooms(change) {
     return (await this.#listRoomRecords()).filter(
-      (room) => room.name === change.requested_name,
+      ({ name }) =>
+        name === change.requested_name ||
+        isHubStoredName(change.requested_name, name),
     );
   }
 

@@ -1,11 +1,17 @@
 import { isDeepStrictEqual } from "node:util";
+import { isHubStoredName } from "./change-contracts.mjs";
 import { configuredHomeRef } from "./change-refs.mjs";
+import { roomVisibleTiles } from "./spruthub-client.mjs";
 
 export function accessoryPlacementSnapshot(accessory, room) {
   return {
     name: accessory.name,
     room_id: accessory.roomId,
     room_name: room?.name ?? null,
+    tiles: roomVisibleTiles([accessory]).map(({ sId, name }) => ({
+      sId,
+      name,
+    })),
     binding: {
       id: accessory.id,
       endpoint: accessory.endpoint ?? null,
@@ -28,6 +34,53 @@ export function accessoryPlacementMatches(left, right) {
     left.room_id === right.room_id &&
     isDeepStrictEqual(left.binding, right.binding)
   );
+}
+
+// Whether the hub shows the placement a write asked for, its name as the
+// hub stores it.
+export function accessoryPlacementReached(current, wanted) {
+  return accessoryPlacementMatches(
+    current,
+    isHubStoredName(wanted.name, current.name)
+      ? { ...wanted, name: current.name }
+      : wanted,
+  );
+}
+
+// The name the hub stored when it is not the one asked for.
+export function hubNormalizedName(requested, stored) {
+  return stored === requested
+    ? {}
+    : { hub_normalized_name: { requested, stored } };
+}
+
+// The room's tiles show service names, which renaming the device leaves.
+// One tile captioned with the device's old name is offered for renaming.
+export function tilesAfterRename(change) {
+  const from = change.baseline_snapshot.name;
+  const to = change.applied_snapshot?.name;
+  if (change.status !== "applied" || to === from) return {};
+  const tiles = change.applied_snapshot.tiles ?? [];
+  if (tiles.every(({ name }) => name === to)) return {};
+  const ref = ({ sId }) => `${change.target_ref}/service/${sId}`;
+  return {
+    tiles: tiles.map((tile) => ({ service_ref: ref(tile), name: tile.name })),
+    tiles_note:
+      "SprutHub captions tiles with these service names, and this rename left them as they are; service_name changes one.",
+    ...(tiles.length === 1 && tiles[0].name === from
+      ? {
+          next: {
+            tool: "prepare_native_change",
+            arguments: {
+              operation: "service_name",
+              target_ref: ref(tiles[0]),
+              value: to,
+              reason: change.reason,
+            },
+          },
+        }
+      : {}),
+  };
 }
 
 export function roomSnapshot(room) {

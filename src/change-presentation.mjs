@@ -32,7 +32,12 @@ import {
   nativeValueRestoration,
   savedVerification,
 } from "./native-values.mjs";
-import { publicAccessoryPlacement, publicRoom } from "./placement-rooms.mjs";
+import {
+  hubNormalizedName,
+  publicAccessoryPlacement,
+  publicRoom,
+  tilesAfterRename,
+} from "./placement-rooms.mjs";
 import {
   isRoomServiceOrderKind,
   publicRoomServiceOrderChange,
@@ -179,8 +184,13 @@ export function publicNativeChange(
             applied: publicAccessoryPlacement(change.applied_snapshot, serial),
             name_normalized:
               change.applied_snapshot.name !== change.requested_snapshot.name,
+            ...hubNormalizedName(
+              change.requested_snapshot.name,
+              change.applied_snapshot.name,
+            ),
           }
         : {}),
+      ...tilesAfterRename(change),
       native_write_sent: change.native_write_sent,
       native_acknowledged: change.native_acknowledged,
       ...(change.write_intent
@@ -197,7 +207,7 @@ export function publicNativeChange(
       restore_supported: true,
       limitations: [
         "Only the selected accessory name and room are written; services and sibling accessories are not updated.",
-        "The observed saved name can differ from the requested name because SprutHub may normalize it.",
+        "SprutHub drops punctuation and № from a name and keeps 32 characters; hub_normalized_name tells the stored one.",
         "Restoration is allowed only while the current accessory metadata and physical binding match the saved applied snapshot.",
         "SprutHub exposes no native compare-and-set; a race remains after the pre-write comparison.",
       ],
@@ -220,7 +230,11 @@ export function publicNativeChange(
       target_ref: change.target_ref,
       diff: { room: { from: null, to: { name: change.requested_name } } },
       ...(room
-        ? { room, name_normalized: room.name !== change.requested_name }
+        ? {
+            room,
+            name_normalized: room.name !== change.requested_name,
+            ...hubNormalizedName(change.requested_name, room.name),
+          }
         : {}),
       room_creation_owned: change.room_creation_owned === true,
       ...(change.candidate_rooms
@@ -868,6 +882,9 @@ export function publicNativeChange(
         kind: change.requested_value.kind,
       },
     },
+    ...(change.hub_normalized_name
+      ? { hub_normalized_name: { ...change.hub_normalized_name } }
+      : {}),
     ...(change.warnings || change.conflict_reason === "device_offline"
       ? {
           warnings: [

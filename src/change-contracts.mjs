@@ -28,7 +28,52 @@ export const ROOM_NAME_MAX_LENGTH = 32;
 export const ROOM_NAME_REFUSED_CHARACTER =
   /\p{Extended_Pictographic}|[\uFE00-\uFE0F]/u;
 
-export const ROOM_NAME_LIMIT_NOTE = `SprutHub keeps the first ${ROOM_NAME_MAX_LENGTH} characters of a room name and dropped an emoji from one, so a longer name, or one with emoji, pictographs, variation selectors or other characters outside the Basic Multilingual Plane, is refused before any write (only one emoji was seen dropped; the rest are refused as a precaution). A stored name that still differs from the request is reported: name_normalized for room_create, uncertain for room_name.`;
+// The names of devices, services, rooms, dashboards, columns and widgets as
+// SprutHub 3.0.0 stores them (2026-11-26-dashboards, 2026-12-22-live-outcomes):
+// whitespace trimmed and collapsed, characters other than letters, digits,
+// spaces and - _ ' ` dropped, the first 32 code points kept. Every accepted
+// form of the stored name, the expected one first: a space at code point 32
+// or left by a dropped character may stay.
+function hubStoredNames(name) {
+  if (typeof name !== "string") return [];
+  const cut = (text) =>
+    [...text.trim()].slice(0, ROOM_NAME_MAX_LENGTH).join("");
+  const drop = (text) => text.replace(/[^\p{L}\p{N}\s\-_'`]/gu, "");
+  const collapse = (text) => text.trim().replace(/\s+/g, " ");
+  const primary = cut(drop(collapse(name)));
+  const collapsed = cut(collapse(drop(name)));
+  return [primary.trimEnd(), primary, collapsed.trimEnd(), collapsed];
+}
+
+export function hubStoredName(name) {
+  return hubStoredNames(name)[0] ?? "";
+}
+
+// Whether observed is what the hub makes of a requested name it changes.
+export function isHubStoredName(requested, observed) {
+  return observed !== requested && hubStoredNames(requested).includes(observed);
+}
+
+// field: the input the operation takes the name in.
+export function requiredHubName(value, operation, field = "name") {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new SprutHubError(
+      "name_required",
+      `Pass the new name in ${field}: ${operation} requires it there.`,
+      "prepare_native_change",
+    );
+  }
+  if (hubStoredName(value) === "") {
+    throw new SprutHubError(
+      "name_characters_unsupported",
+      "SprutHub keeps only letters, digits, spaces and - _ ' ` in a name, so nothing would be left of this one. Nothing was written; ask the owner for another name.",
+      "prepare_native_change",
+    );
+  }
+  return value;
+}
+
+export const ROOM_NAME_LIMIT_NOTE = `SprutHub keeps the first ${ROOM_NAME_MAX_LENGTH} characters of a room name and dropped an emoji from one, so a longer name, or one with emoji, pictographs, variation selectors or other characters outside the Basic Multilingual Plane, is refused before any write (only one emoji was seen dropped; the rest are refused as a precaution). Punctuation and № are dropped too: hub_normalized_name tells the name stored.`;
 
 export function accessoryPlacementContract(accessory = null) {
   return {
@@ -51,8 +96,8 @@ export function accessoryPlacementContract(accessory = null) {
     confirmation: "empty_ack_then_separate_accessory_get",
     restore: "saved_name_and_room_only_while_applied_snapshot_matches",
     limitations: [
-      "Services and other accessories sharing the same physical device are not changed.",
-      "SprutHub may normalize the requested name; the observed saved name is reported separately.",
+      "Services and other accessories sharing the same physical device are not changed; a tile shows its service's name (service_name).",
+      "SprutHub drops punctuation and № from a name and keeps 32 characters; hub_normalized_name tells the stored one.",
       "SprutHub exposes no native compare-and-set; a race remains after the pre-write comparison.",
     ],
   };

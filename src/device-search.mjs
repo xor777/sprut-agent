@@ -1266,7 +1266,7 @@ function reportGuidance(search, view) {
     } Tell the owner and offer to start the search again once the device is in pairing mode near the hub.`;
   }
   if (outcomes.has("found")) {
-    hints.found = `A new device joined. A device listed after the search ended may have been added another way, for example in the SprutHub app. Place and name only the device the owner's request covers, with prepare_native_change operation accessory_placement (target_ref, room_ref, name, reason). Keep a room or name the owner already gave it. If it still has a technical name, such as a model code, give it a name the owner recognises: what it is, with the room only if needed to tell it apart. If unsure which device is the owner's, ask.${running ? " Stop the search once no other device is to be added." : ""}`;
+    hints.found = `A new device joined. A device listed after the search ended may have been added another way, for example in the SprutHub app. Place and name only the device the owner's request covers, with prepare_native_change operation accessory_placement (target_ref, room_ref, name, reason). Keep a room or name the owner already gave it. If it still has a technical name, such as a model code, give it a name the owner recognises: what it is, with the room only if needed to tell it apart; its tile shows the service's name, so follow the rename's next or tiles (service_name). If unsure which device is the owner's, ask.${running ? " Stop the search once no other device is to be added." : ""}`;
   }
   if (outcomes.has("pending")) {
     hints.pending = running

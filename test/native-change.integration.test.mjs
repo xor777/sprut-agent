@@ -332,9 +332,16 @@ function listedLogicTypes(state) {
 }
 
 function normalizedRoomOrServiceName(state, name) {
-  if (!state.behavior.normalizeNextRoomOrServiceName) return name;
+  const rule = state.behavior.normalizeNextRoomOrServiceName;
   state.behavior.normalizeNextRoomOrServiceName = false;
-  return name.replace(/\s*·\s*/g, " ");
+  return hubNormalizedName(rule, name);
+}
+
+// true: the hub drops punctuation, as it is known to; a string: it stores
+// this name, which that rule does not explain.
+function hubNormalizedName(rule, name) {
+  if (typeof rule === "string") return rule;
+  return rule ? name.replace(/\s*·\s*/g, " ") : name;
 }
 
 function currentCharacteristicValue(hub, ref) {
@@ -2163,9 +2170,10 @@ async function startHub(port = 0) {
           ({ id }) => id === params.accessory.update.id,
         );
         if (accessory && !state.behavior.dropNextAccessoryUpdate) {
-          accessory.name = state.behavior.normalizeNextAccessoryName
-            ? params.accessory.update.name.replace(/\s*·\s*/g, " ")
-            : params.accessory.update.name;
+          accessory.name = hubNormalizedName(
+            state.behavior.normalizeNextAccessoryName,
+            params.accessory.update.name,
+          );
           accessory.roomId = params.accessory.update.roomId;
         }
         state.behavior.dropNextAccessoryUpdate = false;
@@ -20030,7 +20038,7 @@ test("an exact room ref selects one of two rooms with the same name", async (t) 
   );
 });
 
-test("a normalized name after a lost accessory response stays uncertain and is not rewritten", async (t) => {
+test("an unexplained name after a lost accessory response stays uncertain and is not rewritten", async (t) => {
   const { hub, stateDirectory } = await setup(t);
   const client = await startClient(t, hub, stateDirectory);
   const prepared = await client.callTool({
@@ -20043,7 +20051,7 @@ test("a normalized name after a lost accessory response stays uncertain and is n
       reason: "Перенести лампу без догадки о нормализации",
     },
   });
-  hub.state.behavior.normalizeNextAccessoryName = true;
+  hub.state.behavior.normalizeNextAccessoryName = "Лампа рабочая";
   hub.state.behavior.closeAfterAccessoryUpdate = true;
   const uncertain = await client.callTool({
     name: "apply_native_change",
@@ -20054,7 +20062,7 @@ test("a normalized name after a lost accessory response stays uncertain and is n
     uncertain.structuredContent.conflict_reason,
     "possible_name_normalization_after_lost_response",
   );
-  assert.equal(uncertain.structuredContent.observed.name, "Рабочая лампа");
+  assert.equal(uncertain.structuredContent.observed.name, "Лампа рабочая");
 
   const repeated = await client.callTool({
     name: "apply_native_change",
@@ -20076,7 +20084,7 @@ test("a normalized name after a lost accessory response stays uncertain and is n
   );
 });
 
-test("a normalized baseline name after an acknowledged restore stays uncertain without a rewrite", async (t) => {
+test("an unexplained name after an acknowledged restore stays uncertain without a rewrite", async (t) => {
   const { hub, stateDirectory } = await setup(t);
   hub.state.accessories.find(({ id }) => id === 34).name = "Лампа · стол";
   const client = await startClient(t, hub, stateDirectory);
@@ -20094,7 +20102,7 @@ test("a normalized baseline name after an acknowledged restore stays uncertain w
     name: "apply_native_change",
     arguments: { change_ref: prepared.structuredContent.change_ref },
   });
-  hub.state.behavior.normalizeNextAccessoryName = true;
+  hub.state.behavior.normalizeNextAccessoryName = "Стол";
   const uncertain = await client.callTool({
     name: "restore_native_change",
     arguments: { change_ref: prepared.structuredContent.change_ref },
@@ -20104,7 +20112,7 @@ test("a normalized baseline name after an acknowledged restore stays uncertain w
     uncertain.structuredContent.conflict_reason,
     "possible_name_normalization_after_restore",
   );
-  assert.equal(uncertain.structuredContent.observed.name, "Лампа стол");
+  assert.equal(uncertain.structuredContent.observed.name, "Стол");
 
   const repeated = await client.callTool({
     name: "restore_native_change",
@@ -24230,9 +24238,9 @@ test("a room or service setting changed by hand is neither overwritten on apply 
   }
 });
 
-test("a room or service name the hub stored differently stays uncertain and a new change can set it again", async (t) => {
+test("a room or service name the hub stored in a way not known stays uncertain and a new change can set it again", async (t) => {
   const requested = "Свет · диван";
-  const stored = "Свет диван";
+  const stored = "Диван";
   for (const settingCase of roomServiceSettingCases.filter(
     ({ field }) => field === "name",
   )) {
@@ -24246,7 +24254,7 @@ test("a room or service name the hub stored differently stays uncertain and a ne
         settingCase,
         requested,
       );
-      hub.state.behavior.normalizeNextRoomOrServiceName = true;
+      hub.state.behavior.normalizeNextRoomOrServiceName = stored;
       const applied = await callChangeTool(
         client,
         "apply_native_change",

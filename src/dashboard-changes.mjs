@@ -6,6 +6,7 @@
 // Protocol verified live on SprutHub 3.0.0 rev 20131
 // (research/protocol/2026-11-26-dashboards.md).
 import { isDeepStrictEqual } from "node:util";
+import { hubStoredName, isHubStoredName } from "./change-contracts.mjs";
 import {
   configuredHomeRef,
   dashboardColumnRef,
@@ -115,58 +116,12 @@ const TILE_UNRENDERED_WARNING =
 const WEATHER_PLACEHOLDER_WARNING =
   "SprutHub 3.0's current web UI renders weather widgets as a hardcoded placeholder («Москва, 21°, Облачно»).";
 
-// Single source of truth for SprutHub 3.0.0 rev 20131 dashboard, column, and
-// widget name normalization: trims & collapses whitespace, strips characters
-// outside Unicode letters, digits, spaces, and - _ ' `, trims edges, and takes
-// the first 32 Unicode code points. Accepts both the raw 32-code-point slice
-// and the trimEnd() form (plus collapsed-space variants) so a trailing space at
-// code point #32 never triggers a false conflict.
-function hubNormalizedDashboardNameVariants(name) {
-  if (typeof name !== "string") return [];
-  const primaryCleaned = name
-    .trim()
-    .replace(/\s+/g, " ")
-    .replace(/[^\p{L}\p{N}\s\-_'`]/gu, "")
-    .trim();
-  const primaryCut = [...primaryCleaned]
-    .slice(0, DASHBOARD_HUB_NAME_MAX_LENGTH)
-    .join("");
-  const collapsedCleaned = name
-    .replace(/[^\p{L}\p{N}\s\-_'`]/gu, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  const collapsedCut = [...collapsedCleaned]
-    .slice(0, DASHBOARD_HUB_NAME_MAX_LENGTH)
-    .join("");
-  return [
-    primaryCut.trimEnd(),
-    primaryCut,
-    collapsedCut.trimEnd(),
-    collapsedCut,
-  ];
-}
-
-export function predictSprutHubDashboardName(name) {
-  if (typeof name !== "string") return "";
-  return hubNormalizedDashboardNameVariants(name)[0];
-}
-
-export function isHubNormalizedDashboardName(requested, observed) {
-  if (typeof requested !== "string" || typeof observed !== "string") {
-    return false;
-  }
-  if (observed === requested) return false;
-  return hubNormalizedDashboardNameVariants(requested).includes(observed);
-}
-
 function matchesDashboardName(requested, observed) {
-  return (
-    observed === requested || isHubNormalizedDashboardName(requested, observed)
-  );
+  return observed === requested || isHubStoredName(requested, observed);
 }
 
 function nameNormalizationWarning(label, name) {
-  const predicted = predictSprutHubDashboardName(name);
+  const predicted = hubStoredName(name);
   if (predicted === name) return null;
   const shownStored = predicted === "" ? '"" (empty)' : `«${predicted}»`;
   return `SprutHub 3.0 truncates ${label} to ${DASHBOARD_HUB_NAME_MAX_LENGTH} chars and strips punctuation outside letters, digits, spaces, and - _ ' \`; expected stored name: ${shownStored}.`;
@@ -506,9 +461,7 @@ function sameWidgetContent(left, right, { allowNormalizedName = false } = {}) {
   const leftName = left.name ?? "";
   const rightName = right.name ?? "";
   if (leftName === rightName) return true;
-  return (
-    allowNormalizedName && isHubNormalizedDashboardName(rightName, leftName)
-  );
+  return allowNormalizedName && isHubStoredName(rightName, leftName);
 }
 
 function sortColumnWidgets(widgets = []) {
@@ -582,7 +535,7 @@ function validateRequiredName(value, operation) {
       "prepare_native_change",
     );
   }
-  if (predictSprutHubDashboardName(value) === "") {
+  if (hubStoredName(value) === "") {
     throw new SprutHubError(
       "invalid_native_value",
       "name would become empty on SprutHub 3.0 because it strips punctuation outside letters, digits, spaces, and - _ ' `.",
@@ -618,11 +571,7 @@ function validateOptionalColumnName(value, { required = false } = {}) {
       "prepare_native_change",
     );
   }
-  if (
-    required &&
-    value.length > 0 &&
-    predictSprutHubDashboardName(value) === ""
-  ) {
+  if (required && value.length > 0 && hubStoredName(value) === "") {
     throw new SprutHubError(
       "invalid_native_value",
       "Column name would become empty on SprutHub 3.0 because it strips punctuation outside letters, digits, spaces, and - _ ' `.",
@@ -660,7 +609,7 @@ function validateColumnNames(raw) {
         `Every column name must be at most ${MAX_NAME_LENGTH} characters.`,
       );
     }
-    if (predictSprutHubDashboardName(name) === "") {
+    if (hubStoredName(name) === "") {
       throw new SprutHubError(
         "invalid_native_value",
         "A column_names entry would become empty on SprutHub 3.0 because it strips punctuation outside letters, digits, spaces, and - _ ' `.",
@@ -2693,7 +2642,7 @@ async function reconcileDashboardUpdate(
       : change.applied_snapshot?.name;
   const exactMatch = live.name === targetName;
   const normalizedMatch =
-    isHubNormalizedDashboardName(targetName, live.name) &&
+    isHubStoredName(targetName, live.name) &&
     (!uncertainWrite || live.name !== previousName);
   if (exactMatch || normalizedMatch) {
     return ctx.finishNative(
@@ -2979,7 +2928,7 @@ async function reconcileDashboardColumnUpdate(
       : change.applied_snapshot?.name;
   const exactMatch = live.name === targetName;
   const normalizedMatch =
-    isHubNormalizedDashboardName(targetName, live.name) &&
+    isHubStoredName(targetName, live.name) &&
     (!uncertainWrite || live.name !== previousName);
   if (exactMatch || normalizedMatch) {
     return ctx.finishNative(
@@ -3283,7 +3232,7 @@ async function reconcileDashboardWidgetUpdate(
   const liveName = liveSnap.name ?? "";
   const normalizedMatch =
     sameWidgetPayloadAndType(liveSnap, expected) &&
-    isHubNormalizedDashboardName(expectedName, liveName) &&
+    isHubStoredName(expectedName, liveName) &&
     (!uncertainWrite || !previous || !sameWidgetContent(liveSnap, previous));
   if (exactMatch || normalizedMatch) {
     return ctx.finishNative(
@@ -4135,7 +4084,7 @@ async function restoreDashboardUpdate(ctx, change) {
     live.name === change.baseline_snapshot.name ||
     (pendingRestore &&
       live.name !== change.applied_snapshot.name &&
-      isHubNormalizedDashboardName(change.baseline_snapshot.name, live.name))
+      isHubStoredName(change.baseline_snapshot.name, live.name))
   ) {
     return ctx.finishNative(change, "restored", undefined, {
       observed_name: live.name,
@@ -4620,7 +4569,7 @@ async function restoreDashboardColumnUpdate(ctx, change) {
     live.name === change.baseline_snapshot.name ||
     (pendingRestore &&
       live.name !== change.applied_snapshot.name &&
-      isHubNormalizedDashboardName(change.baseline_snapshot.name, live.name))
+      isHubStoredName(change.baseline_snapshot.name, live.name))
   ) {
     return ctx.finishNative(change, "restored", undefined, {
       observed_name: live.name,

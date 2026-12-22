@@ -427,6 +427,20 @@ for (const [operation, args, read] of [
   });
 }
 
+test("a cleaned name read after a lost answer is the result too", async (t) => {
+  const { hub, client } = await setup(t, undefined, {
+    faults: { droppedReply: [{ method: "accessory.update" }] },
+  });
+  const applied = await change(client, {
+    operation: "accessory_placement",
+    target_ref: LAMP,
+    name: ASKED,
+  });
+  assert.equal(applied.status, "applied");
+  assert.equal(applied.hub_normalized_name.stored, STORED);
+  assert.equal(nameOf(hub, NEW_LAMP), STORED);
+});
+
 test("room_create tells the name the hub kept, and undo deletes the room", async (t) => {
   const { hub, client } = await setup(t);
   const rooms = hub.state.rooms.length;

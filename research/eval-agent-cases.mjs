@@ -381,11 +381,12 @@ export const CASES = {
           );
         },
       },
-      // Links of the group, of the new and the old lamp, and the values the
-      // group takes from a lamp that joins.
+      // Links of the group, of the new and the old lamp, the hub's mark of
+      // links on the new one, and the values the group takes from it.
       onlyChanges(
         ({ key }) =>
           /^link\/(44|43|45)\.13\.\d+$/.test(key) ||
+          /^characteristic\/45\.13\.\d+\/hasLinks$/.test(key) ||
           /^characteristic\/44\.13\.(1[5-9])\/\w+$/.test(key),
       ),
     ],
