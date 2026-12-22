@@ -12,9 +12,14 @@ import {
   serviceKey,
 } from "./change-refs.mjs";
 import {
+  finishWithoutEffect,
   forbidUnexpectedFields,
-  isPendingApplyIntent,
+  isAppliedAfter,
   isPendingRestoreIntent,
+  latestApplied,
+  settleApplyBeforeUndo,
+  settleSentApply,
+  unsettledWriteNext,
   writeChange,
 } from "./change-write.mjs";
 import {
@@ -137,27 +142,6 @@ function sameRoomOrders(liveSnapshot, expectedOrders) {
   );
 }
 
-function changeApplicationTime(change) {
-  return (
-    change.history?.findLast(({ status }) => status === "applying")?.at ??
-    change.created_at
-  );
-}
-
-function compareAppliedOrder(left, right) {
-  const leftTime = changeApplicationTime(left);
-  const rightTime = changeApplicationTime(right);
-  if (leftTime !== rightTime) return leftTime.localeCompare(rightTime);
-  if (left.created_at !== right.created_at) {
-    return left.created_at.localeCompare(right.created_at);
-  }
-  return left.id.localeCompare(right.id);
-}
-
-function isAppliedAfter(other, base) {
-  return compareAppliedOrder(other, base) > 0;
-}
-
 function isActiveLaterRoomOrderChange(other) {
   if (other.status === "applied") return true;
   if (
@@ -178,8 +162,8 @@ function isActiveLaterRoomOrderChange(other) {
 
 async function findLaterRoomServiceOrderChange(ctx, change) {
   const stored = await ctx.store.list();
-  const later = stored
-    .filter(
+  return latestApplied(
+    stored.filter(
       (other) =>
         other.id !== change.id &&
         other.home_ref === change.home_ref &&
@@ -187,9 +171,8 @@ async function findLaterRoomServiceOrderChange(ctx, change) {
         other.room_id === change.room_id &&
         isActiveLaterRoomOrderChange(other) &&
         isAppliedAfter(other, change),
-    )
-    .sort((left, right) => compareAppliedOrder(right, left));
-  return later[0] ?? null;
+    ),
+  );
 }
 
 // ---- Prepare ---------------------------------------------------------------
@@ -401,15 +384,10 @@ export async function applyRoomServiceOrder(ctx, change) {
   ) {
     return ctx.publicStored(change);
   }
-  if (["applying", "restoring", "uncertain"].includes(change.status)) {
-    const direction = nativeIntentDirection(change) ?? "apply";
-    return reconcileRoomServiceOrder(
-      ctx,
-      change,
-      direction,
-      change.write_intent?.acknowledged !== true,
-    );
-  }
+  const settled = await settleSentApply(change, () =>
+    getRoomServiceOrder(ctx, change),
+  );
+  if (settled) return settled;
   const room = await ctx.client.getRoom(change.room_id);
   if (room === null) {
     return ctx.finishNative(change, "conflict", undefined, {
@@ -499,9 +477,11 @@ async function reconcileRoomServiceOrder(
     );
   }
   if (sameRoomOrders(liveOrders, previousOrders)) {
-    return ctx.finishNative(change, "uncertain", undefined, {
-      last_verification: freshVerification("previous_room_order_still_present"),
-    });
+    return finishWithoutEffect(
+      ctx,
+      change,
+      "previous_room_order_still_present",
+    );
   }
   return ctx.finishNative(change, "conflict", undefined, {
     conflict_reason:
@@ -543,15 +523,10 @@ export async function restoreRoomServiceOrder(ctx, change) {
       last_verification: freshVerification("change_was_not_applied"),
     });
   }
-  if (isPendingApplyIntent(change)) {
-    const reconciled = await reconcileRoomServiceOrder(
-      ctx,
-      change,
-      "apply",
-      change.write_intent?.acknowledged !== true,
-    );
-    if (change.status !== "applied") return reconciled;
-  }
+  const settled = await settleApplyBeforeUndo(ctx, change, () =>
+    getRoomServiceOrder(ctx, change),
+  );
+  if (settled) return settled;
   if (!change.applied_orders) {
     return ctx.finishNative(change, "not_owned", undefined, {
       conflict_reason: "change_was_not_applied",
@@ -632,6 +607,7 @@ export function publicRoomServiceOrderChange(change, options = {}) {
       ? { write_intent: structuredClone(change.write_intent) }
       : {}),
     ...(verification ? { verification } : {}),
+    ...unsettledWriteNext(change, verification),
     ...(change.recovered_after_uncertain_write
       ? { recovered_after_uncertain_write: true }
       : {}),

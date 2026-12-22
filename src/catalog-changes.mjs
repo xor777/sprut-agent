@@ -18,12 +18,20 @@ import {
   stableJson,
 } from "./change-refs.mjs";
 import {
-  changeApplicationTime,
   deleteCreated,
+  finishUnread,
+  finishWithoutEffect,
   forbidUnexpectedFields,
+  inspectEntityNext,
   isAppliedAfter,
   isPendingApplyIntent,
   isPendingRestoreIntent,
+  latestApplied,
+  recordUnknownCreate,
+  settleApplyBeforeUndo,
+  settleSentApply,
+  settleSentUndo,
+  unsettledWriteNext,
   writeChange,
 } from "./change-write.mjs";
 import {
@@ -670,18 +678,22 @@ export async function applyCatalogChange(ctx, change) {
   }
 }
 
-async function listCandidateInternalTemplates(
-  ctx,
-  controller,
-  baselineFiles = [],
-) {
-  const listed = await ctx.client.listCatalogTemplates({
+function listInternalTemplates(ctx, controller) {
+  return ctx.client.listCatalogTemplates({
     filter: { stores: ["INTERNAL"], controllers: [controller] },
   });
-  const known = new Set(baselineFiles);
-  return listed
-    .filter((entry) => !known.has(entry.file))
-    .map((entry) => ({
+}
+
+async function internalTemplateFiles(ctx, controller) {
+  return (await listInternalTemplates(ctx, controller)).map(({ file }) => file);
+}
+
+function recordUnknownCatalogCreate(ctx, change, before, reason) {
+  return recordUnknownCreate(ctx, change, {
+    list: () => listInternalTemplates(ctx, change.controller),
+    idOf: ({ file }) => file,
+    before,
+    candidateOf: (entry) => ({
       ref: catalogRef(ctx.hubSerial, entry.store, entry.controller, entry.file),
       file: entry.file,
       active: entry.active === true,
@@ -691,35 +703,13 @@ async function listCandidateInternalTemplates(
       ...(typeof entry.error === "string" && entry.error.trim().length > 0
         ? { error: redactSensitiveText(entry.error) }
         : {}),
-    }));
-}
-
-async function recordUnknownCatalogCreate(
-  ctx,
-  change,
-  baselineFiles,
-  conflictReason,
-) {
-  let candidates;
-  try {
-    candidates = await listCandidateInternalTemplates(
-      ctx,
-      change.controller,
-      baselineFiles,
-    );
-  } catch (error) {
-    return ctx.finishNative(change, "uncertain", undefined, {
-      last_verification: failedVerification(error),
-    });
-  }
-  return ctx.finishNative(change, "uncertain", undefined, {
-    candidate_templates: candidates,
-    conflict_reason: conflictReason,
-    last_verification: freshVerification(
-      candidates.length > 0
-        ? "unowned_candidate_template_observed"
-        : "candidate_template_missing",
-    ),
+    }),
+    field: "candidate_templates",
+    reason,
+    results: {
+      observed: "unowned_candidate_template_observed",
+      missing: "candidate_template_missing",
+    },
   });
 }
 
@@ -805,9 +795,11 @@ async function cleanupRejectedCreatedTemplate(ctx, change, created, hubError) {
 }
 
 async function applyCatalogTemplateCreate(ctx, change) {
-  if (change.native_write_sent === true && change.status !== "not_applied") {
-    return getCatalogTemplateCreate(ctx, change);
-  }
+  const settled = await settleSentApply(change, () =>
+    getCatalogTemplateCreate(ctx, change),
+  );
+  if (settled) return settled;
+  change.baseline_files = await internalTemplateFiles(ctx, change.controller);
   return writeChange(ctx, change, "apply", {
     send: () =>
       ctx.client.createCatalogTemplate({
@@ -949,9 +941,10 @@ async function rollbackRejectedUpdatedTemplate(ctx, change, updated, hubError) {
 }
 
 async function applyCatalogTemplateUpdate(ctx, change) {
-  if (change.native_write_sent === true && change.status !== "not_applied") {
-    return getCatalogTemplateUpdate(ctx, change);
-  }
+  const settled = await settleSentApply(change, () =>
+    getCatalogTemplateUpdate(ctx, change),
+  );
+  if (settled) return settled;
   const live = await ctx.client.getCatalogTemplate(change.target);
   if (live === null) {
     return ctx.finishNative(change, "conflict", undefined, {
@@ -997,9 +990,10 @@ async function applyCatalogTemplateUpdate(ctx, change) {
 }
 
 async function applyCatalogTemplateDelete(ctx, change) {
-  if (change.native_write_sent === true && change.status !== "not_applied") {
-    return getCatalogTemplateDelete(ctx, change);
-  }
+  const settled = await settleSentApply(change, () =>
+    getCatalogTemplateDelete(ctx, change),
+  );
+  if (settled) return settled;
   const live = await ctx.client.getCatalogTemplate(change.target);
   if (live === null) {
     return ctx.finishNative(change, "conflict", undefined, {
@@ -1131,10 +1125,21 @@ async function reconcileCatalogTemplateUpdate(
         ),
       });
     }
-    return ctx.finishNative(change, "uncertain", undefined, {
-      observed_sha256: templateFingerprint(live.template),
-      last_verification: freshVerification("previous_template_still_present"),
-    });
+    const observed = { observed_sha256: templateFingerprint(live.template) };
+    // A template the hub refused, or its rollback, did leave a trace.
+    return change.rollback_failed === true
+      ? ctx.finishNative(change, "uncertain", undefined, {
+          ...observed,
+          last_verification: freshVerification(
+            "previous_template_still_present",
+          ),
+        })
+      : finishWithoutEffect(
+          ctx,
+          change,
+          "previous_template_still_present",
+          observed,
+        );
   }
   return ctx.finishNative(change, "conflict", undefined, {
     observed_sha256: templateFingerprint(live.template),
@@ -1163,10 +1168,19 @@ async function reconcileCatalogTemplateDeleteApply(
       last_verification: freshVerification("deleted_catalog_template_absent"),
     });
   }
-  return ctx.finishNative(change, "uncertain", undefined, {
-    observed_sha256: templateFingerprint(live.template),
-    last_verification: freshVerification("catalog_template_still_present"),
-  });
+  const observed = { observed_sha256: templateFingerprint(live.template) };
+  return sameCatalogTemplate(live.template, change.baseline_snapshot.template)
+    ? finishWithoutEffect(
+        ctx,
+        change,
+        "catalog_template_still_present",
+        observed,
+      )
+    : ctx.finishNative(change, "conflict", undefined, {
+        ...observed,
+        conflict_reason: "catalog_template_changed_since",
+        last_verification: freshVerification("catalog_template_changed_since"),
+      });
 }
 
 export async function getCatalogChange(ctx, change) {
@@ -1214,9 +1228,7 @@ async function getCatalogTemplateCreate(ctx, change) {
       file: change.created_file,
     });
   } catch (error) {
-    return publicCatalogChange(change, {
-      verification: failedVerification(error),
-    });
+    return finishUnread(ctx, change, error, publicCatalogChange);
   }
   if (live === null) {
     if (
@@ -1257,18 +1269,12 @@ async function getCatalogTemplateCreate(ctx, change) {
     });
   }
   if (isPendingRestoreIntent(change)) {
-    if (change.status === "restoring") {
-      return ctx.finishNative(change, "uncertain", undefined, {
-        observed_sha256: templateFingerprint(live.template),
-        last_verification: freshVerification(
-          "created_catalog_template_still_present",
-        ),
-      });
-    }
-    return publicCatalogChange(change, {
-      observedSha256: templateFingerprint(live.template),
-      verification: freshVerification("created_catalog_template_still_present"),
-    });
+    return finishWithoutEffect(
+      ctx,
+      change,
+      "created_catalog_template_still_present",
+      { observed_sha256: templateFingerprint(live.template) },
+    );
   }
   if (change.status === "conflict") {
     return publicCatalogChange(change, {
@@ -1389,9 +1395,7 @@ async function getCatalogTemplateDelete(ctx, change) {
         file: change.restored_file,
       });
     } catch (error) {
-      return publicCatalogChange(change, {
-        verification: failedVerification(error),
-      });
+      return finishUnread(ctx, change, error, publicCatalogChange);
     }
     if (isPendingRestoreIntent(change)) {
       if (
@@ -1477,8 +1481,8 @@ async function getCatalogTemplateDelete(ctx, change) {
 async function findLaterAppliedCatalogChange(ctx, change, targetRef, kinds) {
   const stored = await ctx.store.list();
   const kindSet = new Set(kinds);
-  const later = stored
-    .filter(
+  return latestApplied(
+    stored.filter(
       (other) =>
         other.id !== change.id &&
         other.home_ref === change.home_ref &&
@@ -1486,11 +1490,8 @@ async function findLaterAppliedCatalogChange(ctx, change, targetRef, kinds) {
         kindSet.has(other.kind) &&
         other.status === "applied" &&
         isAppliedAfter(other, change),
-    )
-    .sort((left, right) =>
-      changeApplicationTime(right).localeCompare(changeApplicationTime(left)),
-    );
-  return later[0] ?? null;
+    ),
+  );
 }
 
 // ---- Restore ---------------------------------------------------------------
@@ -1634,9 +1635,10 @@ async function restoreCatalogTemplateCreate(ctx, change) {
 }
 
 async function restoreCatalogTemplateUpdate(ctx, change) {
-  if (isPendingApplyIntent(change)) {
-    return reconcileCatalogTemplateUpdate(ctx, change, "apply", true);
-  }
+  const settled = await settleApplyBeforeUndo(ctx, change, () =>
+    getCatalogTemplateUpdate(ctx, change),
+  );
+  if (settled) return settled;
   if (!change.applied_snapshot) {
     return ctx.finishNative(change, "not_owned", undefined, {
       conflict_reason: "change_was_not_applied",
@@ -1756,21 +1758,12 @@ async function restoreCatalogTemplateDelete(ctx, change) {
   if (change.status === "conflict") {
     return ctx.publicStored(change);
   }
-  if (isPendingApplyIntent(change)) {
-    return reconcileCatalogTemplateDeleteApply(ctx, change, true);
-  }
-  if (isPendingRestoreIntent(change)) {
-    // NEVER send a duplicate catalog.create after a lost reply or crash!
-    if (change.restored_file !== undefined) {
-      return getCatalogTemplateDelete(ctx, change);
-    }
-    return recordUnknownCatalogCreate(
-      ctx,
-      change,
-      change.restore_baseline_files,
-      "catalog_restore_outcome_unknown",
-    );
-  }
+  const settled =
+    (await settleApplyBeforeUndo(ctx, change, () =>
+      getCatalogTemplateDelete(ctx, change),
+    )) ??
+    (await settleSentUndo(change, () => getCatalogTemplateDelete(ctx, change)));
+  if (settled) return settled;
   if (change.delete_confirmed !== true) {
     const live = await ctx.client.getCatalogTemplate(change.target);
     if (live !== null) {
@@ -1780,10 +1773,10 @@ async function restoreCatalogTemplateDelete(ctx, change) {
       });
     }
   }
-  const existingInternal = await ctx.client.listCatalogTemplates({
-    filter: { stores: ["INTERNAL"], controllers: [change.target.controller] },
-  });
-  change.restore_baseline_files = existingInternal.map(({ file }) => file);
+  change.restore_baseline_files = await internalTemplateFiles(
+    ctx,
+    change.target.controller,
+  );
   return writeChange(ctx, change, "restore", {
     send: () =>
       ctx.client.createCatalogTemplate({
@@ -1993,7 +1986,15 @@ export function publicCatalogChange(change, options = {}) {
             arguments: { change_ref: `spruthub-change://native/${change.id}` },
           },
         }
-      : {}),
+      : unsettledWriteNext(change, verification, {
+          inspect: inspectEntityNext(
+            change.candidate_templates?.[0]?.ref ??
+              change.restored_catalog_ref ??
+              (change.kind === CATALOG_TEMPLATE_CREATE
+                ? change.created_catalog_ref
+                : change.target_ref),
+          ),
+        })),
   };
 
   if (change.kind === CATALOG_TEMPLATE_CREATE) {

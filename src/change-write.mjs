@@ -1,6 +1,6 @@
 // The native write of a change with one hub request at a time: dashboards,
 // catalog templates and the room tile order send, settle and undo the same way.
-import { isUncertainWriteError } from "./change-refs.mjs";
+import { isUncertainWriteError, nativeChangeNext } from "./change-refs.mjs";
 import {
   failedVerification,
   freshVerification,
@@ -59,9 +59,8 @@ export function deleteCreated(
       try {
         after = await read();
       } catch (error) {
-        if (lostReply === null) throw error;
         return ctx.finishNative(change, "uncertain", undefined, {
-          last_verification: failedVerification(lostReply),
+          last_verification: failedVerification(lostReply ?? error),
         });
       }
       return after === null
@@ -71,11 +70,129 @@ export function deleteCreated(
               : {}),
             last_verification: freshVerification(absent),
           })
-        : ctx.finishNative(change, "uncertain", undefined, {
-            last_verification: freshVerification(stillPresent),
-          });
+        : finishWithoutEffect(ctx, change, stillPresent);
     },
   });
+}
+
+// The hub was read and holds what it held before the write: it had no effect.
+export function finishWithoutEffect(ctx, change, result, extra = {}) {
+  return ctx.finishNative(change, "uncertain", undefined, {
+    ...extra,
+    last_verification: { ...freshVerification(result), write_effect: "none" },
+  });
+}
+
+// A failed read leaves an unknown outcome unknown and a settled one as it was.
+export function finishUnread(ctx, change, error, present) {
+  const last_verification = failedVerification(error);
+  return ["applying", "restoring", "uncertain"].includes(change.status)
+    ? ctx.finishNative(change, "uncertain", undefined, { last_verification })
+    : present(change, { verification: last_verification });
+}
+
+// The one rule for sending a write again. An apply, or an undo, whose outcome
+// is unknown is read back first; only a read that shows no effect of it lets
+// the same call go on, through the same checks as the first time, and send.
+export async function settleSentApply(change, reconcile) {
+  if (change.native_write_sent !== true || change.status === "not_applied") {
+    return undefined;
+  }
+  const settled = await reconcile();
+  return isPendingApplyIntent(change) && hadNoEffect(change)
+    ? undefined
+    : settled;
+}
+
+export async function settleSentUndo(change, reconcile) {
+  if (!isPendingRestoreIntent(change)) return undefined;
+  const settled = await reconcile();
+  return isPendingRestoreIntent(change) && hadNoEffect(change)
+    ? undefined
+    : settled;
+}
+
+// An undo of an apply whose outcome is unknown: of one that took effect it
+// goes on, one without effect has nothing to undo.
+export async function settleApplyBeforeUndo(ctx, change, reconcile) {
+  if (!isPendingApplyIntent(change)) return undefined;
+  const settled = await settleSentApply(change, reconcile);
+  if (change.status === "applied") return undefined;
+  return (
+    settled ??
+    ctx.finishNative(change, "not_owned", undefined, {
+      conflict_reason: "change_was_not_applied",
+      last_verification: freshVerification("change_was_not_applied"),
+    })
+  );
+}
+
+function hadNoEffect({ status, last_verification: verification }) {
+  return (
+    status === "uncertain" &&
+    verification?.fresh === true &&
+    verification.write_effect === "none"
+  );
+}
+
+// A create whose answer was lost. What was not there before it and looks like
+// it is named as a candidate, never claimed; nothing new at all proves that
+// nothing was created.
+export async function recordUnknownCreate(
+  ctx,
+  change,
+  { list, idOf = ({ id }) => id, before, candidateOf, field, reason, results },
+) {
+  let added;
+  try {
+    const known = new Set(before ?? []);
+    added = (await list()).filter((entry) => !known.has(idOf(entry)));
+  } catch (error) {
+    return ctx.finishNative(change, "uncertain", undefined, {
+      last_verification: failedVerification(error),
+    });
+  }
+  const candidates = added.map(candidateOf).filter(Boolean);
+  const found = { [field]: candidates, conflict_reason: reason };
+  return added.length === 0
+    ? finishWithoutEffect(ctx, change, results.missing, found)
+    : ctx.finishNative(change, "uncertain", undefined, {
+        ...found,
+        last_verification: freshVerification(
+          candidates.length > 0 ? results.observed : results.missing,
+        ),
+      });
+}
+
+// The next step while the outcome of a sent write is unknown: the same call,
+// which reads first, or a look at what the hub holds when only the owner can
+// tell whose it is.
+export function unsettledWriteNext(
+  change,
+  verification,
+  { goesOn = false, inspect } = {},
+) {
+  if (!["applying", "restoring", "uncertain"].includes(change.status)) {
+    return {};
+  }
+  const changeRef = `spruthub-change://native/${change.id}`;
+  if (
+    goesOn ||
+    verification?.fresh !== true ||
+    verification.write_effect === "none"
+  ) {
+    return {
+      next: {
+        tool: `${nativeIntentDirection(change)}_native_change`,
+        arguments: { change_ref: changeRef },
+      },
+    };
+  }
+  return { next: inspect ?? nativeChangeNext(changeRef) };
+}
+
+export function inspectEntityNext(ref) {
+  return ref && { tool: "get_entity", arguments: { entity_ref: ref } };
 }
 
 // An apply, or an undo, that was sent and whose outcome the journal does not
@@ -96,21 +213,28 @@ function isPendingIntent(change, direction, sentStatus) {
   );
 }
 
-export function changeApplicationTime(change) {
+// When a change took effect: a write sent again took effect the last time.
+function changeApplicationTime(change) {
   return (
-    change.history?.find(({ status }) => status === "applying")?.at ??
+    change.history?.findLast(({ status }) => status === "applying")?.at ??
     change.created_at
   );
 }
 
+function compareAppliedOrder(left, right) {
+  return (
+    changeApplicationTime(left).localeCompare(changeApplicationTime(right)) ||
+    left.created_at.localeCompare(right.created_at) ||
+    left.id.localeCompare(right.id)
+  );
+}
+
 export function isAppliedAfter(other, base) {
-  const otherTime = changeApplicationTime(other);
-  const baseTime = changeApplicationTime(base);
-  if (otherTime !== baseTime) return otherTime > baseTime;
-  if (other.created_at !== base.created_at) {
-    return other.created_at > base.created_at;
-  }
-  return other.id > base.id;
+  return compareAppliedOrder(other, base) > 0;
+}
+
+export function latestApplied(changes) {
+  return changes.toSorted(compareAppliedOrder).at(-1) ?? null;
 }
 
 export function forbidUnexpectedFields(input, fields, operation, hints = {}) {

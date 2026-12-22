@@ -23,10 +23,20 @@ import {
   writeRejection,
 } from "./change-refs.mjs";
 import {
-  changeApplicationTime,
   deleteCreated,
+  finishUnread,
+  finishWithoutEffect,
   forbidUnexpectedFields,
+  inspectEntityNext,
   isAppliedAfter,
+  isPendingApplyIntent,
+  isPendingRestoreIntent,
+  latestApplied,
+  recordUnknownCreate,
+  settleApplyBeforeUndo,
+  settleSentApply,
+  settleSentUndo,
+  unsettledWriteNext,
   writeChange,
 } from "./change-write.mjs";
 import {
@@ -185,13 +195,6 @@ function warningRecordFields(warnings, historyAppMissing = false) {
 
 export function isDashboardChangeKind(kind) {
   return DASHBOARD_OPERATION_SET.has(kind);
-}
-
-function isPendingRestoreIntent(change) {
-  return (
-    ["restoring", "uncertain"].includes(change?.status) &&
-    nativeIntentDirection(change) === "restore"
-  );
 }
 
 export function dashboardHubStepsSent(change, direction) {
@@ -1804,34 +1807,22 @@ export async function applyDashboardChange(ctx, change) {
   }
 }
 
-async function recordUnknownDashboardCreate(ctx, change, baselineIds, name) {
-  let candidates;
-  try {
-    const known = new Set(baselineIds ?? []);
-    candidates = (await ctx.client.listDashboards())
-      .filter(
-        (dashboard) =>
-          !known.has(dashboard.id) &&
-          matchesDashboardName(name, dashboard.name ?? ""),
-      )
-      .map((dashboard) => ({
+function recordUnknownDashboardCreate(ctx, change, before, name) {
+  return recordUnknownCreate(ctx, change, {
+    list: () => ctx.client.listDashboards(),
+    before,
+    candidateOf: (dashboard) =>
+      matchesDashboardName(name, dashboard.name ?? "") && {
         id: dashboard.id,
         ref: dashboardRef(ctx.hubSerial, dashboard.id),
         name: dashboard.name ?? "",
-      }));
-  } catch (error) {
-    return ctx.finishNative(change, "uncertain", undefined, {
-      last_verification: failedVerification(error),
-    });
-  }
-  return ctx.finishNative(change, "uncertain", undefined, {
-    candidate_dashboards: candidates,
-    conflict_reason: "dashboard_creation_outcome_unknown",
-    last_verification: freshVerification(
-      candidates.length > 0
-        ? "unowned_matching_dashboard_observed"
-        : "matching_dashboard_missing",
-    ),
+      },
+    field: "candidate_dashboards",
+    reason: "dashboard_creation_outcome_unknown",
+    results: {
+      observed: "unowned_matching_dashboard_observed",
+      missing: "matching_dashboard_missing",
+    },
   });
 }
 
@@ -1922,14 +1913,13 @@ async function applyDashboardCreate(ctx, change) {
   if (change.created_dashboard_id !== undefined) {
     return getDashboardCreate(ctx, change);
   }
-  if (change.native_write_sent === true && change.status !== "not_applied") {
-    return recordUnknownDashboardCreate(
-      ctx,
-      change,
-      change.baseline_dashboard_ids,
-      change.requested_name,
-    );
-  }
+  const settled = await settleSentApply(change, () =>
+    getDashboardCreate(ctx, change),
+  );
+  if (settled) return settled;
+  change.baseline_dashboard_ids = (await ctx.client.listDashboards()).map(
+    ({ id }) => id,
+  );
   return writeChange(ctx, change, "apply", {
     send: () => ctx.client.createDashboard({ name: change.requested_name }),
     settle: (lostReply, created) =>
@@ -2015,9 +2005,10 @@ async function createRequestedColumns(ctx, change, created) {
 }
 
 async function applyDashboardUpdate(ctx, change) {
-  if (change.native_write_sent === true && change.status !== "not_applied") {
-    return getDashboardUpdate(ctx, change);
-  }
+  const settled = await settleSentApply(change, () =>
+    getDashboardUpdate(ctx, change),
+  );
+  if (settled) return settled;
   const live = await ctx.client.getDashboard(change.dashboard_id);
   if (!live) {
     return ctx.finishNative(change, "conflict", undefined, {
@@ -2043,9 +2034,10 @@ async function applyDashboardUpdate(ctx, change) {
 }
 
 async function applyDashboardDelete(ctx, change) {
-  if (change.native_write_sent === true && change.status !== "not_applied") {
-    return getDashboardDelete(ctx, change);
-  }
+  const settled = await settleSentApply(change, () =>
+    getDashboardDelete(ctx, change),
+  );
+  if (settled) return settled;
   const live = await ctx.client.getDashboard(change.dashboard_id);
   if (!live) {
     return ctx.finishNative(change, "conflict", undefined, {
@@ -2068,35 +2060,23 @@ async function applyDashboardDelete(ctx, change) {
   });
 }
 
-async function recordUnknownColumnCreate(ctx, change, baselineIds, name) {
-  let candidates;
-  try {
-    const dashboard = await ctx.client.getDashboard(change.dashboard_id);
-    const known = new Set(baselineIds ?? []);
-    candidates = (dashboard?.columns ?? [])
-      .filter(
-        (column) =>
-          !known.has(column.id) &&
-          matchesDashboardName(name ?? "", column.name ?? ""),
-      )
-      .map((column) => ({
+function recordUnknownColumnCreate(ctx, change, before, name) {
+  return recordUnknownCreate(ctx, change, {
+    list: async () =>
+      (await ctx.client.getDashboard(change.dashboard_id))?.columns ?? [],
+    before,
+    candidateOf: (column) =>
+      matchesDashboardName(name ?? "", column.name ?? "") && {
         id: column.id,
         ref: dashboardColumnRef(ctx.hubSerial, change.dashboard_id, column.id),
         name: column.name ?? "",
-      }));
-  } catch (error) {
-    return ctx.finishNative(change, "uncertain", undefined, {
-      last_verification: failedVerification(error),
-    });
-  }
-  return ctx.finishNative(change, "uncertain", undefined, {
-    candidate_columns: candidates,
-    conflict_reason: "column_creation_outcome_unknown",
-    last_verification: freshVerification(
-      candidates.length > 0
-        ? "unowned_matching_column_observed"
-        : "matching_column_missing",
-    ),
+      },
+    field: "candidate_columns",
+    reason: "column_creation_outcome_unknown",
+    results: {
+      observed: "unowned_matching_column_observed",
+      missing: "matching_column_missing",
+    },
   });
 }
 
@@ -2104,14 +2084,10 @@ async function applyDashboardColumnCreate(ctx, change) {
   if (change.created_column_id !== undefined) {
     return getDashboardColumnCreate(ctx, change);
   }
-  if (change.native_write_sent === true && change.status !== "not_applied") {
-    return recordUnknownColumnCreate(
-      ctx,
-      change,
-      change.baseline_column_ids,
-      change.requested_name,
-    );
-  }
+  const settled = await settleSentApply(change, () =>
+    getDashboardColumnCreate(ctx, change),
+  );
+  if (settled) return settled;
   const dashboard = await ctx.client.getDashboard(change.dashboard_id);
   if (!dashboard) {
     return ctx.finishNative(change, "conflict", undefined, {
@@ -2119,6 +2095,7 @@ async function applyDashboardColumnCreate(ctx, change) {
       last_verification: freshVerification("dashboard_missing"),
     });
   }
+  change.baseline_column_ids = dashboard.columns.map(({ id }) => id);
   return writeChange(ctx, change, "apply", {
     send: () =>
       ctx.client.createDashboardColumn({
@@ -2157,9 +2134,10 @@ async function finishColumnCreate(ctx, change, created) {
 }
 
 async function applyDashboardColumnUpdate(ctx, change) {
-  if (change.native_write_sent === true && change.status !== "not_applied") {
-    return getDashboardColumnUpdate(ctx, change);
-  }
+  const settled = await settleSentApply(change, () =>
+    getDashboardColumnUpdate(ctx, change),
+  );
+  if (settled) return settled;
   const live = await ctx.client.getDashboardColumn(
     change.dashboard_id,
     change.column_id,
@@ -2188,9 +2166,10 @@ async function applyDashboardColumnUpdate(ctx, change) {
 }
 
 async function applyDashboardColumnDelete(ctx, change) {
-  if (change.native_write_sent === true && change.status !== "not_applied") {
-    return getDashboardColumnDelete(ctx, change);
-  }
+  const settled = await settleSentApply(change, () =>
+    getDashboardColumnDelete(ctx, change),
+  );
+  if (settled) return settled;
   const live = await ctx.client.getDashboardColumn(
     change.dashboard_id,
     change.column_id,
@@ -2215,41 +2194,31 @@ async function applyDashboardColumnDelete(ctx, change) {
   });
 }
 
-async function recordUnknownWidgetCreate(ctx, change, baselineIds, requested) {
-  let candidates;
-  try {
-    const column = await ctx.client.getDashboardColumn(
-      change.dashboard_id,
-      change.column_id,
-    );
-    const known = new Set(baselineIds ?? []);
-    candidates = (column?.widgets ?? [])
-      .filter(
-        (widget) =>
-          !known.has(widget.id) &&
-          sameWidgetContent(widgetSnapshot(widget), requested, {
-            allowNormalizedName: true,
-          }),
-      )
-      .map((widget) => ({
+function recordUnknownWidgetCreate(ctx, change, before, requested) {
+  return recordUnknownCreate(ctx, change, {
+    list: async () =>
+      (
+        await ctx.client.getDashboardColumn(
+          change.dashboard_id,
+          change.column_id,
+        )
+      )?.widgets ?? [],
+    before,
+    candidateOf: (widget) =>
+      sameWidgetContent(widgetSnapshot(widget), requested, {
+        allowNormalizedName: true,
+      }) && {
         id: widget.id,
         ref: dashboardWidgetRef(ctx.hubSerial, change.dashboard_id, widget.id),
         name: widget.name ?? "",
         type: widget.type,
-      }));
-  } catch (error) {
-    return ctx.finishNative(change, "uncertain", undefined, {
-      last_verification: failedVerification(error),
-    });
-  }
-  return ctx.finishNative(change, "uncertain", undefined, {
-    candidate_widgets: candidates,
-    conflict_reason: "widget_creation_outcome_unknown",
-    last_verification: freshVerification(
-      candidates.length > 0
-        ? "unowned_matching_widget_observed"
-        : "matching_widget_missing",
-    ),
+      },
+    field: "candidate_widgets",
+    reason: "widget_creation_outcome_unknown",
+    results: {
+      observed: "unowned_matching_widget_observed",
+      missing: "matching_widget_missing",
+    },
   });
 }
 
@@ -2257,14 +2226,10 @@ async function applyDashboardWidgetCreate(ctx, change) {
   if (change.created_widget_id !== undefined) {
     return getDashboardWidgetCreate(ctx, change);
   }
-  if (change.native_write_sent === true && change.status !== "not_applied") {
-    return recordUnknownWidgetCreate(
-      ctx,
-      change,
-      change.baseline_widget_ids,
-      change.requested_widget,
-    );
-  }
+  const settled = await settleSentApply(change, () =>
+    getDashboardWidgetCreate(ctx, change),
+  );
+  if (settled) return settled;
   const column = await ctx.client.getDashboardColumn(
     change.dashboard_id,
     change.column_id,
@@ -2287,6 +2252,7 @@ async function applyDashboardWidgetCreate(ctx, change) {
       last_verification: freshVerification("referenced_entity_missing"),
     });
   }
+  change.baseline_widget_ids = column.widgets.map(({ id }) => id);
   return writeChange(ctx, change, "apply", {
     send: () =>
       ctx.client.createDashboardWidget({
@@ -2334,9 +2300,10 @@ async function finishWidgetCreate(ctx, change, created) {
 }
 
 async function applyDashboardWidgetUpdate(ctx, change) {
-  if (change.native_write_sent === true && change.status !== "not_applied") {
-    return getDashboardWidgetUpdate(ctx, change);
-  }
+  const settled = await settleSentApply(change, () =>
+    getDashboardWidgetUpdate(ctx, change),
+  );
+  if (settled) return settled;
   const live = await ctx.client.getDashboardWidget(
     change.dashboard_id,
     change.widget_id,
@@ -2378,9 +2345,10 @@ async function applyDashboardWidgetUpdate(ctx, change) {
 }
 
 async function applyDashboardWidgetDelete(ctx, change) {
-  if (change.native_write_sent === true && change.status !== "not_applied") {
-    return getDashboardWidgetDelete(ctx, change);
-  }
+  const settled = await settleSentApply(change, () =>
+    getDashboardWidgetDelete(ctx, change),
+  );
+  if (settled) return settled;
   const live = await ctx.client.getDashboardWidget(
     change.dashboard_id,
     change.widget_id,
@@ -2406,9 +2374,10 @@ async function applyDashboardWidgetDelete(ctx, change) {
 }
 
 async function applyDashboardWidgetMove(ctx, change) {
-  if (change.native_write_sent === true && change.status !== "not_applied") {
-    return getDashboardWidgetMove(ctx, change);
-  }
+  const settled = await settleSentApply(change, () =>
+    getDashboardWidgetMove(ctx, change),
+  );
+  if (settled) return settled;
   const live = await ctx.client.getDashboard(change.dashboard_id);
   if (!live) {
     return ctx.finishNative(change, "conflict", undefined, {
@@ -2514,9 +2483,7 @@ async function getDashboardCreate(ctx, change) {
   try {
     live = await ctx.client.getDashboard(change.created_dashboard_id);
   } catch (error) {
-    return publicDashboardChange(change, {
-      verification: failedVerification(error),
-    });
+    return finishUnread(ctx, change, error, publicDashboardChange);
   }
   if (live === null) {
     if (isPendingRestoreIntent(change)) {
@@ -2538,14 +2505,8 @@ async function getDashboardCreate(ctx, change) {
     });
   }
   if (isPendingRestoreIntent(change)) {
-    if (change.status === "restoring") {
-      return ctx.finishNative(change, "uncertain", undefined, {
-        observed_snapshot: dashboardSnapshot(live),
-        last_verification: freshVerification("created_dashboard_still_present"),
-      });
-    }
-    return publicDashboardChange(change, {
-      verification: freshVerification("created_dashboard_still_present"),
+    return finishWithoutEffect(ctx, change, "created_dashboard_still_present", {
+      observed_snapshot: dashboardSnapshot(live),
     });
   }
   if (change.status === "conflict") {
@@ -2637,9 +2598,8 @@ async function reconcileDashboardUpdate(
     );
   }
   if (live.name === previousName) {
-    return ctx.finishNative(change, "uncertain", undefined, {
+    return finishWithoutEffect(ctx, change, "previous_name_still_present", {
       observed_name: live.name,
-      last_verification: freshVerification("previous_name_still_present"),
     });
   }
   return ctx.finishNative(change, "conflict", undefined, {
@@ -2717,9 +2677,14 @@ async function reconcileDashboardDeleteApply(ctx, change, uncertainWrite) {
       last_verification: freshVerification("deleted_dashboard_absent"),
     });
   }
-  return ctx.finishNative(change, "uncertain", undefined, {
-    last_verification: freshVerification("dashboard_still_present"),
-  });
+  const observed = dashboardSnapshot(live);
+  return sameDashboardStructure(observed, change.baseline_snapshot)
+    ? finishWithoutEffect(ctx, change, "dashboard_still_present")
+    : ctx.finishNative(change, "conflict", undefined, {
+        observed_snapshot: observed,
+        conflict_reason: "dashboard_changed_since",
+        last_verification: freshVerification("dashboard_changed_since"),
+      });
 }
 
 async function getDashboardDelete(ctx, change) {
@@ -2745,9 +2710,7 @@ async function getDashboardDelete(ctx, change) {
     try {
       live = await ctx.client.getDashboard(change.recreated_dashboard_id);
     } catch (error) {
-      return publicDashboardChange(change, {
-        verification: failedVerification(error),
-      });
+      return finishUnread(ctx, change, error, publicDashboardChange);
     }
     if (live === null) {
       if (change.status === "conflict" || change.status === "restored") {
@@ -2816,9 +2779,7 @@ async function getDashboardColumnCreate(ctx, change) {
       change.created_column_id,
     );
   } catch (error) {
-    return publicDashboardChange(change, {
-      verification: failedVerification(error),
-    });
+    return finishUnread(ctx, change, error, publicDashboardChange);
   }
   if (live === null) {
     if (isPendingRestoreIntent(change)) {
@@ -2840,14 +2801,8 @@ async function getDashboardColumnCreate(ctx, change) {
     });
   }
   if (isPendingRestoreIntent(change)) {
-    if (change.status === "restoring") {
-      return ctx.finishNative(change, "uncertain", undefined, {
-        observed_snapshot: columnSnapshot(live),
-        last_verification: freshVerification("created_column_still_present"),
-      });
-    }
-    return publicDashboardChange(change, {
-      verification: freshVerification("created_column_still_present"),
+    return finishWithoutEffect(ctx, change, "created_column_still_present", {
+      observed_snapshot: columnSnapshot(live),
     });
   }
   if (change.status === "conflict") {
@@ -2855,7 +2810,7 @@ async function getDashboardColumnCreate(ctx, change) {
       verification: freshVerification(change.conflict_reason ?? "conflict"),
     });
   }
-  if (change.status === "applying") {
+  if (isPendingApplyIntent(change)) {
     return ctx.finishNative(change, "applied", undefined, {
       applied_snapshot: change.applied_snapshot ?? columnSnapshot(live),
       last_verification: freshVerification("created_column_observed"),
@@ -2935,9 +2890,8 @@ async function reconcileDashboardColumnUpdate(
     );
   }
   if (live.name === previousName) {
-    return ctx.finishNative(change, "uncertain", undefined, {
+    return finishWithoutEffect(ctx, change, "previous_name_still_present", {
       observed_name: live.name,
-      last_verification: freshVerification("previous_name_still_present"),
     });
   }
   return ctx.finishNative(change, "conflict", undefined, {
@@ -3025,9 +2979,14 @@ async function reconcileDashboardColumnDeleteApply(
       last_verification: freshVerification("deleted_column_absent"),
     });
   }
-  return ctx.finishNative(change, "uncertain", undefined, {
-    last_verification: freshVerification("column_still_present"),
-  });
+  const observed = columnSnapshot(live);
+  return sameColumnStructure(observed, change.baseline_snapshot)
+    ? finishWithoutEffect(ctx, change, "column_still_present")
+    : ctx.finishNative(change, "conflict", undefined, {
+        observed_snapshot: observed,
+        conflict_reason: "column_changed_since",
+        last_verification: freshVerification("column_changed_since"),
+      });
 }
 
 async function getDashboardColumnDelete(ctx, change) {
@@ -3056,9 +3015,7 @@ async function getDashboardColumnDelete(ctx, change) {
         change.recreated_column_id,
       );
     } catch (error) {
-      return publicDashboardChange(change, {
-        verification: failedVerification(error),
-      });
+      return finishUnread(ctx, change, error, publicDashboardChange);
     }
     if (live === null) {
       if (change.status === "conflict" || change.status === "restored") {
@@ -3126,9 +3083,7 @@ async function getDashboardWidgetCreate(ctx, change) {
       change.created_widget_id,
     );
   } catch (error) {
-    return publicDashboardChange(change, {
-      verification: failedVerification(error),
-    });
+    return finishUnread(ctx, change, error, publicDashboardChange);
   }
   if (live === null) {
     if (isPendingRestoreIntent(change)) {
@@ -3150,14 +3105,8 @@ async function getDashboardWidgetCreate(ctx, change) {
     });
   }
   if (isPendingRestoreIntent(change)) {
-    if (change.status === "restoring") {
-      return ctx.finishNative(change, "uncertain", undefined, {
-        observed_snapshot: widgetSnapshot(live),
-        last_verification: freshVerification("created_widget_still_present"),
-      });
-    }
-    return publicDashboardChange(change, {
-      verification: freshVerification("created_widget_still_present"),
+    return finishWithoutEffect(ctx, change, "created_widget_still_present", {
+      observed_snapshot: widgetSnapshot(live),
     });
   }
   if (change.status === "conflict") {
@@ -3165,7 +3114,7 @@ async function getDashboardWidgetCreate(ctx, change) {
       verification: freshVerification(change.conflict_reason ?? "conflict"),
     });
   }
-  if (change.status === "applying") {
+  if (isPendingApplyIntent(change)) {
     return ctx.finishNative(change, "applied", undefined, {
       applied_snapshot: change.applied_snapshot ?? widgetSnapshot(live),
       last_verification: freshVerification("created_widget_observed"),
@@ -3237,9 +3186,8 @@ async function reconcileDashboardWidgetUpdate(
     );
   }
   if (previous && sameWidgetContent(liveSnap, previous)) {
-    return ctx.finishNative(change, "uncertain", undefined, {
+    return finishWithoutEffect(ctx, change, "previous_widget_still_present", {
       observed_snapshot: liveSnap,
-      last_verification: freshVerification("previous_widget_still_present"),
     });
   }
   return ctx.finishNative(change, "conflict", undefined, {
@@ -3327,9 +3275,14 @@ async function reconcileDashboardWidgetDeleteApply(
       last_verification: freshVerification("deleted_widget_absent"),
     });
   }
-  return ctx.finishNative(change, "uncertain", undefined, {
-    last_verification: freshVerification("widget_still_present"),
-  });
+  const observed = widgetSnapshot(live);
+  return sameWidgetContent(observed, change.baseline_snapshot)
+    ? finishWithoutEffect(ctx, change, "widget_still_present")
+    : ctx.finishNative(change, "conflict", undefined, {
+        observed_snapshot: observed,
+        conflict_reason: "widget_changed_since",
+        last_verification: freshVerification("widget_changed_since"),
+      });
 }
 
 async function getDashboardWidgetDelete(ctx, change) {
@@ -3358,9 +3311,7 @@ async function getDashboardWidgetDelete(ctx, change) {
         change.recreated_widget_id,
       );
     } catch (error) {
-      return publicDashboardChange(change, {
-        verification: failedVerification(error),
-      });
+      return finishUnread(ctx, change, error, publicDashboardChange);
     }
     if (live === null) {
       if (change.status === "conflict" || change.status === "restored") {
@@ -3373,7 +3324,7 @@ async function getDashboardWidgetDelete(ctx, change) {
         last_verification: freshVerification("recreated_widget_missing"),
       });
     }
-    if (change.status === "restoring") {
+    if (isPendingRestoreIntent(change)) {
       return ctx.finishNative(change, "restored", undefined, {
         recreated_snapshot: widgetSnapshot(live),
         last_verification: freshVerification("recreated_widget_observed"),
@@ -3439,9 +3390,7 @@ async function reconcileDashboardWidgetMove(
     );
   }
   if (sameColumnsLayout(live, previousColumns)) {
-    return ctx.finishNative(change, "uncertain", undefined, {
-      last_verification: freshVerification("previous_layout_still_present"),
-    });
+    return finishWithoutEffect(ctx, change, "previous_layout_still_present");
   }
   for (const { column_id: columnId } of change.baseline_columns ?? []) {
     if (!live.columns.some(({ id }) => id === columnId)) {
@@ -3520,8 +3469,8 @@ async function getDashboardWidgetMove(ctx, change) {
 async function findLaterAppliedChange(ctx, change, kinds) {
   const stored = await ctx.store.list();
   const kindSet = new Set(kinds);
-  const later = stored
-    .filter(
+  return latestApplied(
+    stored.filter(
       (other) =>
         other.id !== change.id &&
         other.home_ref === change.home_ref &&
@@ -3529,11 +3478,8 @@ async function findLaterAppliedChange(ctx, change, kinds) {
         kindSet.has(other.kind) &&
         other.status === "applied" &&
         isAppliedAfter(other, change),
-    )
-    .sort((left, right) =>
-      changeApplicationTime(right).localeCompare(changeApplicationTime(left)),
-    );
-  return later[0] ?? null;
+    ),
+  );
 }
 
 async function findLaterAppliedDashboardLayoutChange(ctx, change) {
@@ -3541,8 +3487,8 @@ async function findLaterAppliedDashboardLayoutChange(ctx, change) {
   const affectedColumnIds = new Set(
     (change.baseline_columns ?? []).map(({ column_id }) => column_id),
   );
-  const later = stored
-    .filter((other) => {
+  return latestApplied(
+    stored.filter((other) => {
       if (
         other.id === change.id ||
         other.home_ref !== change.home_ref ||
@@ -3570,11 +3516,8 @@ async function findLaterAppliedDashboardLayoutChange(ctx, change) {
         );
       }
       return false;
-    })
-    .sort((left, right) =>
-      changeApplicationTime(right).localeCompare(changeApplicationTime(left)),
-    );
-  return later[0] ?? null;
+    }),
+  );
 }
 
 export async function restoreDashboardChange(ctx, change) {
@@ -3594,18 +3537,15 @@ export async function restoreDashboardChange(ctx, change) {
     });
   }
   // Unconfirmed apply gate: reconcile apply first before any restore write.
-  if (
-    ["applying", "uncertain"].includes(change.status) &&
-    nativeIntentDirection(change) === "apply"
-  ) {
-    const ownedPartialDashboard =
-      change.kind === DASHBOARD_CREATE &&
-      change.creation_owned === true &&
-      change.created_dashboard_id !== undefined;
-    if (!ownedPartialDashboard) {
-      const reconciled = await getDashboardChange(ctx, change);
-      if (change.status !== "applied") return reconciled;
-    }
+  const ownedPartialDashboard =
+    change.kind === DASHBOARD_CREATE &&
+    change.creation_owned === true &&
+    change.created_dashboard_id !== undefined;
+  if (!ownedPartialDashboard) {
+    const settled = await settleApplyBeforeUndo(ctx, change, () =>
+      getDashboardChange(ctx, change),
+    );
+    if (settled) return settled;
   }
   switch (change.kind) {
     case DASHBOARD_CREATE:
@@ -4001,14 +3941,10 @@ async function restoreDashboardDelete(ctx, change) {
     }
     return runDashboardDeleteRecreation(ctx, change);
   }
-  if (isPendingRestoreIntent(change)) {
-    return recordUnknownDashboardCreate(
-      ctx,
-      change,
-      change.restore_baseline_dashboard_ids,
-      change.baseline_snapshot.name,
-    );
-  }
+  const settled = await settleSentUndo(change, () =>
+    getDashboardDelete(ctx, change),
+  );
+  if (settled) return settled;
   if (change.delete_confirmed !== true) {
     return ctx.finishNative(change, "not_owned", undefined, {
       conflict_reason: "change_was_not_applied",
@@ -4239,14 +4175,10 @@ async function restoreDashboardColumnDelete(ctx, change) {
     }
     return runColumnDeleteRecreation(ctx, change);
   }
-  if (isPendingRestoreIntent(change)) {
-    return recordUnknownColumnCreate(
-      ctx,
-      change,
-      change.restore_baseline_column_ids,
-      change.baseline_snapshot.name,
-    );
-  }
+  const settled = await settleSentUndo(change, () =>
+    getDashboardColumnDelete(ctx, change),
+  );
+  if (settled) return settled;
   if (change.delete_confirmed !== true) {
     return ctx.finishNative(change, "not_owned", undefined, {
       conflict_reason: "change_was_not_applied",
@@ -4450,14 +4382,10 @@ async function restoreDashboardWidgetDelete(ctx, change) {
   if (change.recreated_widget_id !== undefined) {
     return getDashboardWidgetDelete(ctx, change);
   }
-  if (isPendingRestoreIntent(change)) {
-    return recordUnknownWidgetCreate(
-      ctx,
-      change,
-      change.restore_baseline_widget_ids,
-      change.baseline_snapshot,
-    );
-  }
+  const settled = await settleSentUndo(change, () =>
+    getDashboardWidgetDelete(ctx, change),
+  );
+  if (settled) return settled;
   if (change.delete_confirmed !== true) {
     return ctx.finishNative(change, "not_owned", undefined, {
       conflict_reason: "change_was_not_applied",
@@ -4667,6 +4595,32 @@ function widgetDiffView(homeRef, widget) {
   return base;
 }
 
+// The dashboard or column of this change is there and still misses parts.
+function isPartlyFilled(change) {
+  return (
+    (change.created_dashboard_id !== undefined &&
+      change.creation_complete === false) ||
+    ((change.recreated_dashboard_id ?? change.recreated_column_id) !==
+      undefined &&
+      change.recreation_complete === false)
+  );
+}
+
+// Where to look for what a lost create may have made.
+function unknownCreateLook(change) {
+  const [candidate] =
+    change.candidate_dashboards ??
+    change.candidate_columns ??
+    change.candidate_widgets ??
+    [];
+  return [DASHBOARD_CREATE, DASHBOARD_DELETE].includes(change.kind) &&
+    !candidate
+    ? { tool: "home_overview", arguments: { list: "dashboards" } }
+    : inspectEntityNext(
+        candidate?.ref ?? `${change.home_ref}/dashboard/${change.dashboard_id}`,
+      );
+}
+
 export function publicDashboardChange(change, options = {}) {
   const verification = Object.hasOwn(options, "verification")
     ? options.verification
@@ -4690,6 +4644,10 @@ export function publicDashboardChange(change, options = {}) {
       ? { write_intent: structuredClone(change.write_intent) }
       : {}),
     ...(verification ? { verification } : {}),
+    ...unsettledWriteNext(change, verification, {
+      goesOn: isPartlyFilled(change),
+      inspect: unknownCreateLook(change),
+    }),
     ...(change.recovered_after_uncertain_write
       ? { recovered_after_uncertain_write: true }
       : {}),
