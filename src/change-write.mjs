@@ -256,26 +256,32 @@ export function unsettledWriteNext(
   return { next: inspect ?? nativeChangeNext(changeRef) };
 }
 
+// A dashboard or a column is created empty and filled after: a candidate may
+// be this change's and still lack what was to follow.
 function unknownCreateNext(change, changeRef) {
   const undo = nativeIntentDirection(change) === "restore";
   const again = undo
     ? "restore this change with resend_unconfirmed: true"
     : "prepare the same request again as a new change";
   const [candidate] = candidatesOf(change);
-  return candidate
-    ? {
-        message: `The hub did not answer a create of this change. What came since is named as candidates: it may be what was asked for or the owner's own, so it was not taken for this change's. If it is what was asked for, that is done; if not, ${again}.`,
-        next: inspectEntityNext(candidate.ref),
-      }
-    : {
-        message: `The hub did not answer a create of this change, and nothing like it is there now. The request may still arrive, so it is not sent again by itself: that could leave two. If it is still missing a little later, ${again}.`,
-        next: undo
-          ? {
-              tool: "restore_native_change",
-              arguments: { change_ref: changeRef, resend_unconfirmed: true },
-            }
-          : nativeChangeNext(changeRef),
-      };
+  if (candidate) {
+    const own = undo
+      ? "If one is what was deleted, whole, that is done. An empty dashboard or column this undo left is to be deleted first"
+      : "If one is what was asked for, keep it and add what it lacks, such as columns, with new changes";
+    return {
+      message: `The hub did not answer a create of this change. What came since is named as candidates: it may be this change's or the owner's own, so it was not taken for this change's. ${own}. Otherwise ${again}.`,
+      next: inspectEntityNext(candidate.ref),
+    };
+  }
+  return {
+    message: `The hub did not answer a create of this change, and nothing like it is there now. The request may still arrive, so it is not sent again by itself: that could leave two. If it is still missing a little later, ${again}.`,
+    next: undo
+      ? {
+          tool: "restore_native_change",
+          arguments: { change_ref: changeRef, resend_unconfirmed: true },
+        }
+      : nativeChangeNext(changeRef),
+  };
 }
 
 export function inspectEntityNext(ref) {

@@ -716,9 +716,9 @@ function recordUnknownCatalogCreate(ctx, change, before, reason) {
 }
 
 // A template is this change's while it holds what the change asked for: the
-// hub keeps a template as it was sent (PLAN.md, a live create and update).
-// What a later read shows never makes it so, as it may be the owner's edit;
-// applied_snapshot of a 0.9.2 journal can hold such a read.
+// hub gives back what it was sent (live on 3.0.0, 2026-11-27: an update was
+// confirmed by that comparison). What a later read shows never makes it so, as
+// it may be the owner's edit; applied_snapshot of 0.9.2 can hold such a read.
 function isOwnTemplate(change, live) {
   return sameCatalogTemplate(live.template, change.requested_template);
 }
