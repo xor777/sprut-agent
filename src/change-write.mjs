@@ -128,13 +128,32 @@ export async function settleApplyBeforeUndo(ctx, change, reconcile) {
   if (!isPendingApplyIntent(change)) return undefined;
   const settled = await settleSentApply(change, reconcile);
   if (change.status === "applied") return undefined;
-  return (
-    settled ??
-    ctx.finishNative(change, "not_owned", undefined, {
-      conflict_reason: "change_was_not_applied",
-      last_verification: freshVerification("change_was_not_applied"),
-    })
-  );
+  if (settled) return { ...settled, ...undoOfUnknownCreateNext(change) };
+  return ctx.finishNative(change, "not_owned", undefined, {
+    conflict_reason: "change_was_not_applied",
+    last_verification: freshVerification("change_was_not_applied"),
+  });
+}
+
+// The undo of a creation whose outcome is unknown deletes nothing: it says how
+// to make sure that nothing of it stays.
+function undoOfUnknownCreateNext(change) {
+  if (!isUnknownCreate(change.last_verification)) return {};
+  const [candidate] = candidatesOf(change);
+  return candidate
+    ? {
+        message:
+          "The hub did not answer the create this change sent. What came since is named as candidates: it may be this change's or the owner's own, so nothing was deleted. Look at each with the owner, and delete what is this change's with an ordinary deletion.",
+        next: inspectEntityNext(candidate.ref),
+      }
+    : {
+        message:
+          "The hub did not answer the create this change sent, and nothing like it is there now, so there is nothing to delete. The request may still arrive: restore this change again a little later to see that nothing came of it.",
+        next: {
+          tool: "restore_native_change",
+          arguments: { change_ref: `spruthub-change://native/${change.id}` },
+        },
+      };
 }
 
 function hadNoEffect({ status, last_verification: verification }) {
@@ -266,10 +285,10 @@ function unknownCreateNext(change, changeRef) {
   const [candidate] = candidatesOf(change);
   if (candidate) {
     const own = undo
-      ? "If one is what was deleted, whole, that is done. An empty dashboard or column this undo left is to be deleted first"
-      : "If one is what was asked for, keep it and add what it lacks, such as columns, with new changes";
+      ? "If one is what was deleted, whole, and no earlier change is to be undone after it, that is done. If not, delete the one this undo left, if any, then"
+      : "If one is what was asked for, keep it and add what it lacks, such as columns, with new changes. If not,";
     return {
-      message: `The hub did not answer a create of this change. What came since is named as candidates: it may be this change's or the owner's own, so it was not taken for this change's. ${own}. Otherwise ${again}.`,
+      message: `The hub did not answer a create of this change. What came since is named as candidates: it may be this change's or the owner's own, so it was not taken for this change's. ${own} ${again}.`,
       next: inspectEntityNext(candidate.ref),
     };
   }

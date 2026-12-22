@@ -1,6 +1,7 @@
 import { catalogChangeName, isCatalogChangeKind } from "./catalog-changes.mjs";
 import { valuesEqual } from "./change-contracts.mjs";
 import { nativeChangeNext } from "./change-refs.mjs";
+import { publicCandidates } from "./change-write.mjs";
 import {
   dashboardChangeName,
   dashboardSummaryValue,
@@ -181,6 +182,7 @@ export function restoreItem(change, result, before) {
         reason: restoring ? "restore_unconfirmed" : "apply_unconfirmed",
         sent,
         ...observed,
+        ...publicCandidates(change),
         ...(result.message ? { message: result.message } : {}),
         next:
           (restoring && restoreResendNext(change, result)) ||
