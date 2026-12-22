@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -83,7 +83,7 @@ async function setup(t, patch = (fixture) => fixture, hubOptions = {}) {
     await hub.close();
     await rm(stateDirectory, { recursive: true, force: true });
   });
-  return { hub, client };
+  return { hub, client, stateDirectory };
 }
 
 async function call(client, name, args) {
@@ -337,6 +337,33 @@ test("undo repeated after the hub refused a lamp puts every lamp back", async (t
   hub.settle();
   assert.equal(restored.status, "ok", JSON.stringify(restored));
   assert.deepEqual(lampsOn(hub), [false, true, false]);
+});
+
+test("a command recorded before groups kept their lamps is checked and undone by the group's value", async (t) => {
+  const { hub, client, stateDirectory } = await setup(
+    t,
+    chandelier({ group: false }),
+  );
+  const sent = await send(client, [[GROUP_ON, true]]);
+  hub.settle();
+  const [name] = (await readdir(stateDirectory)).filter((file) =>
+    file.endsWith(".json"),
+  );
+  const file = path.join(stateDirectory, name);
+  const journal = JSON.parse(await readFile(file, "utf8"));
+  for (const record of Object.values(journal.changes)) {
+    delete record.lamps;
+    delete record.lamp_group;
+  }
+  await writeFile(file, JSON.stringify(journal));
+
+  const [{ change_ref }] = sent.results;
+  const checked = await call(client, "get_native_change", { change_ref });
+  assert.equal(checked.status, "applied");
+  assert.equal(checked.lamp_group, undefined);
+  assert.equal((await undo(client, sent)).status, "ok");
+  hub.settle();
+  assert.deepEqual(lampsOn(hub), [false, false, false]);
 });
 
 test("a group whose lamps the hub did not name is sent the command first and never told as done", async (t) => {

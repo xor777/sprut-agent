@@ -513,7 +513,12 @@ function missedBy(label, { status, ...result }) {
   const { lamp_group, conflict_reason, observed_value } = result;
   if (status !== "uncertain") return undefined;
   if (conflict_reason === "device_offline") return [[NO_LINK, label]];
-  if (observed_value === undefined) return [[NOT_CONFIRMED, label]];
+  if (
+    observed_value === undefined ||
+    conflict_reason === "group_lamps_unread"
+  ) {
+    return [[NOT_CONFIRMED, label]];
+  }
   return lamp_group?.unconfirmed?.map(({ name, device_offline }) => [
     device_offline ? NO_LINK : NOT_CONFIRMED,
     name?.split(" / ")[0] ?? label,

@@ -1973,8 +1973,17 @@ export function hasKnownSettingSemantics(change) {
 export function nativeValueRestoration(change) {
   const kind = nativeValueKind(change?.kind);
   if (!kind) return { supported: false };
+  if (change.lamps === null) {
+    return { supported: false, limitation: GROUP_LAMPS_UNREAD };
+  }
   return kind.restoration(change.contract, change.baseline_value);
 }
+
+export const GROUP_LAMPS_UNREAD = {
+  code: "group_lamps_unread",
+  message:
+    "The hub did not tell this group's lamps, so the command went to the group as is and may not have reached them all, and undo leaves them. Read them with find_devices before saying it is done.",
+};
 
 export function scalarValueRestoration(contract, baseline) {
   const validation = validateNativeScalarValue(baseline?.value, contract);
@@ -2035,13 +2044,16 @@ export function restoreGoesOn({ direction, outcome }) {
     : outcome === "expected_missing";
 }
 
-// A setting goes on as restoreGoesOn says. A device command's undo is not
-// sent again by itself, as its first write may still be on its way; its
-// item offers the resend instead (restoreResendNext).
+// A setting goes on as restoreGoesOn says, and so does a lamp group: only the
+// lamps that still show its command are written. Another device command's
+// undo is not sent again by itself, as its first write may still be on its
+// way; its item offers the resend instead (restoreResendNext).
 export function valueRestoreGoesOn(change, pending) {
   return (
     restoreGoesOn(pending) &&
-    (pending.direction === "apply" || isRetryableNativeValueChange(change))
+    (pending.direction === "apply" ||
+      Boolean(change.lamps) ||
+      isRetryableNativeValueChange(change))
   );
 }
 
@@ -2083,9 +2095,11 @@ export function commandUndelivered(change) {
     change.status === "uncertain" &&
     nativeIntentDirection(change) === "apply" &&
     nativeValueProvenApply(change) &&
-    ["group_members_not_converged", "device_offline"].includes(
-      change.conflict_reason,
-    )
+    [
+      "group_members_not_converged",
+      "device_offline",
+      "group_lamps_unread",
+    ].includes(change.conflict_reason)
   );
 }
 

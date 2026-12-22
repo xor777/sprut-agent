@@ -28,20 +28,6 @@ export function restoreIntentTime(change) {
     : undefined;
 }
 
-// One call's lamp groups are undone before the rest of it, an outer one
-// before those inside: a lamp undone first would change what its group
-// shows, and the group's undo would then move it again.
-export function groupsBeforeTheirLamps(changes) {
-  return [
-    ...Map.groupBy(changes, ({ group_id, id }) => group_id ?? id).values(),
-  ].flatMap((call) => call.toSorted(compareGroupDepth));
-}
-
-export function compareGroupDepth(left, right) {
-  const depth = ({ lamp_group_depth: own = Number.MAX_VALUE }) => own;
-  return depth(left) - depth(right);
-}
-
 export function restoreItemBase(change) {
   const name = changeName(change);
   const value = isNativeValueChange(change) ? summaryValue(change) : undefined;
@@ -234,6 +220,7 @@ export function restoreItem(change, result, before) {
 export function restoreResendNext(change, result) {
   if (
     change.kind !== "characteristic_value" ||
+    change.lamps ||
     !result.observed_value ||
     !valuesEqual(result.observed_value, change.requested_value)
   ) {

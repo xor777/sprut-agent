@@ -9,14 +9,12 @@ import {
   isDashboardChangeKind,
   publicDashboardChange,
 } from "./dashboard-changes.mjs";
-import {
-  DEVICE_OFFLINE_WARNING,
-  deviceCommandsNext,
-} from "./device-commands.mjs";
+import { COMMAND_WARNINGS, deviceCommandsNext } from "./device-commands.mjs";
 import { hubCodeErrorFields } from "./hub-code.mjs";
 import {
   LIGHT_GROUP_MEMBERS,
   publicLampGroupChange,
+  shownLamp,
 } from "./light-group-members.mjs";
 import {
   createdLogicMapping,
@@ -896,14 +894,12 @@ function describedChange(
     ...(change.hub_normalized_name
       ? { hub_normalized_name: { ...change.hub_normalized_name } }
       : {}),
-    ...(change.warnings || change.conflict_reason === "device_offline"
+    ...(change.warnings || COMMAND_WARNINGS[change.conflict_reason]
       ? {
           warnings: [
             ...structuredClone(change.warnings ?? []),
-            ...(change.conflict_reason === "device_offline"
-              ? [DEVICE_OFFLINE_WARNING]
-              : []),
-          ],
+            COMMAND_WARNINGS[change.conflict_reason] ?? [],
+          ].flat(),
         }
       : {}),
     ...(change.notification_services
@@ -934,7 +930,15 @@ function describedChange(
     ...(change.recovered_after_uncertain_write
       ? { recovered_after_uncertain_write: true }
       : {}),
-    ...(change.lamp_group && change.status !== "restored"
+    ...(change.lamps && change.status === "prepared"
+      ? {
+          lamp_group: {
+            lamps: change.lamps.length,
+            before: change.lamps.map((lamp) => shownLamp(lamp, lamp.before)),
+          },
+        }
+      : {}),
+    ...(change.lamp_group && !["prepared", "restored"].includes(change.status)
       ? { lamp_group: structuredClone(change.lamp_group) }
       : {}),
     ...unconfirmedLamps(change),
@@ -967,9 +971,9 @@ function describedChange(
             "A setting write other than characteristic_value (an option, active flag, room or service name, service visibility, or service grid) with an unknown outcome may be retried only while this change retains ownership; a characteristic-value write is not retried automatically. After ownership is lost, any further authorized write requires a newly prepared change.",
           ]),
       ...(kind.limitations?.(change) ?? []),
-      ...(change.lamp_group
+      ...(change.lamps
         ? [
-            "A lamp group shows its last changed lamp, and SprutHub passes a value the group already shows to no lamp; lamp_group tells what the lamps linked now show.",
+            "A lamp group shows its last changed lamp, and SprutHub passes a value the group already shows to no lamp; lamp_group tells of the lamps this command is for.",
           ]
         : []),
       ...(change.caused_by_change_id
@@ -982,27 +986,24 @@ function describedChange(
 }
 
 // The lamps of a group that did not take its command or its undo: those
-// online can still be sent an on/off directly.
+// online can still be sent an on/off themselves.
 function unconfirmedLamps(change) {
   const { unconfirmed = [] } = change.lamp_group ?? {};
   if (change.conflict_reason !== "group_members_not_converged") return {};
-  const isUndo = nativeIntentDirection(change) === "restore";
-  const { value } = isUndo ? change.baseline_value : change.requested_value;
+  if (nativeIntentDirection(change) === "restore") {
+    return {
+      message: `Not confirmed to be back as before: ${unconfirmed
+        .map(({ name, target_ref: ref }) => `«${name ?? ref}»`)
+        .join(", ")}. Tell the owner.`,
+    };
+  }
+  const { value } = change.requested_value;
   const commands = unconfirmed
     .filter((lamp) => !lamp.device_offline)
     .map(({ target_ref }) => ({ target_ref, value }));
-  return {
-    ...(isUndo
-      ? {
-          message: `Not confirmed to be back as before: ${unconfirmed
-            .map(({ name, target_ref: ref }) => `«${name ?? ref}»`)
-            .join(", ")}. Tell the owner.`,
-        }
-      : {}),
-    ...(change.contract.type === "On" && commands.length > 0
-      ? { next: deviceCommandsNext(change.home_ref, commands, change.reason) }
-      : {}),
-  };
+  return change.contract.type === "On" && commands.length > 0
+    ? { next: deviceCommandsNext(change.home_ref, commands, change.reason) }
+    : {};
 }
 
 export function optionValuesHidden(change, observedValue) {

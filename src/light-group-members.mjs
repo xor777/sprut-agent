@@ -172,48 +172,61 @@ function lampTook(value, requested, type) {
   );
 }
 
-// What a lamp group's change comes to, by its lamps. value: the one expected
-// once a lamp shows it, as the group itself shows whichever lamp changed
-// last; lagging: the lamps without it. The lamps the call asked for another
-// value (lamps_apart) answer for themselves.
-export function lampGroupOutcome(lamps, change, expected, shown) {
-  const followers = lamps.filter(
-    ({ ref }) => !change.lamps_apart?.includes(ref),
-  );
+// An on/off of a lamp group is written to each of its lamps; its level or
+// color, and an on/off whose lamps the hub did not tell, to the group itself.
+export function isWrittenToLamps({ lamps, contract }) {
+  return Boolean(lamps) && contract.type === "On";
+}
+
+// What a command to a lamp group comes to by the lamps recorded for it, each
+// with what it showed before the call (before) and shows now. Only the lamps
+// it had to change tell whether it is in effect: value is then the one asked
+// for, and the one before once none of them shows it. unconfirmed: the lamps
+// not known to have the command or, for its undo, not known to be back.
+export function lampGroupState(change, lamps, shown, isUndo = false) {
   const { type } = change.contract;
-  const lagging = followers.filter(
-    ({ value }) => !lampTook(value, expected.value, type),
-  );
-  const unconfirmed = followers.filter(
-    (lamp) => lamp.offline || lagging.includes(lamp),
-  );
-  const isOpposite =
-    type === "On" && lagging.every(({ value }) => value === !expected.value);
+  const requested = change.requested_value;
+  const has = (value) => lampTook(value, requested.value, type);
+  const moved = lamps.filter(({ before }) => !has(before));
+  const judged = moved.length > 0 ? moved : lamps;
+  const unconfirmed = isUndo
+    ? moved.filter(({ offline, value, before }) => offline || value !== before)
+    : lamps.filter(({ offline, value }) => offline || !has(value));
+  let value = shown;
+  if (lamps.length === 0 || judged.some((lamp) => has(lamp.value)))
+    value = requested;
+  else if (
+    type === "On" &&
+    judged.every((lamp) => lamp.value === !requested.value)
+  ) {
+    value = { ...requested, value: !requested.value };
+  }
   return {
-    value:
-      followers.length === 0 || lagging.length < followers.length
-        ? expected
-        : isOpposite
-          ? { ...expected, value: !expected.value }
-          : shown,
-    lagging,
+    value,
+    lamps,
+    toRestore: moved.filter(
+      (lamp) => has(lamp.value) && lamp.before !== undefined,
+    ),
     lamp_group: {
       lamps: lamps.length,
-      confirmed: followers.length - unconfirmed.length,
-      ...(followers.length < lamps.length
-        ? { own_command: lamps.length - followers.length }
-        : {}),
+      confirmed: lamps.length - unconfirmed.length,
       ...(unconfirmed.length > 0
         ? {
-            unconfirmed: unconfirmed.map(({ ref, name, value, offline }) => ({
-              target_ref: ref,
-              ...(name ? { name } : {}),
-              ...(value !== undefined ? { observed_value: value } : {}),
-              ...(offline ? { device_offline: true } : {}),
+            unconfirmed: unconfirmed.map((lamp) => ({
+              ...shownLamp(lamp, lamp.value),
+              ...(lamp.offline ? { device_offline: true } : {}),
             })),
           }
         : {}),
     },
+  };
+}
+
+export function shownLamp({ ref, name }, value) {
+  return {
+    target_ref: ref,
+    ...(name ? { name } : {}),
+    ...(value !== undefined ? { observed_value: value } : {}),
   };
 }
 

@@ -123,11 +123,13 @@ export class HomeTools {
       turn: this.#turn++,
     });
     if (plan.problems.length > 0) return notSent(plan.problems);
+    // A group shows its last changed bulb, so the server asks them all but
+    // those the call names, though they are as asked already.
+    const hasGroup = plan.writes.some(({ device }) => device.members);
     const toSend = plan.writes.filter(
       (write) =>
         write.force ||
-        // A group shows its last changed bulb: the server asks them all.
-        write.device.members ||
+        hasGroup ||
         offline.has(write.ref) ||
         !sameValue(current.get(write.ref), write.value),
     );

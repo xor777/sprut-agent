@@ -9,7 +9,10 @@ import {
   serviceKey,
   writeRejection,
 } from "./change-refs.mjs";
-import { isDeviceCommandRejection } from "./native-values.mjs";
+import {
+  GROUP_LAMPS_UNREAD,
+  isDeviceCommandRejection,
+} from "./native-values.mjs";
 import {
   characteristicRef,
   SprutHubError,
@@ -112,10 +115,14 @@ export function deviceCommandName(accessory, { sId }) {
 // in one round.
 export const DEVICE_COMMAND_CONCURRENCY = 32;
 
-export const DEVICE_OFFLINE_WARNING = {
-  code: "device_offline",
-  message:
-    "The hub shows this device offline: its value is the last known one, and the device may not have got the command. Tell the owner so; do not say it is done.",
+// What a command's conflict_reason leaves to tell.
+export const COMMAND_WARNINGS = {
+  device_offline: {
+    code: "device_offline",
+    message:
+      "The hub shows this device offline: its value is the last known one, and the device may not have got the command. Tell the owner so; do not say it is done.",
+  },
+  group_lamps_unread: GROUP_LAMPS_UNREAD,
 };
 
 export const LAMP_LEVEL_ZERO_NOTE = {
@@ -160,7 +167,7 @@ export async function mapWithConcurrency(items, limit, operation) {
 // (2026-10-13-lamp-logic-undo, U2 and U4). A lamp already off gets no level
 // at all beside its off (lampKeptOff): sent before it, the level would light
 // the lamp for a moment (F9). Other commands keep the call's order.
-export function deviceCommandRuns(items, { asked, devices, readbacks }) {
+export function deviceCommandRuns(items, { asked, devices }) {
   const lampLevels = new Set(
     items
       .filter(({ onTarget }) => onTarget)
@@ -176,10 +183,7 @@ export function deviceCommandRuns(items, { asked, devices, readbacks }) {
     item.lampKeptOff =
       Boolean(onTarget) &&
       asked.get(nativeTargetKey(onTarget)) === false &&
-      lampOnState(
-        readbacks.get(onTarget.aId) ?? devices.get(onTarget.aId),
-        onTarget,
-      )?.value.value === false;
+      lampOnState(devices.get(onTarget.aId), onTarget)?.value.value === false;
     const run = runs.get(item.draft.fields.target.aId) ?? [];
     run.push(item);
     runs.set(item.draft.fields.target.aId, run);
@@ -248,19 +252,18 @@ export function characteristicRefOf(serial, { aId, sId, cId }) {
 }
 
 // A lamp of a group as its device read shows it; not read, or without such a
-// characteristic, what it shows is unknown.
+// characteristic, what it shows is unknown (no value).
 export function groupLamp(serial, { accessory }, target) {
-  let inspected;
+  let value;
   try {
-    inspected = inspectedCommandValue(accessory, target);
+    ({ value } = inspectedCommandValue(accessory, target).value);
   } catch {}
   return {
     target,
     ref: characteristicRefOf(serial, target),
     name: deviceCommandName(accessory, target),
     offline: accessory?.online === false,
-    inspected,
-    value: inspected?.value.value,
+    value,
   };
 }
 
@@ -304,8 +307,8 @@ export function deviceCommandOutcome(result) {
       ? { conflict_reason: result.conflict_reason }
       : {}),
     ...(result.lamp_group ? { lamp_group: result.lamp_group } : {}),
-    ...(result.conflict_reason === "device_offline"
-      ? { warning: DEVICE_OFFLINE_WARNING }
+    ...(COMMAND_WARNINGS[result.conflict_reason]
+      ? { warning: COMMAND_WARNINGS[result.conflict_reason] }
       : {}),
     ...(result.local_state ? { local_state: result.local_state } : {}),
     ...(status === "applied"
