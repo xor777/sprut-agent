@@ -2356,18 +2356,14 @@ const HANDLERS = {
       );
       if (delay) {
         recordFault(state, "delayed_readback", state.currentRequest);
-        const pending = {
-          apply: () => {
-            clearTimeout(pending.timer);
-            state.pending.delete(pending);
-            writeValue(state, characteristic, value);
-          },
-        };
-        pending.timer = setTimeout(pending.apply, delay.ms);
-        state.pending.add(pending);
+        applyLater(
+          state,
+          () => writeValue(state, characteristic, value),
+          delay.ms,
+        );
         return {};
       }
-      writeValue(state, characteristic, value);
+      writeValue(state, characteristic, value, { linkDelayMs: LINK_DELAY_MS });
     }
     return {};
   },
@@ -6001,18 +5997,42 @@ function recordFault(state, fault, entry) {
 
 // A written value pushes its event even when it stays the same; what links
 // and lamp logic change pushes one each (2026-10-13-lamp-logic-undo 4.2,
-// 4.5).
-function writeValue(state, characteristic, value) {
+// 4.5). linkDelayMs: a request's value goes on through the links only after
+// its reply, 15-45 ms later on the owner's hub (2026-12-22).
+function writeValue(state, characteristic, value, { linkDelayMs } = {}) {
   const previous = characteristic.control.value;
   characteristic.control.value = value;
-  const changed = [characteristic];
-  if (!sameValue(previous, value)) {
-    changed.push(...propagateVirtualLinks(state, characteristic, value));
-  }
-  changed.push(...applyLampLogic(state, characteristic, previous));
+  const changed = [
+    characteristic,
+    ...applyLampLogic(state, characteristic, previous),
+  ];
   for (const item of new Set(changed)) {
     state.emitAfterReply?.(valueEvent(item));
   }
+  const pass = () => {
+    if (!sameValue(previous, value)) {
+      propagateVirtualLinks(state, characteristic, value);
+    }
+    for (const item of changed.slice(1)) {
+      propagateVirtualLinks(state, item, item.control.value);
+    }
+  };
+  if (linkDelayMs === undefined) pass();
+  else applyLater(state, pass, linkDelayMs);
+}
+
+const LINK_DELAY_MS = 20;
+
+function applyLater(state, change, ms) {
+  const pending = {
+    apply: () => {
+      clearTimeout(pending.timer);
+      state.pending.delete(pending);
+      change();
+    },
+  };
+  pending.timer = setTimeout(pending.apply, ms);
+  state.pending.add(pending);
 }
 
 function emitRooms(state, event, rooms) {
@@ -6567,23 +6587,37 @@ function applyLampLogic(state, characteristic, previous) {
   return changed;
 }
 
-// The characteristics a value written to source sets through its links:
-// a virtual characteristic's IN links pass it to their targets, a member's
-// OUT links back to the virtual one, with "last value" processing (0), and
-// no further: the other members keep theirs
-// (2026-10-14-light-group-relink, 3 and 4; 2026-09-11-virtual-light-group).
-function propagateVirtualLinks(state, source, value) {
-  const changed = [];
+// Passes a changed value on through the links of source: a virtual
+// characteristic's IN links pass it down to their targets, groups inside
+// included, a member's OUT links up to the virtual one, with "last value"
+// processing (0). What went up does not come down again: the other members
+// keep theirs (2026-10-14-light-group-relink, 3 and 4;
+// 2026-09-11-virtual-light-group). A value already there goes no further
+// (2026-12-22-live-outcomes).
+function propagateVirtualLinks(state, source, value, types = ["IN", "OUT"]) {
   for (const link of state.links.get(characteristicKey(source)) ?? []) {
-    if (link.type !== "IN" && link.type !== "OUT") continue;
+    if (!types.includes(link.type)) continue;
     for (const target of link.characteristics) {
       const characteristic = findCharacteristic(state, target);
       if (!characteristic) continue;
+      const previous = characteristic.control.value;
+      if (sameValue(previous, value)) continue;
       characteristic.control.value = structuredClone(value);
-      changed.push(characteristic);
+      const switched =
+        link.type === "IN"
+          ? applyLampLogic(state, characteristic, previous)
+          : [];
+      for (const item of new Set([characteristic, ...switched])) {
+        state.emitAfterReply?.(valueEvent(item));
+        propagateVirtualLinks(
+          state,
+          item,
+          item.control.value,
+          link.type === "IN" ? types : ["OUT"],
+        );
+      }
     }
   }
-  return changed;
 }
 
 // link.addVirtual on the virtual side (aId, sId, cId) to a target (tAId,

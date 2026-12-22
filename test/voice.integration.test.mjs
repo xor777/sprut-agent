@@ -671,6 +671,40 @@ test("a group's command is left to the server, which knows its bulbs", async (t)
   assert.equal(unread.status, "partly_done", JSON.stringify(unread));
 });
 
+test("a bulb kept off while its group is lit stays off, though it was off already", async (t) => {
+  let hub;
+  const { tool, listedId } = await setup(t, {
+    editHome: (home) => {
+      addSconceGroup(home);
+      const bulb = home.accessories.find(({ id }) => id === 61);
+      bulb.services[0].characteristics[0].value = false;
+    },
+    afterStart: async (started) => {
+      hub = started;
+      await linkSconceGroup(hub);
+    },
+  });
+  const output = await tool("control_devices", {
+    commands: [
+      { device: await listedId("Группа бра"), set: { power: true } },
+      { device: await listedId("Лампочка бра 1"), set: { power: false } },
+    ],
+    reason: "включи бра, кроме первой лампочки",
+  });
+  hub.settle();
+  assert.equal(output.status, "done", JSON.stringify(output));
+  assert.deepEqual(
+    [61, 62].map(
+      (aId) =>
+        hub.state.accessories
+          .find(({ id }) => id === aId)
+          .services[0].characteristics.find(({ cId }) => cId === 14).control
+          .value.boolValue,
+    ),
+    [false, true],
+  );
+});
+
 test("a group reads as what its bulbs show", async (t) => {
   const { tool, listedId } = await setup(t, {
     editHome: addSconceGroup,
