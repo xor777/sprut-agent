@@ -29,6 +29,7 @@ import {
   scenarioRef,
   serviceRef,
 } from "./spruthub-client.mjs";
+import { buttonShortfall } from "./window-buttons.mjs";
 
 // Observed control parameters for configuration points, not a restore
 // allowlist and not every writable characteristic.
@@ -1456,7 +1457,7 @@ function summarizeMatchingAgentChange(entry, sensitiveValues) {
       : {}),
     applied_at: applicationTime(change),
     ...(eventKind === "restore" ? { restored_at: eventAt } : {}),
-    recorded_status: change.status,
+    recorded_status: buttonShortfall(change)?.status ?? change.status,
   };
 }
 

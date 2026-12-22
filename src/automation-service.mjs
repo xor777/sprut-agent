@@ -7374,7 +7374,6 @@ export class AutomationService {
       ...(createdAccessoryRefs
         ? { created_accessory_refs: createdAccessoryRefs }
         : {}),
-      configuration_matches: true,
       last_verification: verification,
     });
   }
