@@ -409,6 +409,14 @@ function deviceRef(homeRef, id) {
   return `${homeRef}/accessory/${id}`;
 }
 
+// An undo that made the device again and stopped before its settings goes on.
+export function deletionRestorable({ physical, status, recreated_id: id }) {
+  return (
+    !physical &&
+    (status === "applied" || (status === "restoring" && id !== undefined))
+  );
+}
+
 export function publicVirtualDeviceChange(change, { verification }) {
   const homeRef = change.home_ref;
   const room = {
@@ -444,6 +452,8 @@ export function publicVirtualDeviceChange(change, { verification }) {
   };
   if (change.kind === VIRTUAL_DEVICE) {
     const created = change.created_snapshot;
+    // Read before the deletion: they are empty only once the device is gone.
+    const left = change.status === "restored" ? widgetsLeft(change) : {};
     return {
       ...common,
       device: {
@@ -482,7 +492,7 @@ export function publicVirtualDeviceChange(change, { verification }) {
         : {}),
       ...(change.dependencies ? { dependencies: change.dependencies } : {}),
       ...(change.unread ?? {}),
-      ...widgetsLeft(change),
+      ...left,
       ...(change.status === "conflict" && change.observed_device
         ? { observed_device: change.observed_device }
         : {}),
@@ -491,7 +501,7 @@ export function publicVirtualDeviceChange(change, { verification }) {
       restore_supported: change.creation_owned === true,
       limitations: [
         ...LIMITATIONS[VIRTUAL_DEVICE],
-        ...(change.dashboard_widgets?.length > 0 ? [WIDGETS_NOTE] : []),
+        ...(left.dashboard_widgets ? [WIDGETS_NOTE] : []),
       ],
     };
   }
@@ -523,7 +533,7 @@ export function publicVirtualDeviceChange(change, { verification }) {
         }
       : {}),
     ...tail,
-    restore_supported: change.status === "applied" && !change.physical,
+    restore_supported: deletionRestorable(change),
     limitations: [
       ...(change.physical
         ? PHYSICAL_CARD_LIMITATIONS

@@ -433,10 +433,18 @@ export const NATIVE_VALUE_KINDS = {
         change.target,
         { requireWrite },
       );
-      Object.assign(change, switchedScenario(service, scenario), {
-        options_window_key: windowKey,
-      });
+      change.options_window_key = windowKey;
+      observedSwitches.set(change, switchedScenario(service, scenario));
       return state;
+    },
+    // What turning it off drops is kept once, right before that write: a
+    // later read of the scenario says nothing of it.
+    beforeWrite(_service, change, direction) {
+      const { requested_value: requested, baseline_value: before } = change;
+      const on = (direction === "apply" ? requested : before).value;
+      const dropped = on ? {} : observedSwitches.get(change);
+      change.scenario_type = dropped.scenario_type;
+      change.delayed_targets = dropped.delayed_targets;
     },
     // SprutHub 3.0.0 acknowledged scenario.update {active} and kept the flag
     // (owner hub, 2026-09-24); the official web client switches a scenario
@@ -1813,6 +1821,7 @@ export async function readServiceVisible(client, target) {
 
 const SERVICE_GRID_PATTERN = /^[1-3]x[1-3]$/i;
 const observedServiceGridOrders = new WeakMap();
+const observedSwitches = new WeakMap();
 
 export function normalizeServiceGridValue(value) {
   refuseRedactionMark(value, "value");

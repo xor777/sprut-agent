@@ -710,6 +710,8 @@ export async function observeWindowButtonEffect(client, change) {
           Date.now() + client.timeoutMs,
         );
         childAbsent = child === null;
+        // Kept in the change: a later read that fails does not undo it.
+        if (change.native_write_sent) change.child_absent_read = childAbsent;
       } catch (error) {
         childError = readbackErrorSummary(error);
       }
