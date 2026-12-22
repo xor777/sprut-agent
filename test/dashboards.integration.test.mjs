@@ -5573,7 +5573,7 @@ const SHORTCUT_BY_HAND = {
       const [dashboard] = hub.state.dashboards;
       const { id: columnId } = hub.request({
         dashboardColumn: { create: { dashboardId: dashboard.id, name: "Моя" } },
-      });
+      }).result.dashboardColumn.create;
       hub.request({
         dashboardWidget: {
           orders: {
@@ -5605,8 +5605,10 @@ for (const [what, { act, reason }] of Object.entries(SHORTCUT_BY_HAND)) {
       })
     ).applied.target_ref;
     const change_ref = await prepareAndApplyDeletion(client, refs.guests);
+    const untouched = shownMenus(hub);
     act(hub, refs);
     const kept = shownMenus(hub);
+    assert.notDeepEqual(kept, untouched);
     const edited = sentCount(hub, WIDGET_UPDATE);
     const undone = await undoOne(client, change_ref);
     assert.equal(undone.status, "restored");
@@ -5912,7 +5914,7 @@ test("deleting a dashboard and undoing it reads no other dashboard one by one", 
   for (let index = 0; index < 12; index += 1) {
     const { id } = hub.request({
       dashboard: { create: { name: `Д${index}` } },
-    });
+    }).result.dashboard.create;
     hub.request({
       dashboardColumn: { create: { dashboardId: id, name: "Пустая" } },
     });
