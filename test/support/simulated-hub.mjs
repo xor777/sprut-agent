@@ -1668,13 +1668,16 @@ export async function startSimulatedHub(
     // is recorded, so a grader tells it apart from the MCP server's writes.
     changeByHand: ({ aId, sId, cId, value }) => {
       const characteristic = requireCharacteristic(state, { aId, sId, cId });
+      // Taken before the value's event goes out: a client may receive it in
+      // the same millisecond the change is recorded.
+      const at = new Date().toISOString();
       writeValue(
         state,
         characteristic,
         checkedValue(characteristic.control, value),
       );
       state.handChanges.push({
-        at: new Date().toISOString(),
+        at,
         // Requests the hub had received by then: later ones have a larger seq.
         after_seq: requests.length,
         aId,
