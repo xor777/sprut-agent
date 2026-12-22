@@ -4691,3 +4691,168 @@ test("a widget the owner added while an undo put a column back is not taken for 
   const restored = await call(client, "restore_native_change", { change_ref });
   assert.equal(restored.status, "restored");
 });
+
+// Requests of one evening, each ending in a deletion: [operation, what it is
+// aimed at, its arguments]. The names are the refs of filledDashboard and of
+// what the steps before it created.
+const EVENINGS_WITH_A_DELETION = {
+  "a widget": [
+    [
+      "dashboard_widget_update",
+      "clock",
+      { widget: { type: "clock", name: "Время" } },
+    ],
+    [
+      "dashboard_widget_move",
+      "clock",
+      (refs) => ({ column_ref: refs.later, position: 0 }),
+    ],
+    ["dashboard_widget_delete", "clock"],
+  ],
+  "a column": [
+    ["dashboard_column_update", "now", { name: "Утром" }],
+    [
+      "dashboard_widget_create",
+      "now",
+      { widget: { type: "clock", name: "Второй" } },
+      "second",
+    ],
+    [
+      "dashboard_widget_update",
+      "second",
+      { widget: { type: "clock", name: "Третий" } },
+    ],
+    [
+      "dashboard_widget_move",
+      "tile",
+      (refs) => ({ column_ref: refs.now, position: 1 }),
+    ],
+    ["dashboard_widget_delete", "weather"],
+    ["dashboard_column_delete", "now"],
+  ],
+  "a dashboard": [
+    ["dashboard_update", "ref", { name: "Дом сегодня" }],
+    ["dashboard_column_create", "ref", { name: "Ночью" }, "night"],
+    [
+      "dashboard_widget_move",
+      "weather",
+      (refs) => ({ column_ref: refs.night, position: 0 }),
+    ],
+    ["dashboard_widget_delete", "clock"],
+    ["dashboard_column_delete", "later"],
+    ["dashboard_delete", "ref"],
+  ],
+};
+
+async function applyEvening(client, refs, steps) {
+  const change_refs = [];
+  for (const [operation, target, args = {}, creates] of steps) {
+    const { change_ref } = await call(client, "prepare_native_change", {
+      operation,
+      target_ref: refs[target],
+      ...(typeof args === "function" ? args(refs) : args),
+      reason: "Вечерняя правка",
+    });
+    const applied = await call(client, "apply_native_change", { change_ref });
+    assert.equal(applied.status, "applied", operation);
+    if (creates) {
+      refs[creates] = applied.created_widget_ref ?? applied.created_column_ref;
+    }
+    change_refs.push(change_ref);
+  }
+  return change_refs;
+}
+
+for (const [deleted, steps] of Object.entries(EVENINGS_WITH_A_DELETION)) {
+  test(`edits before the deletion of ${deleted} are undone with it in one «верни как было»`, async (t) => {
+    const { hub, client } = await setup(t);
+    const refs = await filledDashboard(client);
+    const before = shownDashboards(hub);
+    const change_refs = await applyEvening(client, refs, steps);
+    const undone = await call(client, "restore_native_change", { change_refs });
+    assert.deepEqual(
+      undone.results.map(({ operation, status, reason }) => [
+        operation,
+        reason ?? status,
+      ]),
+      steps.map(([operation]) => [operation, "restored"]).reverse(),
+    );
+    assert.deepEqual(shownDashboards(hub), before);
+  });
+
+  test(`edits before the deletion of ${deleted} are undone one by one after it, also after a restart`, async (t) => {
+    const { hub, client, connect } = await setup(t);
+    const refs = await filledDashboard(client);
+    const before = shownDashboards(hub);
+    const change_refs = await applyEvening(client, refs, steps);
+    for (const change_ref of change_refs.toReversed()) {
+      const undone = await call(await connect(), "restore_native_change", {
+        change_ref,
+      });
+      assert.equal(undone.status, "restored", undone.operation);
+      // The answer names what is on the hub now.
+      const gone =
+        undone.operation.endsWith("_delete") ||
+        undone.operation.endsWith("_create");
+      if (!gone) {
+        await call(client, "get_entity", { entity_ref: undone.target_ref });
+      }
+    }
+    assert.deepEqual(shownDashboards(hub), before);
+  });
+}
+
+test("a dashboard created, filled and deleted in one evening leaves nothing after «верни как было», and one deleted twice comes back once", async (t) => {
+  const { hub, client } = await setup(t);
+  const { ref } = await filledDashboard(client);
+  const deletion = await prepareAndApplyDeletion(client, ref);
+  const back = await call(client, "restore_native_change", {
+    change_ref: deletion,
+  });
+  await prepareAndApplyDeletion(client, back.recreated_dashboard_ref);
+  const history = await call(client, "get_native_change", {
+    applied_only: true,
+    limit: 50,
+  });
+  const undone = await call(client, "restore_native_change", {
+    change_refs: history.changes.map(({ change_ref }) => change_ref),
+  });
+  assert.equal(undone.status, "ok", JSON.stringify(undone.results));
+  assert.deepEqual(shownDashboards(hub), []);
+});
+
+async function prepareAndApplyDeletion(client, target_ref) {
+  const { change_ref } = await call(client, "prepare_native_change", {
+    operation: "dashboard_delete",
+    target_ref,
+    reason: "Удалить дашборд",
+  });
+  const applied = await call(client, "apply_native_change", { change_ref });
+  assert.equal(applied.status, "applied");
+  return change_ref;
+}
+
+test("an edit of a widget put back is still not undone over what the owner changed in it", async (t) => {
+  const { hub, client } = await setup(t);
+  const refs = await filledDashboard(client);
+  const [update, move, deletion] = await applyEvening(
+    client,
+    refs,
+    EVENINGS_WITH_A_DELETION["a widget"],
+  );
+  await call(client, "restore_native_change", { change_ref: deletion });
+  const widget = hub.state.dashboards[0].columns
+    .flatMap(({ widgets }) => widgets)
+    .find(({ name }) => name === "Время");
+  widget.name = "Моё имя";
+  const moved = await call(client, "restore_native_change", {
+    change_ref: move,
+  });
+  assert.equal(moved.status, "restored");
+  const kept = await call(client, "restore_native_change", {
+    change_ref: update,
+  });
+  assert.equal(kept.status, "conflict");
+  assert.equal(kept.conflict_reason, "widget_changed_since");
+  assert.equal(widget.name, "Моё имя");
+});
