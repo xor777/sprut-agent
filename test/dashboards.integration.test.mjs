@@ -5173,61 +5173,86 @@ const SHORTCUT_EVENINGS = {
     ["dashboard_widget_update", "shortcut", ["guests", "cottage"]],
     ["dashboard_widget_delete", "shortcut"],
   ],
-  "went with its column": [["dashboard_column_delete", "column"]],
+  "went with its column": [["dashboard_column_delete", "menuColumn"]],
   "went with its dashboard": [["dashboard_delete", "menu"]],
 };
+
+async function menuOfDashboards(client) {
+  const refs = {};
+  for (const [key, name] of [
+    ["menu", "Меню"],
+    ["guests", "Гости"],
+    ["cottage", "Дача"],
+  ]) {
+    const { applied } = await prepareAndApply(client, {
+      operation: "dashboard_create",
+      target_ref: HOME_REF,
+      name,
+      column_names: ["Главное"],
+      reason: "Дашборд с меню",
+    });
+    refs[key] = applied.created_dashboard_ref;
+    refs[`${key}Column`] = applied.created_columns[0].ref;
+  }
+  refs.shortcut = await addShortcut(client, refs, "menuColumn", "guests");
+  return refs;
+}
+
+const shortcutTo = (refs, keys, name = "Перейти") => ({
+  type: "shortcut",
+  name,
+  shortcut_ids: keys.map((key) => Number(path.basename(refs[key]))),
+});
+
+async function addShortcut(client, refs, column, key) {
+  const { applied } = await prepareAndApply(client, {
+    operation: "dashboard_widget_create",
+    target_ref: refs[column],
+    widget: shortcutTo(refs, [key]),
+    reason: "Меню",
+  });
+  return applied.created_widget_ref;
+}
+
+async function applyMenuEvening(client, refs, steps) {
+  const change_refs = [];
+  for (const [operation, target, keys, name] of steps) {
+    const { change_ref } = await call(client, "prepare_native_change", {
+      operation,
+      target_ref: refs[target],
+      ...(keys ? { widget: shortcutTo(refs, keys, name) } : {}),
+      reason: "Вечерняя правка",
+    });
+    const applied = await call(client, "apply_native_change", { change_ref });
+    assert.equal(applied.status, "applied", operation);
+    change_refs.push(change_ref);
+  }
+  return change_refs;
+}
+
+// Where the shortcuts of a dashboard lead, by the names shown.
+function shortcutsOf(hub, dashboardName) {
+  const names = new Map(hub.state.dashboards.map(({ id, name }) => [id, name]));
+  return hub.state.dashboards
+    .find(({ name }) => name === dashboardName)
+    .columns.flatMap(({ widgets }) => widgets)
+    .map((widget) => [
+      widget.name,
+      ...(widget.payload ?? widget.shortcut).items.map(({ id }) =>
+        names.get(id),
+      ),
+    ]);
+}
 
 for (const [what, steps] of Object.entries(SHORTCUT_EVENINGS)) {
   for (const together of [true, false]) {
     test(`a shortcut of «Меню» to a dashboard deleted later, which ${what}, leads to it again after «верни как было» ${together ? "of all at once" : "one by one, with the dashboard deleted twice"}`, async (t) => {
       const { hub, client } = await setup(t);
-      const refs = {};
-      for (const [key, name] of [
-        ["menu", "Меню"],
-        ["guests", "Гости"],
-        ["cottage", "Дача"],
-      ]) {
-        const { applied } = await prepareAndApply(client, {
-          operation: "dashboard_create",
-          target_ref: HOME_REF,
-          name,
-          column_names: ["Главное"],
-          reason: "Дашборд с меню",
-        });
-        refs[key] = applied.created_dashboard_ref;
-        if (key === "menu") refs.column = applied.created_columns[0].ref;
-      }
-      const shortcutTo = (keys, name = "Перейти") => ({
-        type: "shortcut",
-        name,
-        shortcut_ids: keys.map((key) => Number(path.basename(refs[key]))),
-      });
-      refs.shortcut = (
-        await prepareAndApply(client, {
-          operation: "dashboard_widget_create",
-          target_ref: refs.column,
-          widget: shortcutTo(["guests"]),
-          reason: "Меню",
-        })
-      ).applied.created_widget_ref;
-
-      const change_refs = [];
-      for (const [operation, target, keys, name] of [
+      const refs = await menuOfDashboards(client);
+      const change_refs = await applyMenuEvening(client, refs, [
         ...steps,
         ["dashboard_delete", "guests"],
-      ]) {
-        const { change_ref } = await call(client, "prepare_native_change", {
-          operation,
-          target_ref: refs[target],
-          ...(keys ? { widget: shortcutTo(keys, name) } : {}),
-          reason: "Вечерняя правка",
-        });
-        const applied = await call(client, "apply_native_change", {
-          change_ref,
-        });
-        assert.equal(applied.status, "applied", operation);
-        change_refs.push(change_ref);
-      }
+      ]);
       if (together) {
         const undone = await call(client, "restore_native_change", {
           change_refs,
@@ -5248,20 +5273,82 @@ for (const [what, steps] of Object.entries(SHORTCUT_EVENINGS)) {
           });
         }
       }
-      const names = new Map(
-        hub.state.dashboards.map(({ id, name }) => [id, name]),
-      );
-      const menu = hub.state.dashboards.find(({ name }) => name === "Меню");
-      const [shortcut] = menu.columns[0].widgets;
-      assert.equal(shortcut?.name, "Перейти");
-      const { items } = shortcut.payload ?? shortcut.shortcut;
-      assert.deepEqual(
-        items.map(({ id }) => names.get(id)),
-        ["Гости"],
-      );
+      assert.deepEqual(shortcutsOf(hub, "Меню"), [["Перейти", "Гости"]]);
     });
   }
 }
+
+// «Гости» is deleted first, so newest first its undo would come last, after
+// the one that puts a shortcut to it back.
+for (const [what, step] of Object.entries({
+  "went with its dashboard": ["dashboard_delete", "menu"],
+  "went with its column": ["dashboard_column_delete", "menuColumn"],
+  "was deleted": ["dashboard_widget_delete", "shortcut"],
+  "was turned away from it": [
+    "dashboard_widget_update",
+    "shortcut",
+    ["cottage"],
+  ],
+})) {
+  test(`a shortcut to a dashboard deleted before it, which ${what}, leads to it again after one «верни как было»`, async (t) => {
+    const { hub, client } = await setup(t);
+    const refs = await menuOfDashboards(client);
+    const change_refs = await applyMenuEvening(client, refs, [
+      ["dashboard_delete", "guests"],
+      step,
+    ]);
+    const undone = await call(client, "restore_native_change", { change_refs });
+    assert.equal(undone.status, "ok", JSON.stringify(undone.results));
+    assert.deepEqual(shortcutsOf(hub, "Меню"), [["Перейти", "Гости"]]);
+  });
+}
+
+test("a shortcut that could not come back is named by every answer, and «верни как было» is not a complete success without it", async (t) => {
+  const { hub, client, connect } = await setup(t);
+  const refs = await menuOfDashboards(client);
+  await addShortcut(client, refs, "guestsColumn", "menu");
+  const skippedIn = ({ results }) =>
+    results.flatMap(({ name, message, skipped_widgets: skipped = [] }) =>
+      skipped.map((widget) => [name, widget.widget_name, Boolean(message)]),
+    );
+
+  // The two lead to each other: whichever comes back first is without its
+  // shortcut.
+  const both = await applyMenuEvening(client, refs, [
+    ["dashboard_delete", "guests"],
+    ["dashboard_delete", "menu"],
+  ]);
+  for (const reader of [client, await connect()]) {
+    const undone = await call(reader, "restore_native_change", {
+      change_refs: both,
+    });
+    assert.equal(undone.status, "incomplete");
+    assert.deepEqual(skippedIn(undone), [["Гости", "Перейти", true]]);
+    assert.equal(undone.summary.restored, 2);
+  }
+  assert.deepEqual(shortcutsOf(hub, "Меню"), [["Перейти", "Гости"]]);
+  assert.deepEqual(shortcutsOf(hub, "Гости"), []);
+
+  // Undone one at a time, the one with the shortcut first.
+  refs.menu = refOfDashboard(hub, "Меню");
+  refs.guests = refOfDashboard(hub, "Гости");
+  const change_refs = await applyMenuEvening(client, refs, [
+    ["dashboard_delete", "guests"],
+    ["dashboard_delete", "menu"],
+  ]);
+  const alone = await call(client, "restore_native_change", {
+    change_ref: change_refs[1],
+  });
+  assert.equal(alone.status, "restored");
+  assert.equal(alone.skipped_widgets.length, 1);
+  assert.ok(alone.message);
+  const rest = await call(client, "restore_native_change", { change_refs });
+  assert.equal(rest.status, "incomplete");
+  assert.deepEqual(skippedIn(rest), [["Меню", "Перейти", true]]);
+});
+
+const refOfDashboard = (hub, name) =>
+  `${HOME_REF}/dashboard/${hub.state.dashboards.find((dashboard) => dashboard.name === name).id}`;
 
 test("a dashboard created, filled and deleted in one evening leaves nothing after «верни как было», and one deleted twice comes back once", async (t) => {
   const { hub, client } = await setup(t);
