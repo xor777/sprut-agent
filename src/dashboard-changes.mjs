@@ -3881,40 +3881,6 @@ function isUndoneDeletion({ kind, write_intent: intent }) {
   return DELETION_KINDS.has(kind) && intent?.direction === "restore";
 }
 
-// The changes to undo, with a deleted dashboard moved before what comes back
-// with a shortcut to it, as a shortcut cannot be created to nothing. Of two
-// that lead to each other the first one comes back without its shortcut.
-export function shortcutTargetsFirst(changes) {
-  const deletions = new Map(
-    changes
-      .filter(({ kind }) => kind === DASHBOARD_DELETE)
-      .map((change) => [change.dashboard_id, change]),
-  );
-  const visited = new Set();
-  const ordered = [];
-  const visit = (change) => {
-    if (visited.has(change)) return;
-    visited.add(change);
-    for (const id of shortcutsBefore(change)) {
-      if (deletions.has(id)) visit(deletions.get(id));
-    }
-    ordered.push(change);
-  };
-  changes.forEach(visit);
-  return ordered;
-}
-
-// The dashboards that shortcuts led to in what the undo of a change puts back.
-function shortcutsBefore({ kind, baseline_snapshot: before }) {
-  if (!isDashboardChangeKind(kind) || !before) return [];
-  const widgets = before.columns
-    ? widgetsOf(before)
-    : (before.widgets ?? [before]);
-  return widgets
-    .filter(({ type }) => type === "shortcut")
-    .flatMap(({ payload }) => (payload?.items ?? []).map(({ id }) => id));
-}
-
 // The undo of a later deletion that has not put everything back yet, on a
 // dashboard of this change or with a shortcut there. It builds on what this
 // change did, so this one waits.
