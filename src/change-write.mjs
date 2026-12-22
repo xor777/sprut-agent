@@ -19,6 +19,7 @@ export async function writeChange(
   { send, settle, refusedStatus, refusedFields },
 ) {
   const apply = direction === "apply";
+  forgetCandidates(change);
   await ctx.persistNativeIntent(
     change,
     apply ? "applying" : "restoring",
@@ -94,6 +95,8 @@ export function finishUnread(ctx, change, error, present) {
 // The one rule for sending a write again. An apply, or an undo, whose outcome
 // is unknown is read back first; only a read that shows no effect of it lets
 // the same call go on, through the same checks as the first time, and send.
+// It holds for writes that end in the same state however often they arrive;
+// one that the network delivers after a later undo still takes effect then.
 export async function settleSentApply(change, reconcile) {
   if (change.native_write_sent !== true || change.status === "not_applied") {
     return undefined;
@@ -104,10 +107,17 @@ export async function settleSentApply(change, reconcile) {
     : settled;
 }
 
-export async function settleSentUndo(change, reconcile) {
+// The undo of a deletion creates, so it goes on only when it is asked to on
+// purpose, and the hub holds nothing the answer before did not name.
+export async function settleSentUndo(ctx, change, reconcile) {
   if (!isPendingRestoreIntent(change)) return undefined;
+  const toldOf = candidateRefs(change);
   const settled = await reconcile();
-  return isPendingRestoreIntent(change) && hadNoEffect(change)
+  return isPendingRestoreIntent(change) &&
+    (hadNoEffect(change) ||
+      (ctx.resendUnconfirmed === true &&
+        isUnknownCreate(change.last_verification) &&
+        candidatesOf(change).every(({ ref }) => toldOf.has(ref))))
     ? undefined
     : settled;
 }
@@ -135,13 +145,51 @@ function hadNoEffect({ status, last_verification: verification }) {
   );
 }
 
-// A create whose answer was lost. What was not there before it and looks like
-// it is named as a candidate, never claimed; nothing new at all proves that
-// nothing was created.
+// A create whose answer was lost is never sent again by itself: a hub without
+// the object does not prove that the request will not still arrive. What came
+// since and looks like it, or was named before and changed, is a candidate:
+// it may be the owner's own, so it is named and never claimed.
+const CANDIDATE_FIELDS = [
+  "candidate_dashboards",
+  "candidate_columns",
+  "candidate_widgets",
+  "candidate_templates",
+];
+
+export function candidatesOf(change) {
+  return CANDIDATE_FIELDS.flatMap((field) => change[field] ?? []);
+}
+
+export function candidateRefs(change) {
+  return new Set(candidatesOf(change).map(({ ref }) => ref));
+}
+
+export function forgetCandidates(change) {
+  for (const field of CANDIDATE_FIELDS) change[field] = undefined;
+}
+
+export function publicCandidates(change) {
+  return Object.fromEntries(
+    CANDIDATE_FIELDS.filter((field) => change[field]).map((field) => [
+      field,
+      structuredClone(change[field]),
+    ]),
+  );
+}
+
 export async function recordUnknownCreate(
   ctx,
   change,
-  { list, idOf = ({ id }) => id, before, candidateOf, field, reason, results },
+  {
+    list,
+    idOf = ({ id }) => id,
+    before,
+    isAlike = () => true,
+    candidateOf,
+    field,
+    reason,
+    results,
+  },
 ) {
   let added;
   try {
@@ -152,21 +200,36 @@ export async function recordUnknownCreate(
       last_verification: failedVerification(error),
     });
   }
-  const candidates = added.map(candidateOf).filter(Boolean);
-  const found = { [field]: candidates, conflict_reason: reason };
-  return added.length === 0
-    ? finishWithoutEffect(ctx, change, results.missing, found)
-    : ctx.finishNative(change, "uncertain", undefined, {
-        ...found,
-        last_verification: freshVerification(
-          candidates.length > 0 ? results.observed : results.missing,
-        ),
-      });
+  const named = candidateRefs(change);
+  const candidates = added
+    .filter((entry) => isAlike(entry) || named.has(candidateOf(entry).ref))
+    .map(candidateOf);
+  return finishUnknownCreate(
+    ctx,
+    change,
+    candidates.length > 0 ? results.observed : results.missing,
+    { [field]: candidates, conflict_reason: reason },
+  );
+}
+
+export function finishUnknownCreate(ctx, change, result, extra) {
+  return ctx.finishNative(change, "uncertain", undefined, {
+    ...extra,
+    last_verification: {
+      ...freshVerification(result),
+      write_effect: "unknown",
+    },
+  });
+}
+
+function isUnknownCreate(verification) {
+  return (
+    verification?.fresh === true && verification.write_effect === "unknown"
+  );
 }
 
 // The next step while the outcome of a sent write is unknown: the same call,
-// which reads first, or a look at what the hub holds when only the owner can
-// tell whose it is.
+// which reads first, or after a create a look at what may be it.
 export function unsettledWriteNext(
   change,
   verification,
@@ -176,6 +239,8 @@ export function unsettledWriteNext(
     return {};
   }
   const changeRef = `spruthub-change://native/${change.id}`;
+  if (isUnknownCreate(verification))
+    return unknownCreateNext(change, changeRef);
   if (
     goesOn ||
     verification?.fresh !== true ||
@@ -189,6 +254,28 @@ export function unsettledWriteNext(
     };
   }
   return { next: inspect ?? nativeChangeNext(changeRef) };
+}
+
+function unknownCreateNext(change, changeRef) {
+  const undo = nativeIntentDirection(change) === "restore";
+  const again = undo
+    ? "restore this change with resend_unconfirmed: true"
+    : "prepare the same request again as a new change";
+  const [candidate] = candidatesOf(change);
+  return candidate
+    ? {
+        message: `The hub did not answer a create of this change. What came since is named as candidates: it may be what was asked for or the owner's own, so it was not taken for this change's. If it is what was asked for, that is done; if not, ${again}.`,
+        next: inspectEntityNext(candidate.ref),
+      }
+    : {
+        message: `The hub did not answer a create of this change, and nothing like it is there now. The request may still arrive, so it is not sent again by itself: that could leave two. If it is still missing a little later, ${again}.`,
+        next: undo
+          ? {
+              tool: "restore_native_change",
+              arguments: { change_ref: changeRef, resend_unconfirmed: true },
+            }
+          : nativeChangeNext(changeRef),
+      };
 }
 
 export function inspectEntityNext(ref) {

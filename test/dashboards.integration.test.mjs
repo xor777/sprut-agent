@@ -4595,9 +4595,10 @@ for (const { operation, undo, args } of LOST_EDITS.filter((edit) =>
     assert.deepEqual(shownDashboards(hub), shown);
 
     // Told of it, the same call on purpose does not take it for its own.
+    const sentLate = sentCount(hub, undo);
     const restored = await call(client, again.tool, again.arguments);
     assert.equal(restored.status, "restored");
-    assert.equal(sentCount(hub, undo), sentBefore + 2);
+    assert.equal(sentCount(hub, undo), sentLate + 1);
   });
 }
 

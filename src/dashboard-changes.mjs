@@ -23,15 +23,20 @@ import {
   writeRejection,
 } from "./change-refs.mjs";
 import {
+  candidateRefs,
+  candidatesOf,
   deleteCreated,
+  finishUnknownCreate,
   finishUnread,
   finishWithoutEffect,
   forbidUnexpectedFields,
+  forgetCandidates,
   inspectEntityNext,
   isAppliedAfter,
   isPendingApplyIntent,
   isPendingRestoreIntent,
   latestApplied,
+  publicCandidates,
   recordUnknownCreate,
   settleApplyBeforeUndo,
   settleSentApply,
@@ -1811,12 +1816,12 @@ function recordUnknownDashboardCreate(ctx, change, before, name) {
   return recordUnknownCreate(ctx, change, {
     list: () => ctx.client.listDashboards(),
     before,
-    candidateOf: (dashboard) =>
-      matchesDashboardName(name, dashboard.name ?? "") && {
-        id: dashboard.id,
-        ref: dashboardRef(ctx.hubSerial, dashboard.id),
-        name: dashboard.name ?? "",
-      },
+    isAlike: (dashboard) => matchesDashboardName(name, dashboard.name ?? ""),
+    candidateOf: (dashboard) => ({
+      id: dashboard.id,
+      ref: dashboardRef(ctx.hubSerial, dashboard.id),
+      name: dashboard.name ?? "",
+    }),
     field: "candidate_dashboards",
     reason: "dashboard_creation_outcome_unknown",
     results: {
@@ -1843,16 +1848,11 @@ const RECREATED_PARTS = {
   unknownReason: "recreation_step_outcome_unknown",
   partialResult: "partial_recreation_observed",
 };
-const UNTOLD_PART = "part_beside_recreated_ones_observed";
+const PART_TWICE = "recreated_part_twice";
 
 async function observedDashboard(ctx, dashboardId) {
   const live = await ctx.client.getDashboard(dashboardId);
   return live && dashboardSnapshot(live);
-}
-
-async function observedColumn(ctx, dashboardId, columnId) {
-  const live = await ctx.client.getDashboardColumn(dashboardId, columnId);
-  return live && columnSnapshot(live);
 }
 
 // Creates one part and records it; answers only when stopped.
@@ -1901,12 +1901,13 @@ function keepPart(step, part, created) {
   part.record(created);
 }
 
-// Whether a part whose create lost its answer can be told from what is new in
-// its place: nothing new, and nothing was created; one alike, and it is that
-// part. Anything else is for the owner to tell apart.
+// Whether a part whose create lost its answer can be told from what is new
+// beside the others: one alike is that part; nothing new, and it is sent again,
+// as the last read of the dashboard shows whether both requests arrived.
+// Anything else is for the owner to tell apart.
 function settleLostPart(step, part, added) {
   if (added.length === 0) {
-    step.status = "pending";
+    sendPartAgain(step);
     return true;
   }
   if (added.length > 1 || !part.isAlike(added[0])) return false;
@@ -1914,8 +1915,14 @@ function settleLostPart(step, part, added) {
   return true;
 }
 
+function sendPartAgain(step) {
+  step.status = "pending";
+  step.resent = true;
+}
+
 // The filling goes on from where it stopped: refused parts are tried again.
 function resumeFilling(change, steps, direction) {
+  forgetCandidates(change);
   for (const step of steps) {
     if (step.status === "refused") step.status = "pending";
   }
@@ -1938,7 +1945,9 @@ function byOrder(left, right) {
 // or null once its name or a confirmed column is no longer as it left them.
 function columnsBesideCreated(change, live) {
   const confirmed = change.created_columns ?? [];
+  const isConfirmed = ({ id }) => confirmed.some((column) => column.id === id);
   const columns = live.columns.toSorted(byOrder);
+  const kept = columns.filter(isConfirmed);
   const storedName = change.applied_snapshot?.name;
   const sameName =
     storedName === undefined
@@ -1950,10 +1959,9 @@ function columnsBesideCreated(change, live) {
   return sameName &&
     confirmed.every(
       ({ id, name }, index) =>
-        columns[index]?.id === id &&
-        matchesDashboardName(name, columns[index].name),
+        kept[index]?.id === id && matchesDashboardName(name, kept[index].name),
     )
-    ? columns.slice(confirmed.length)
+    ? columns.filter((column) => !isConfirmed(column))
     : null;
 }
 
@@ -2146,17 +2154,34 @@ async function applyDashboardDelete(ctx, change) {
   });
 }
 
+function columnCandidate(ctx, dashboardId, { id, name }) {
+  return {
+    id,
+    ref: dashboardColumnRef(ctx.hubSerial, dashboardId, id),
+    name: name ?? "",
+  };
+}
+
+function widgetCandidate(ctx, dashboardId, { id, name, type }) {
+  return {
+    id,
+    ref: dashboardWidgetRef(ctx.hubSerial, dashboardId, id),
+    name: name ?? "",
+    type,
+  };
+}
+
+function widgetsOf(dashboard) {
+  return (dashboard?.columns ?? []).flatMap(({ widgets }) => widgets);
+}
+
 function recordUnknownColumnCreate(ctx, change, before, name) {
   return recordUnknownCreate(ctx, change, {
     list: async () =>
       (await ctx.client.getDashboard(change.dashboard_id))?.columns ?? [],
     before,
-    candidateOf: (column) =>
-      matchesDashboardName(name ?? "", column.name ?? "") && {
-        id: column.id,
-        ref: dashboardColumnRef(ctx.hubSerial, change.dashboard_id, column.id),
-        name: column.name ?? "",
-      },
+    isAlike: (column) => matchesDashboardName(name ?? "", column.name ?? ""),
+    candidateOf: (column) => columnCandidate(ctx, change.dashboard_id, column),
     field: "candidate_columns",
     reason: "column_creation_outcome_unknown",
     results: {
@@ -2284,23 +2309,15 @@ async function applyDashboardColumnDelete(ctx, change) {
 
 function recordUnknownWidgetCreate(ctx, change, before, requested) {
   return recordUnknownCreate(ctx, change, {
+    // Of the whole dashboard: the owner may have moved it to another column.
     list: async () =>
-      (
-        await ctx.client.getDashboardColumn(
-          change.dashboard_id,
-          change.column_id,
-        )
-      )?.widgets ?? [],
+      widgetsOf(await ctx.client.getDashboard(change.dashboard_id)),
     before,
-    candidateOf: (widget) =>
+    isAlike: (widget) =>
       sameWidgetContent(widgetSnapshot(widget), requested, {
         allowNormalizedName: true,
-      }) && {
-        id: widget.id,
-        ref: dashboardWidgetRef(ctx.hubSerial, change.dashboard_id, widget.id),
-        name: widget.name ?? "",
-        type: widget.type,
-      },
+      }),
+    candidateOf: (widget) => widgetCandidate(ctx, change.dashboard_id, widget),
     field: "candidate_widgets",
     reason: "widget_creation_outcome_unknown",
     results: {
@@ -2318,11 +2335,8 @@ async function applyDashboardWidgetCreate(ctx, change) {
     getDashboardWidgetCreate(ctx, change),
   );
   if (settled) return settled;
-  const column = await ctx.client.getDashboardColumn(
-    change.dashboard_id,
-    change.column_id,
-  );
-  if (!column) {
+  const dashboard = await ctx.client.getDashboard(change.dashboard_id);
+  if (!dashboard?.columns.some(({ id }) => id === change.column_id)) {
     return ctx.finishNative(change, "conflict", undefined, {
       conflict_reason: "column_missing",
       last_verification: freshVerification("column_missing"),
@@ -2340,7 +2354,7 @@ async function applyDashboardWidgetCreate(ctx, change) {
       last_verification: freshVerification("referenced_entity_missing"),
     });
   }
-  change.baseline_widget_ids = column.widgets.map(({ id }) => id);
+  change.baseline_widget_ids = widgetsOf(dashboard).map(({ id }) => id);
   return writeChange(ctx, change, "apply", {
     send: () =>
       ctx.client.createDashboardWidget({
@@ -3814,16 +3828,13 @@ async function restoreDashboardCreate(ctx, change) {
       last_verification: freshVerification("dashboard_not_empty"),
     });
   }
-  const added = columnsBesideCreated(change, live);
-  const lost = (change.column_steps ?? []).find(
-    ({ status }) => status === "sent",
+  // A column whose request was lost may be there, and twice once sent again.
+  const lost = (change.column_steps ?? []).filter(
+    ({ status, resent }) => status === "sent" || resent,
   );
-  const own =
-    added !== null &&
-    (added.length === 0 ||
-      (lost !== undefined &&
-        added.length === 1 &&
-        matchesDashboardName(lost.name, added[0].name)));
+  const own = columnsBesideCreated(change, live)?.every((column) =>
+    lost.some(({ name }) => matchesDashboardName(name, column.name)),
+  );
   if (!own) {
     const later = await findLaterAppliedChange(
       ctx,
@@ -3927,7 +3938,8 @@ function widgetRecreationSteps(widgets) {
 }
 
 // A part whose create lost its answer is told from what the hub holds now;
-// answers only when that cannot be done.
+// answers only when that cannot be done, unless the owner was told what is
+// there and the undo is asked on purpose to go on.
 async function settleLostRecreation(ctx, change, step, part) {
   let observed;
   try {
@@ -3946,24 +3958,52 @@ async function settleLostRecreation(ctx, change, step, part) {
       last_verification: freshVerification(part.missing),
     });
   }
-  return settleLostPart(step, part, part.beside(observed))
-    ? undefined
-    : ctx.finishNative(change, "uncertain", undefined, {
-        ...part.incomplete,
-        observed_snapshot: observed,
-        conflict_reason: part.unknownReason,
-        last_verification: freshVerification(UNTOLD_PART),
-      });
+  const added = part.beside(observed);
+  if (settleLostPart(step, part, added)) return undefined;
+  const toldOf = candidateRefs(change);
+  const candidates = added.map(part.candidateOf);
+  if (
+    ctx.resendUnconfirmed === true &&
+    candidates.every(({ ref }) => toldOf.has(ref))
+  ) {
+    change[part.others] = [
+      ...(change[part.others] ?? []),
+      ...added.map(({ id }) => id),
+    ];
+    sendPartAgain(step);
+    return undefined;
+  }
+  return finishUnknownCreate(
+    ctx,
+    change,
+    "part_beside_recreated_ones_observed",
+    {
+      ...part.incomplete,
+      [part.candidates]: candidates,
+      conflict_reason: part.unknownReason,
+    },
+  );
 }
 
-const createdIds = (steps) => new Set(steps.map(({ created_id: id }) => id));
+// What is on the dashboard beside the parts this undo has put back and those
+// that were there before it or are known to be the owner's.
+function besideRecreated(change, parts, steps, others) {
+  const known = new Set([
+    ...(change[others] ?? []),
+    ...steps.map(({ created_id: id }) => id),
+  ]);
+  return parts.filter(({ id }) => !known.has(id));
+}
 
 function recreatedColumn(ctx, change, step) {
   const dashboardId = change.recreated_dashboard_id;
-  const known = createdIds(change.recreation_plan);
+  const others = "restore_baseline_column_ids";
   return {
     ...RECREATED_PARTS,
     missing: "recreated_dashboard_missing",
+    others,
+    candidates: "candidate_columns",
+    candidateOf: (column) => columnCandidate(ctx, dashboardId, column),
     observe: () => observedDashboard(ctx, dashboardId),
     send: () =>
       ctx.client.createDashboardColumn({
@@ -3971,7 +4011,8 @@ function recreatedColumn(ctx, change, step) {
         ...(step.name !== "" ? { name: step.name } : {}),
         order: step.order,
       }),
-    beside: ({ columns }) => columns.filter(({ id }) => !known.has(id)),
+    beside: ({ columns }) =>
+      besideRecreated(change, columns, change.recreation_plan, others),
     isAlike: ({ name }) => matchesDashboardName(step.name, name),
     record: ({ id, name }) => {
       step.created_ref = dashboardColumnRef(ctx.hubSerial, dashboardId, id);
@@ -3981,10 +4022,13 @@ function recreatedColumn(ctx, change, step) {
 }
 
 function recreatedWidget(ctx, change, step, column) {
-  const known = createdIds(column.steps);
+  const others = "restore_baseline_widget_ids";
   return {
     ...RECREATED_PARTS,
     missing: column.missing,
+    others,
+    candidates: "candidate_widgets",
+    candidateOf: (widget) => widgetCandidate(ctx, column.dashboardId, widget),
     observe: column.observe,
     send: () =>
       ctx.client.createDashboardWidget({
@@ -3995,8 +4039,14 @@ function recreatedWidget(ctx, change, step, column) {
         kindKey: step.type,
         payload: step.payload,
       }),
-    beside: (observed) =>
-      column.widgetsOf(observed).filter(({ id }) => !known.has(id)),
+    beside: (dashboard) =>
+      besideRecreated(
+        change,
+        widgetsOf(dashboard),
+        change.recreation_widgets ??
+          change.recreation_plan.flatMap(({ widgets }) => widgets),
+        others,
+      ),
     isAlike: (widget) =>
       sameWidgetContent(widget, step, { allowNormalizedName: true }),
     record: ({ id, name, type }) => {
@@ -4016,7 +4066,14 @@ function recreatedWidget(ctx, change, step, column) {
   };
 }
 
-async function finishRecreation(ctx, change, observe, missing, observedResult) {
+// The last read of a recreation. A part that was sent again may be there
+// twice: its first request was only late.
+async function finishRecreation(
+  ctx,
+  change,
+  parts,
+  { observe, missing, result, snapshotOf = (observed) => observed },
+) {
   const observed = await observe();
   if (observed === null) {
     return ctx.finishNative(change, "conflict", undefined, {
@@ -4025,10 +4082,23 @@ async function finishRecreation(ctx, change, observe, missing, observedResult) {
       last_verification: freshVerification(missing),
     });
   }
+  const twice = {};
+  for (const [step, part] of parts) {
+    const alike = step.resent ? part.beside(observed).filter(part.isAlike) : [];
+    if (alike.length > 0) twice[part.candidates] = alike.map(part.candidateOf);
+  }
+  if (Object.keys(twice).length > 0) {
+    return ctx.finishNative(change, "conflict", undefined, {
+      ...twice,
+      recreation_complete: false,
+      conflict_reason: PART_TWICE,
+      last_verification: freshVerification(PART_TWICE),
+    });
+  }
   return ctx.finishNative(change, "restored", undefined, {
     recreation_complete: true,
-    recreated_snapshot: observed,
-    last_verification: freshVerification(observedResult),
+    recreated_snapshot: snapshotOf(observed),
+    last_verification: freshVerification(result),
   });
 }
 
@@ -4091,28 +4161,21 @@ async function runDashboardDeleteRecreation(ctx, change) {
     steps: columnStep.widgets,
     missing: "recreated_dashboard_missing",
     observe,
-    widgetsOf: ({ columns }) =>
-      columns.find(({ id }) => id === columnStep.created_id)?.widgets ?? [],
   });
+  const parts = plan.flatMap((columnStep) => [
+    [columnStep, recreatedColumn(ctx, change, columnStep)],
+    ...columnStep.widgets.map((step) => [
+      step,
+      recreatedWidget(ctx, change, step, columnOf(columnStep)),
+    ]),
+  ]);
 
-  for (const columnStep of plan) {
-    const lost = [columnStep, ...columnStep.widgets].find(
-      ({ status }) => status === "sent",
-    );
-    if (!lost) continue;
-    const stopped = await settleLostRecreation(
-      ctx,
-      change,
-      lost,
-      lost === columnStep
-        ? recreatedColumn(ctx, change, lost)
-        : recreatedWidget(ctx, change, lost, columnOf(columnStep)),
-    );
-    if (stopped) return stopped;
-  }
+  const lost = parts.find(([{ status }]) => status === "sent");
+  const unsettled = lost && (await settleLostRecreation(ctx, change, ...lost));
+  if (unsettled) return unsettled;
   resumeFilling(
     change,
-    plan.flatMap((columnStep) => [columnStep, ...columnStep.widgets]),
+    parts.map(([step]) => step),
     "restore",
   );
 
@@ -4133,13 +4196,11 @@ async function runDashboardDeleteRecreation(ctx, change) {
       (await recreateWidgets(ctx, change, targets, columnOf(columnStep)));
     if (stopped) return stopped;
   }
-  return finishRecreation(
-    ctx,
-    change,
+  return finishRecreation(ctx, change, parts, {
     observe,
-    "recreated_dashboard_missing",
-    "recreated_dashboard_observed",
-  );
+    missing: "recreated_dashboard_missing",
+    result: "recreated_dashboard_observed",
+  });
 }
 
 async function restoreDashboardDelete(ctx, change) {
@@ -4159,7 +4220,7 @@ async function restoreDashboardDelete(ctx, change) {
     }
     return runDashboardDeleteRecreation(ctx, change);
   }
-  const settled = await settleSentUndo(change, () =>
+  const settled = await settleSentUndo(ctx, change, () =>
     getDashboardDelete(ctx, change),
   );
   if (settled) return settled;
@@ -4340,6 +4401,8 @@ async function restoreDashboardColumnUpdate(ctx, change) {
 
 async function runColumnDeleteRecreation(ctx, change) {
   const steps = change.recreation_widgets ?? [];
+  const columnIn = (dashboard) =>
+    dashboard?.columns.find(({ id }) => id === change.recreated_column_id);
   const column = {
     dashboardId: change.dashboard_id,
     id: change.recreated_column_id,
@@ -4347,19 +4410,17 @@ async function runColumnDeleteRecreation(ctx, change) {
     name: change.baseline_snapshot.name,
     steps,
     missing: "recreated_column_missing",
-    observe: () =>
-      observedColumn(ctx, change.dashboard_id, change.recreated_column_id),
-    widgetsOf: ({ widgets }) => widgets,
+    observe: async () => {
+      const dashboard = await observedDashboard(ctx, change.dashboard_id);
+      return columnIn(dashboard) ? dashboard : null;
+    },
   };
-  const lost = steps.find(({ status }) => status === "sent");
-  const unsettled =
-    lost &&
-    (await settleLostRecreation(
-      ctx,
-      change,
-      lost,
-      recreatedWidget(ctx, change, lost, column),
-    ));
+  const parts = steps.map((step) => [
+    step,
+    recreatedWidget(ctx, change, step, column),
+  ]);
+  const lost = parts.find(([{ status }]) => status === "sent");
+  const unsettled = lost && (await settleLostRecreation(ctx, change, ...lost));
   if (unsettled) return unsettled;
   resumeFilling(change, steps, "restore");
   return (
@@ -4369,13 +4430,12 @@ async function runColumnDeleteRecreation(ctx, change) {
       await readWidgetTargets(ctx, steps),
       column,
     )) ??
-    finishRecreation(
-      ctx,
-      change,
-      column.observe,
-      column.missing,
-      "recreated_column_observed",
-    )
+    finishRecreation(ctx, change, parts, {
+      observe: column.observe,
+      missing: column.missing,
+      result: "recreated_column_observed",
+      snapshotOf: columnIn,
+    })
   );
 }
 
@@ -4384,20 +4444,24 @@ async function restoreDashboardColumnDelete(ctx, change) {
     if (change.recreation_complete === true) {
       return getDashboardColumnDelete(ctx, change);
     }
-    const liveCol = await ctx.client.getDashboardColumn(
-      change.dashboard_id,
-      change.recreated_column_id,
+    const live = await ctx.client.getDashboard(change.dashboard_id);
+    const beside = live?.columns.filter(
+      ({ id }) => id !== change.recreated_column_id,
     );
-    if (liveCol === null) {
+    if (!live || beside.length === live.columns.length) {
       return ctx.finishNative(change, "conflict", undefined, {
         recreation_complete: false,
         conflict_reason: "recreated_column_missing",
         last_verification: freshVerification("recreated_column_missing"),
       });
     }
+    // A journal of 0.9.2 does not say what the other columns held.
+    change.restore_baseline_widget_ids ??= widgetsOf({ columns: beside }).map(
+      ({ id }) => id,
+    );
     return runColumnDeleteRecreation(ctx, change);
   }
-  const settled = await settleSentUndo(change, () =>
+  const settled = await settleSentUndo(ctx, change, () =>
     getDashboardColumnDelete(ctx, change),
   );
   if (settled) return settled;
@@ -4421,6 +4485,7 @@ async function restoreDashboardColumnDelete(ctx, change) {
     });
   }
   change.restore_baseline_column_ids = dashboard.columns.map(({ id }) => id);
+  change.restore_baseline_widget_ids = widgetsOf(dashboard).map(({ id }) => id);
   const snapshot = change.baseline_snapshot;
   return writeChange(ctx, change, "restore", {
     send: () =>
@@ -4604,7 +4669,7 @@ async function restoreDashboardWidgetDelete(ctx, change) {
   if (change.recreated_widget_id !== undefined) {
     return getDashboardWidgetDelete(ctx, change);
   }
-  const settled = await settleSentUndo(change, () =>
+  const settled = await settleSentUndo(ctx, change, () =>
     getDashboardWidgetDelete(ctx, change),
   );
   if (settled) return settled;
@@ -4649,7 +4714,7 @@ async function restoreDashboardWidgetDelete(ctx, change) {
       last_verification: freshVerification("referenced_entity_missing"),
     });
   }
-  change.restore_baseline_widget_ids = column.widgets.map(({ id }) => id);
+  change.restore_baseline_widget_ids = widgetsOf(dashboard).map(({ id }) => id);
   return writeChange(ctx, change, "restore", {
     send: () =>
       ctx.client.createDashboardWidget({
@@ -4828,23 +4893,6 @@ function isPartlyFilled(change) {
   );
 }
 
-// Where to look for what a lost create may have made.
-function unknownCreateLook(change) {
-  const [candidate] =
-    change.candidate_dashboards ??
-    change.candidate_columns ??
-    change.candidate_widgets ??
-    [];
-  return [DASHBOARD_CREATE, DASHBOARD_DELETE].includes(change.kind) &&
-    !(candidate ?? change.recreated_dashboard_ref)
-    ? { tool: "home_overview", arguments: { list: "dashboards" } }
-    : inspectEntityNext(
-        candidate?.ref ??
-          change.recreated_dashboard_ref ??
-          `${change.home_ref}/dashboard/${change.dashboard_id}`,
-      );
-}
-
 export function publicDashboardChange(change, options = {}) {
   const verification = Object.hasOwn(options, "verification")
     ? options.verification
@@ -4868,10 +4916,16 @@ export function publicDashboardChange(change, options = {}) {
       ? { write_intent: structuredClone(change.write_intent) }
       : {}),
     ...(verification ? { verification } : {}),
-    ...unsettledWriteNext(change, verification, {
-      goesOn: isPartlyFilled(change) && verification?.result !== UNTOLD_PART,
-      inspect: unknownCreateLook(change),
-    }),
+    ...publicCandidates(change),
+    ...(change.conflict_reason === PART_TWICE
+      ? {
+          message:
+            "A create of this undo that was sent again arrived twice, the first one late: the candidates are beside what the undo put back. Delete the extra one, then restore this change again.",
+          next: inspectEntityNext(candidatesOf(change)[0]?.ref),
+        }
+      : unsettledWriteNext(change, verification, {
+          goesOn: isPartlyFilled(change),
+        })),
     ...(change.recovered_after_uncertain_write
       ? { recovered_after_uncertain_write: true }
       : {}),
@@ -4926,11 +4980,6 @@ export function publicDashboardChange(change, options = {}) {
             creation_complete: change.creation_complete === true,
           }
         : {}),
-      ...(change.candidate_dashboards
-        ? {
-            candidate_dashboards: structuredClone(change.candidate_dashboards),
-          }
-        : {}),
       creation_owned: change.creation_owned === true,
       ...tail,
       restore_supported: change.creation_owned === true,
@@ -4981,11 +5030,6 @@ export function publicDashboardChange(change, options = {}) {
             skipped_widgets: structuredClone(change.skipped_widgets ?? []),
           }
         : {}),
-      ...(change.candidate_dashboards
-        ? {
-            candidate_dashboards: structuredClone(change.candidate_dashboards),
-          }
-        : {}),
       ...tail,
       restore_supported:
         ["prepared", "applying", "uncertain", "applied"].includes(
@@ -5009,9 +5053,6 @@ export function publicDashboardChange(change, options = {}) {
       },
       ...(change.created_column_ref
         ? { created_column_ref: change.created_column_ref }
-        : {}),
-      ...(change.candidate_columns
-        ? { candidate_columns: structuredClone(change.candidate_columns) }
         : {}),
       creation_owned: change.creation_owned === true,
       ...tail,
@@ -5062,9 +5103,6 @@ export function publicDashboardChange(change, options = {}) {
             skipped_widgets: structuredClone(change.skipped_widgets ?? []),
           }
         : {}),
-      ...(change.candidate_columns
-        ? { candidate_columns: structuredClone(change.candidate_columns) }
-        : {}),
       ...tail,
       restore_supported:
         ["prepared", "applying", "uncertain", "applied"].includes(
@@ -5092,9 +5130,6 @@ export function publicDashboardChange(change, options = {}) {
       },
       ...(change.created_widget_ref
         ? { created_widget_ref: change.created_widget_ref }
-        : {}),
-      ...(change.candidate_widgets
-        ? { candidate_widgets: structuredClone(change.candidate_widgets) }
         : {}),
       creation_owned: change.creation_owned === true,
       ...tail,
@@ -5159,9 +5194,6 @@ export function publicDashboardChange(change, options = {}) {
     widget: widgetDiffView(change.home_ref, change.baseline_snapshot),
     ...(change.recreated_widget_ref
       ? { recreated_widget_ref: change.recreated_widget_ref }
-      : {}),
-    ...(change.candidate_widgets
-      ? { candidate_widgets: structuredClone(change.candidate_widgets) }
       : {}),
     ...tail,
     restore_supported: [
@@ -5326,9 +5358,7 @@ export function dashboardAffectedRefs(change, homeRef, canonicalAncestors) {
     change.created_columns,
     change.recreated_columns,
     change.recreated_widgets,
-    change.candidate_dashboards,
-    change.candidate_columns,
-    change.candidate_widgets,
+    candidatesOf(change),
   ]) {
     for (const item of list ?? []) {
       if (typeof item?.ref === "string") {

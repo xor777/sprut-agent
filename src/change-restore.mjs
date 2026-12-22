@@ -141,6 +141,9 @@ export function restoreItem(change, result, before) {
         status: "skipped",
         reason: result.conflict_reason ?? "conflict",
         sent: false,
+        ...(result.message
+          ? { message: result.message, next: result.next }
+          : {}),
         ...(result.room_contents
           ? { room_contents: result.room_contents }
           : {}),
@@ -177,6 +180,7 @@ export function restoreItem(change, result, before) {
         reason: restoring ? "restore_unconfirmed" : "apply_unconfirmed",
         sent,
         ...observed,
+        ...(result.message ? { message: result.message } : {}),
         next:
           (restoring && restoreResendNext(change, result)) ||
           result.next ||

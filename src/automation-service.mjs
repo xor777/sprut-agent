@@ -3658,12 +3658,15 @@ export class AutomationService {
   }
 
   // One native change keeps its full record as the answer; a group ref is
-  // undone as a group.
-  async restoreNativeChange(changeReference) {
+  // undone as a group. resendUnconfirmed: the undo of a deletion whose create
+  // went unanswered is sent again on purpose.
+  async restoreNativeChange(changeReference, { resendUnconfirmed } = {}) {
     const { type, id } = parseRestoreRef(changeReference);
     if (type === "group") return this.restoreChanges([changeReference]);
     return this.#exclusiveChangeWrite(id, "restore", async () =>
-      this.#restoreNative(await this.#requireNativeChange(id)),
+      this.#restoreNative(await this.#requireNativeChange(id), {
+        resendUnconfirmed,
+      }),
     );
   }
 
@@ -3741,13 +3744,13 @@ export class AutomationService {
     }
   }
 
-  #restoreNative(change) {
+  #restoreNative(change, options) {
     return this.#ownUpToSentSteps(change, "restore", () =>
-      this.#restoreByKind(change),
+      this.#restoreByKind(change, options),
     );
   }
 
-  async #restoreByKind(change) {
+  async #restoreByKind(change, options) {
     if (change.kind === "accessory_placement") {
       return this.#restoreAccessoryPlacement(change);
     }
@@ -3765,7 +3768,7 @@ export class AutomationService {
     }
     if (isDashboardChangeKind(change.kind)) {
       return this.#undoOrUnknown(change, () =>
-        restoreDashboardChange(this.#dashboardContext(), change),
+        restoreDashboardChange(this.#dashboardContext(options), change),
       );
     }
     if (isRoomServiceOrderKind(change.kind)) {
@@ -3775,7 +3778,7 @@ export class AutomationService {
     }
     if (isCatalogChangeKind(change.kind)) {
       return this.#undoOrUnknown(change, () =>
-        restoreCatalogChange(this.#dashboardContext(), change),
+        restoreCatalogChange(this.#dashboardContext(options), change),
       );
     }
     if (change.kind === LIGHT_GROUP_MEMBERS) {
@@ -8432,8 +8435,9 @@ export class AutomationService {
     }
   }
 
-  #dashboardContext() {
+  #dashboardContext(options) {
     return {
+      ...options,
       client: this.client,
       store: this.store,
       hubSerial: this.hubSerial,

@@ -628,6 +628,10 @@ registerTool(
         .max(50)
         .optional()
         .describe("Several, undone together, newest first."),
+      resend_unconfirmed: z
+        .boolean()
+        .optional()
+        .describe("With change_ref, only as its next or message offers."),
     },
     annotations: {
       ...writeAnnotations,
@@ -635,11 +639,15 @@ registerTool(
       idempotentHint: true,
     },
   },
-  async ({ change_ref: changeRef, change_refs: changeRefs }) =>
+  async ({
+    change_ref: changeRef,
+    change_refs: changeRefs,
+    resend_unconfirmed: resendUnconfirmed,
+  }) =>
     runRoomTool(async () => {
       const service = await getAutomationService();
       if (changeRefs === undefined && changeRef !== undefined) {
-        return service.restoreNativeChange(changeRef);
+        return service.restoreNativeChange(changeRef, { resendUnconfirmed });
       }
       const references = [
         ...(changeRef === undefined ? [] : [changeRef]),

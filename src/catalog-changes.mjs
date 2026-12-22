@@ -18,6 +18,7 @@ import {
   stableJson,
 } from "./change-refs.mjs";
 import {
+  candidateRefs,
   deleteCreated,
   finishUnread,
   finishWithoutEffect,
@@ -27,6 +28,7 @@ import {
   isPendingApplyIntent,
   isPendingRestoreIntent,
   latestApplied,
+  publicCandidates,
   recordUnknownCreate,
   settleApplyBeforeUndo,
   settleSentApply,
@@ -1549,6 +1551,10 @@ export async function restoreCatalogChange(ctx, change) {
 
 async function restoreCatalogTemplateCreate(ctx, change) {
   if (change.creation_owned !== true || change.created_file === undefined) {
+    const settled = await settleApplyBeforeUndo(ctx, change, () =>
+      getCatalogTemplateCreate(ctx, change),
+    );
+    if (settled) return settled;
     return ctx.finishNative(change, "not_owned", undefined, {
       conflict_reason: "catalog_template_creation_not_confirmed",
       last_verification: freshVerification(
@@ -1784,7 +1790,9 @@ async function restoreCatalogTemplateDelete(ctx, change) {
     (await settleApplyBeforeUndo(ctx, change, () =>
       getCatalogTemplateDelete(ctx, change),
     )) ??
-    (await settleSentUndo(change, () => getCatalogTemplateDelete(ctx, change)));
+    (await settleSentUndo(ctx, change, () =>
+      getCatalogTemplateDelete(ctx, change),
+    ));
   if (settled) return settled;
   if (change.delete_confirmed !== true) {
     const live = await ctx.client.getCatalogTemplate(change.target);
@@ -1996,6 +2004,7 @@ export function publicCatalogChange(change, options = {}) {
           restore_first_change_ref: `spruthub-change://native/${change.restore_first_change_id}`,
         }
       : {}),
+    ...publicCandidates(change),
     ...((change.cleanup_failed || change.rollback_failed) &&
     change.status !== "restored" &&
     change.status !== "rejected"
@@ -2010,8 +2019,7 @@ export function publicCatalogChange(change, options = {}) {
         }
       : unsettledWriteNext(change, verification, {
           inspect: inspectEntityNext(
-            change.candidate_templates?.[0]?.ref ??
-              change.restored_catalog_ref ??
+            change.restored_catalog_ref ??
               (change.kind === CATALOG_TEMPLATE_CREATE
                 ? change.created_catalog_ref
                 : change.target_ref),
@@ -2036,9 +2044,6 @@ export function publicCatalogChange(change, options = {}) {
             created_catalog_ref: change.created_catalog_ref,
             file: change.created_file,
           }
-        : {}),
-      ...(change.candidate_templates
-        ? { candidate_templates: structuredClone(change.candidate_templates) }
         : {}),
       creation_owned: change.creation_owned === true,
       ...tail,
@@ -2089,9 +2094,6 @@ export function publicCatalogChange(change, options = {}) {
     },
     ...(change.restored_catalog_ref
       ? { restored_catalog_ref: change.restored_catalog_ref }
-      : {}),
-    ...(change.candidate_templates
-      ? { candidate_templates: structuredClone(change.candidate_templates) }
       : {}),
     ...tail,
     restore_supported: [
@@ -2147,8 +2149,6 @@ export function catalogAffectedRefs(change) {
   for (const ref of [change.created_catalog_ref, change.restored_catalog_ref]) {
     if (typeof ref === "string") refs.push(ref);
   }
-  for (const item of change.candidate_templates ?? []) {
-    if (typeof item?.ref === "string") refs.push(item.ref);
-  }
+  refs.push(...candidateRefs(change));
   return refs;
 }
