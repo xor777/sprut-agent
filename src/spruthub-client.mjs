@@ -11,7 +11,7 @@ import {
   withShownHttpUrls,
 } from "./block-summary.mjs";
 import { ACCESSORY_ID_METHODS } from "./code-device-refs.mjs";
-import { HomeState } from "./home-state.mjs";
+import { HomeState, QUIET_MS } from "./home-state.mjs";
 import {
   groupLamps,
   incomingLinks,
@@ -43,6 +43,9 @@ const ROOM_LISTING_SERVICE_LIMIT = 20;
 // How long the hub's time zone serves without a new read of the home
 // settings window, so that a change there shows up.
 const HUB_TIME_ZONE_TTL_MS = 5 * 60_000;
+// How long close() waits for the hub's answers before it drops the
+// connection.
+const CLOSE_GRACE_MS = 2_000;
 // Reads an answer from the warm home makes before it gives up: the whole
 // home or its changed accessories, the room list an accessory read asks
 // for, and two more for reads the state did not take.
@@ -209,7 +212,8 @@ export function parseSprutHubMessage(data) {
 }
 
 export class SprutHubClient {
-  #availableHomeCount;
+  #availableHomeCount = null;
+  #closing = false;
   #connectPromise;
   #configuredSerial;
   #connectingSocket;
@@ -241,7 +245,6 @@ export class SprutHubClient {
     token,
     serial,
     configuredSerial = serial,
-    availableHomeCount = null,
     cid,
     timeoutMs = 10_000,
     // (rejectedToken) => Promise<{token, cid}>: a new session from the
@@ -263,7 +266,6 @@ export class SprutHubClient {
       typeof configuredSerial === "string" && configuredSerial.length > 0
         ? configuredSerial
         : null;
-    this.#availableHomeCount = availableHomeCount;
     this.cid = cid;
     this.timeoutMs = timeoutMs;
     this.#renewSession = renewSession;
@@ -331,6 +333,9 @@ export class SprutHubClient {
   // happened while the read was in flight, is made again; an accessory read
   // in a room the state does not know has the room list read after it.
   async homeCatalog(serial, deadline, { refresh = false } = {}) {
+    // Before the reads begin: a connection retired under them would have
+    // them made again.
+    this.#retireIfSilent();
     const state = this.#homeState(serial);
     const since = state.readMark();
     for (let pass = 0; pass <= HOME_READ_PASSES; pass += 1) {
@@ -4709,37 +4714,36 @@ export class SprutHubClient {
     };
   }
 
+  // Ends a running watch and the connections, as the protocol asks where the
+  // hub answers. The far side of a connection that is gone answers neither
+  // an unsubscribe nor a close, and whoever closes this client waits for the
+  // end: the connection has CLOSE_GRACE_MS for all of it.
   async close() {
-    const startingObservationClient = this.#startingObservationClient;
-    await startingObservationClient?.close();
-    if (
-      this.#observationClient &&
-      this.#observationClient !== startingObservationClient
-    ) {
-      await this.#observationClient.close();
-    }
-    if (this.#observation?.status === "starting") {
-      await this.#stopNativeObservation(
-        this.#observation.ref,
-        "server_shutdown",
-      );
-    } else if (this.#observation?.status === "finishing") {
-      await new Promise((resolve) => this.#observation.waiters.add(resolve));
-    } else if (
-      this.#observation &&
-      !isTerminalObservation(this.#observation.status)
-    ) {
-      await this.#finishObservation(
-        this.#observation,
-        "canceled",
-        "server_shutdown",
-      );
-    }
+    this.#closing = true;
     this.#connectingSocket?.terminate();
-    if (!this.#socket) return;
+    const socket = this.#socket;
+    const timer = setTimeout(() => socket?.terminate(), CLOSE_GRACE_MS);
+    try {
+      await Promise.all([
+        this.#startingObservationClient?.close(),
+        this.#observationClient?.close(),
+        this.#closeConnection(),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async #closeConnection() {
+    const observation = this.#observation;
+    if (observation && !isTerminalObservation(observation.status)) {
+      await this.#stopNativeObservation(observation.ref, "server_shutdown");
+    }
+    const socket = this.#socket;
+    if (!socket) return;
     await new Promise((resolve) => {
-      this.#socket.once("close", resolve);
-      this.#socket.close();
+      socket.once("close", resolve);
+      socket.close();
     });
   }
 
@@ -4800,7 +4804,9 @@ export class SprutHubClient {
       const token = this.token;
       try {
         const reply = await this.#sendOnce(params, deadline, serial, onReply);
-        this.#acceptedToken = token;
+        // The list of homes is asked for right after a login: an answer to
+        // it alone does not show that the hub takes the session for more.
+        if (!params.hub?.list) this.#acceptedToken = token;
         return reply;
       } catch (error) {
         if (
@@ -4870,7 +4876,9 @@ export class SprutHubClient {
   // It has the request timeout of its own: a call whose time runs out
   // first stops waiting without giving the attempt up for the others.
   async #connect(deadline) {
+    this.#retireIfSilent();
     if (this.#socket?.readyState === WebSocket.OPEN) return this.#socket;
+    if (this.#closing) throw connectionClosed();
     if (deadline - Date.now() <= 0) throw timeoutError();
     this.#connectPromise ??= this.#openConnection();
     let timer;
@@ -4887,6 +4895,19 @@ export class SprutHubClient {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  // A connection over which nothing came for QUIET_MS may be gone without a
+  // close, as after a sleep of this computer: a request sent there would
+  // wait out its time. It takes no new ones, and the next request opens
+  // another. The subscriptions of a watch stay on their connection, which the
+  // watch checks itself (#pingObservation).
+  #retireIfSilent() {
+    const socket = this.#socket;
+    if (!socket || this.#observation) return;
+    const { lastFrameAt } = this.#connections.get(socket);
+    // A clock set back tells nothing about the silence, so it counts as one.
+    if (Math.abs(Date.now() - lastFrameAt) >= QUIET_MS) this.#retire(socket);
   }
 
   #openConnection() {
@@ -4928,6 +4949,8 @@ export class SprutHubClient {
         this.#connections.set(socket, {
           serials: new Set(),
           lastEventAt: null,
+          lastFrameAt: Date.now(),
+          retired: false,
         });
         socket.on("error", () => {
           this.#handleConnectionLoss(socket);
@@ -4952,6 +4975,8 @@ export class SprutHubClient {
   }
 
   #handleMessage(data, socket) {
+    const record = this.#connections.get(socket);
+    if (record) record.lastFrameAt = Date.now();
     let message;
     try {
       message = parseSprutHubMessage(data);
@@ -4986,7 +5011,6 @@ export class SprutHubClient {
       return;
     }
 
-    const record = this.#connections.get(socket);
     this.#handleNativeEvent(message, socket);
     const pending = this.#pending.get(message.id);
     if (!pending) return;
@@ -5058,10 +5082,13 @@ export class SprutHubClient {
   }
 
   // A connection retired, lost or carrying an unreadable frame: a home
-  // state that follows its events may have missed some.
+  // state that follows its events may have missed some. A retired one is told
+  // of once: its close, which may come under the reads that go over the next
+  // connection, takes nothing from them.
   #connectionGone(socket, reason) {
     const record = this.#connections.get(socket);
-    if (!record) return;
+    if (!record || record.retired) return;
+    record.retired = reason === "connection_retired";
     for (const state of this.#homeStates.values()) {
       state.connectionGone(record, reason);
     }
@@ -5088,14 +5115,7 @@ export class SprutHubClient {
       if (pending.socket !== socket) continue;
       this.#pending.delete(id);
       clearTimeout(pending.timer);
-      pending.reject(
-        new SprutHubError(
-          "connection_closed",
-          "The SprutHub connection closed before the response arrived.",
-          "retry",
-          { capability_status: "unknown" },
-        ),
-      );
+      pending.reject(connectionClosed());
     }
   }
 
@@ -9113,6 +9133,15 @@ function isJavaScriptCaseLabel(tokens, separatorTokenIndex) {
     if ([":", ";", "?"].includes(value)) return false;
   }
   return false;
+}
+
+function connectionClosed() {
+  return new SprutHubError(
+    "connection_closed",
+    "The SprutHub connection closed before the response arrived.",
+    "retry",
+    { capability_status: "unknown" },
+  );
 }
 
 function timeoutError() {

@@ -15,7 +15,6 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { argon2id } from "hash-wasm";
 import { WebSocket } from "ws";
 import {
-  extractNativeList,
   parseSprutHubMessage,
   SprutHubClient,
   SprutHubError,
@@ -146,42 +145,33 @@ export class SprutHubConnection {
     const { url, sessionFile, timeoutMs } = account;
     const renewSession = (rejectedToken, everAccepted) =>
       this.#renewSession(rejectedToken, url, everAccepted);
-    const saved = await loadSession(sessionFile, account);
-    if (saved) {
-      this.#remember(saved.token);
-      // A saved session the hub no longer accepts is renewed by the client
-      // on its first request.
-      const client = new SprutHubClient({
-        url,
-        token: saved.token,
-        serial: null,
-        configuredSerial: env.SPRUTHUB_SERIAL,
-        cid: saved.cid,
-        timeoutMs,
-        renewSession,
-      });
-      try {
-        const catalog = await client.listHomes();
-        client.serial = selectSerial(catalog.homes, env.SPRUTHUB_SERIAL);
-        return client;
-      } catch (error) {
-        await client.close();
-        throw error;
-      }
-    }
-
-    const authenticated = await this.#logIn(account);
-    const serial = selectSerial(authenticated.homes, env.SPRUTHUB_SERIAL);
-    return new SprutHubClient({
+    const session =
+      (await loadSession(sessionFile, account)) ?? (await this.#logIn(account));
+    this.#remember(session.token);
+    // A saved session the hub no longer accepts is renewed by the client on
+    // its first request.
+    const client = new SprutHubClient({
       url,
-      token: authenticated.token,
-      serial,
+      token: session.token,
+      serial: null,
       configuredSerial: env.SPRUTHUB_SERIAL,
-      availableHomeCount: authenticated.homes.length,
-      cid: authenticated.cid,
+      cid: session.cid,
       timeoutMs,
       renewSession,
     });
+    try {
+      const catalog = await client.listHomes();
+      client.serial = selectSerial(catalog.homes, env.SPRUTHUB_SERIAL);
+      return client;
+    } catch (error) {
+      await client.close();
+      // The session is kept, so the next call asks anew without a login,
+      // whatever this failure was. A login that renewed the session and
+      // failed keeps its own answer (#renewSession).
+      this.#clientPromise = undefined;
+      error.action ??= "retry";
+      throw error;
+    }
   }
 
   // What this process would use now: the launch environment wins, and the
@@ -339,22 +329,7 @@ async function authenticate({ url, login, password, timeoutMs, remember }) {
           throw incompatibleAuthResponse();
         }
         remember(account.token);
-        const homesResponse = await requestWithSession(
-          socket,
-          {
-            id: nextId++,
-            cid,
-            token: account.token,
-            params: { hub: { list: {} } },
-          },
-          deadline,
-        );
-        const homes = extractNativeList(
-          homesResponse,
-          ["hub", "list", "hubs"],
-          incompatibleAuthResponse,
-        );
-        return { cid, token: account.token, homes };
+        return { cid, token: account.token };
       }
       rejectAccountStatus(account);
       const question = account.question;
@@ -674,14 +649,6 @@ function mayChangeByNextCall(error) {
 }
 
 function sendRequest(socket, envelope, deadline) {
-  return sendRawRequest(socket, envelope, deadline, false);
-}
-
-function requestWithSession(socket, envelope, deadline) {
-  return sendRawRequest(socket, envelope, deadline, true);
-}
-
-function sendRawRequest(socket, envelope, deadline, sessionRequest) {
   return new Promise((resolve, reject) => {
     if (socket.readyState !== WebSocket.OPEN) {
       reject(
@@ -737,9 +704,7 @@ function sendRawRequest(socket, envelope, deadline, sessionRequest) {
             response.error.code === 401
               ? "authentication_failed"
               : "request_rejected",
-            sessionRequest
-              ? "SprutHub rejected the saved session."
-              : "SprutHub rejected the authentication request.",
+            "SprutHub rejected the authentication request.",
             "check_credentials",
             { requestSent, capability_status: "insufficient_access" },
           ),
