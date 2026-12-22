@@ -2336,6 +2336,7 @@ async function startOwnerQuestionBot(t, { allowedUserIds, ...options } = {}) {
       return {
         body,
         labels: buttons.map(({ text }) => text),
+        styles: buttons.map(({ style }) => style),
         yes: buttons[0].callback_data,
         no: buttons[1].callback_data,
       };
@@ -2356,10 +2357,11 @@ test("a deletion waits for the owner's own button, in their chat, once, while ot
   const text =
     "Удалить сценарий «Ночь *по* [кнопке](https://evil.example)»?\n\nПотом можно вернуть.";
   bot.write(1001, `[ASK_OWNER] Q=${text}`);
-  const { body, labels, yes } = await bot.question();
+  const { body, labels, styles, yes } = await bot.question();
   assert.equal(body.text, text, "a name is shown as it is, never as markup");
   assert.equal(body.parse_mode, undefined);
   assert.deepEqual(labels, ["Удалить", "Не надо"]);
+  assert.deepEqual(styles, ["danger", undefined], "only «Удалить» is red");
   assert.ok(
     bot.tg.calls
       .filter(({ method }) => method === "getUpdates")
@@ -2455,6 +2457,7 @@ test("the owner refuses by button or answers a question in words", async (t) => 
   // Not a deletion: the button does not say «Удалить».
   const logout = await ask("Выйти из Telegram на хабе?");
   assert.deepEqual(logout.labels, ["Да", "Не надо"]);
+  assert.deepEqual(logout.styles, [undefined, undefined]);
   await bot.press(1001, logout.yes);
   assert.equal(await answered(), "accept");
   assert.equal(await lastEdit(), "Делаю.");
@@ -2475,6 +2478,8 @@ test("anything else the owner writes closes the question without a yes and is th
     ],
     // A yes to an older message of the chat.
     ["удаляй", { reply_to_message: { message_id: 1 } }],
+    // And to a message of another chat.
+    ["да", { external_reply: { origin: { type: "user", date: 1 } } }],
   ]) {
     bot.write(1001, "[ASK_OWNER]");
     asked += 1;

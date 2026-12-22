@@ -388,8 +388,8 @@ test("a no, a closed question and silence leave the home and the change as they 
   const prepared = await prepareScenarioDelete(client, NIGHT);
   for (const [said, message] of [
     ["declined", /answered no/],
-    ["none", /did not answer/],
-    ["none", /did not answer/],
+    ["none", /^There was no yes from the owner\. Nothing/],
+    ["none", /^There was no yes from the owner\. Nothing/],
   ]) {
     const result = await call(client, "apply_native_change", {
       change_ref: prepared.change_ref,
@@ -746,4 +746,65 @@ test("a question reads as a person would say it, whatever the hub's names hold",
     await goes(),
     "Вместе с ним уйдут виджеты: «Торшер», «Бра», «Люстра», «Ночник», «Лента» и ещё 3.",
   );
+});
+
+test("a question counts what depends on it by what it is, not by its name", async (t) => {
+  const home = await startHome(t);
+  const { hub } = home;
+  const { client, questions } = await connect(t, home, {});
+  const ask = async (input) => {
+    await apply(client, await prepare(client, input));
+    return questions.at(-1).split("\n\n")[1];
+  };
+  const runner = hub.state.scenarios.find(({ index }) => index === RUNNER);
+  const other = { ...structuredClone(runner), index: "24" };
+  hub.state.scenarios.push(other);
+  const scenario = {
+    operation: "scenario_delete",
+    target_ref: `${HOME_REF}/scenario/${NIGHT}`,
+  };
+  for (const [name, list] of [
+    ["Свет", "«Свет», «Свет»"],
+    ["", "2 без названия"],
+  ]) {
+    runner.name = name;
+    other.name = name;
+    assert.equal(
+      await ask(scenario),
+      `Его запускают или переключают сценарии: ${list}. Эта часть в них перестанет работать.`,
+    );
+  }
+
+  const template = hub.state.catalogs.at(-1);
+  const deletion = {
+    operation: "catalog_template_delete",
+    target_ref: TEMPLATE_REF,
+  };
+  template.accessories = [{ id: LEAK_ACC, name: "Под раковиной", roomId: 8 }];
+  assert.match(
+    await ask(deletion),
+    /^По нему работает устройство «Под раковиной»\. .* оно может /,
+  );
+  template.accessories = [];
+  template.deviceCount = 2;
+  template.devices.push(linkedDevice("a2", "Датчик протечки"));
+  assert.match(
+    await ask(deletion),
+    /^По нему работают устройства: «Датчик протечки», «Датчик протечки»\. /,
+  );
+});
+
+test("a column's deletion reads its dashboard once", async (t) => {
+  const home = await startHome(t);
+  const { hub } = home;
+  const { client } = await connect(t, home, { waitSeconds: null });
+  const { columnRef } = await furnish(client, hub);
+  const reads = () =>
+    hub.requests.filter(({ method }) => method === "dashboard.get").length;
+  const before = reads();
+  await prepare(client, {
+    operation: "dashboard_column_delete",
+    target_ref: columnRef,
+  });
+  assert.equal(reads() - before, 1);
 });
