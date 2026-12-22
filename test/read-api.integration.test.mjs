@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { WebSocketServer } from "ws";
 import { createSprutHubReader } from "../dist/plugin/dist/read.mjs";
 import { createSprutHubReader as createSourceSprutHubReader } from "../src/read-api.mjs";
 import { SprutHubError } from "../src/spruthub-client.mjs";
 import { FAKE_HUB_HOST, ORDINARY_HUB_TIMEOUT_MS } from "./support/fake-hub.mjs";
+import {
+  loadHomeFixture,
+  startSimulatedHub,
+} from "./support/simulated-hub.mjs";
 
 const homeRef = "spruthub://hub/home-1";
 const temperatureRef = `${homeRef}/accessory/10/service/20/characteristic/30`;
@@ -155,6 +160,98 @@ test("the public reader preserves a useful source error without exposing connect
   assert.equal(JSON.stringify(result).includes(secret), false);
   await reader.close();
   assert.equal(closed, true);
+});
+
+// A watcher of the simulated home: what it was told, in order.
+function watchHome(t, env, options) {
+  const reader = createSourceSprutHubReader({ env });
+  const texts = [];
+  const changes = [];
+  reader.watch({
+    onNotification: ({ text }) => texts.push(text),
+    onConnection: (isUp, error) =>
+      changes.push({ isUp, code: error?.code, at: Date.now() }),
+    ...options,
+  });
+  t.after(() => reader.close());
+  return {
+    reader,
+    texts,
+    changes,
+    until: async (isDone, what) => {
+      const deadline = Date.now() + ORDINARY_HUB_TIMEOUT_MS;
+      while (!isDone()) {
+        assert.ok(Date.now() < deadline, `waited in vain: ${what}`);
+        await sleep(10);
+      }
+    },
+  };
+}
+
+test("a watcher hears the home's notifications, also after its connection was cut, until it is closed", async (t) => {
+  const hub = await startSimulatedHub(await loadHomeFixture("apartment"));
+  t.after(() => hub.close());
+  const { reader, texts, changes, until } = watchHome(t, hub.connectionEnv());
+  await until(() => changes.length === 1, "the home is reached");
+  assert.equal(changes[0].isUp, true);
+  hub.notify("В ванной протечка");
+  await until(() => texts.length === 1, "the notification");
+  // Other events of the home are not notifications.
+  hub.restEvent();
+
+  await hub.dropConnections();
+  await until(() => changes.length === 3, "the connection is back");
+  assert.deepEqual(
+    changes.map(({ isUp }) => isUp),
+    [true, false, true],
+  );
+  hub.notify("Дверь открыта");
+  await until(() => texts.length === 2, "a notification after the cut");
+  assert.deepEqual(texts, ["В ванной протечка", "Дверь открыта"]);
+
+  await reader.close();
+  await until(
+    () => hub.connections().every(({ closed_at }) => closed_at !== null),
+    "no connection is left",
+  );
+  await sleep(1_500);
+  assert.equal(hub.connections().length, 2, "and none is opened again");
+});
+
+test("a watcher notices a connection that died without closing", async (t) => {
+  const hub = await startSimulatedHub(await loadHomeFixture("apartment"));
+  t.after(() => hub.close());
+  const { texts, changes, until } = watchHome(
+    t,
+    { ...hub.connectionEnv(), SPRUTHUB_TIMEOUT_MS: "400" },
+    { checkEveryMs: 100 },
+  );
+  await until(() => changes.length > 0, "the home is reached");
+  hub.loseNext("room.list");
+  await until(() => changes.some(({ isUp }) => !isUp), "the silence is seen");
+  assert.equal(changes.find(({ isUp }) => !isUp).code, "timeout");
+  await until(() => changes.at(-1).isUp, "the connection is back");
+  hub.notify("Дверь открыта");
+  await until(() => texts.length > 0, "the notification");
+  assert.deepEqual(texts, ["Дверь открыта"]);
+});
+
+test("a watcher asks an absent home ever more rarely and finds it when it is back", async (t) => {
+  const fixture = await loadHomeFixture("apartment");
+  const gone = await startSimulatedHub(fixture);
+  const env = gone.connectionEnv();
+  await gone.close();
+  const { changes, until } = watchHome(t, env);
+  await until(() => changes.length === 3, "three attempts");
+  assert.ok(changes.every(({ code }) => code === "connection_failed"));
+  const [first, second, third] = changes.map(({ at }) => at);
+  assert.ok(second - first >= 900, "it does not hammer the hub");
+  assert.ok(third - second >= 1_800, "each pause is longer");
+  const back = await startSimulatedHub(fixture, {
+    port: Number(new URL(env.SPRUTHUB_URL).port),
+  });
+  t.after(() => back.close());
+  await until(() => changes.at(-1).isUp, "the home is back");
 });
 
 async function startReadHub(t) {

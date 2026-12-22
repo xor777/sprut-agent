@@ -198,7 +198,7 @@ export const METHOD_EVIDENCE = {
   ],
   "scenario.run": [
     OBSERVED,
-    "live scenario_run (b95e8a3); a turned-off BLOCK acknowledged and not run, a turned-on one run (2026-09-24-live-conformance-3); a GLOBAL's code run again, on or off (2026-10-23-scenario-code 3.4); of a BLOCK the simulator runs only top-level literal set actions, not its code",
+    "live scenario_run (b95e8a3); a turned-off BLOCK acknowledged and not run, a turned-on one run (2026-09-24-live-conformance-3); a GLOBAL's code run again, on or off (2026-10-23-scenario-code 3.4); of a BLOCK the simulator runs only top-level literal set actions and MESSAGE notifications, not its code",
   ],
   "scenario.sdk": [OBSERVED, "2026-09-09-automations"],
   "scenario.subscribe": [OBSERVED, "2026-09-11-native-event-boundary"],
@@ -374,7 +374,7 @@ const LIVE_4 = "2026-09-25-live-conformance-4";
 const EDITOR_BLOCK_FORMS = [
   [
     "notify",
-    `${LIVE_4}: MESSAGE and PUSH stored, to null and clients null dropped; sending not observed`,
+    `${LIVE_4}: MESSAGE and PUSH stored, to null and clients null dropped; a MESSAGE pushed to clients (2026-12-22-notifications N1), sending a PUSH not observed`,
     (node) => node.type === "notify",
   ],
   [
@@ -1304,7 +1304,9 @@ async function loadFixtureFile(file) {
 // deleted accessory EVENT_REMOVE with its id (2026-10-13-structure-events).
 // On the owner's hub the event of a configuration write reached the
 // writing socket before or after the reply; here always after. A service's
-// visibility pushes the same form as its name, which was not observed.
+// visibility pushes the same form as its name, which was not observed. A
+// MESSAGE notification of a run BLOCK pushes server with its text
+// (2026-12-22-notifications N1).
 // hub.emit pushes a frame as the hub would for an edit made in the
 // SprutHub app.
 // eventEveryMs sends such a connection, this often, a characteristic
@@ -1623,6 +1625,19 @@ export async function startSimulatedHub(
     // them at once again.
     delayEvents: (match, ms) => {
       lateEvents = match ? { match, ms } : null;
+    },
+    // Has a BLOCK with one MESSAGE notification run, as when its condition
+    // has come true; the event goes to the connections that receive events.
+    notify: (text) => {
+      const scenario = {
+        index: "notify",
+        type: "BLOCK",
+        active: true,
+        data: JSON.stringify({
+          targets: [{ type: "notify", mode: "MESSAGE", text }],
+        }),
+      };
+      state.runs.push(runScenario(state, scenario));
     },
     // Pushes text as it is to the connections that receive events, as a
     // frame a client cannot read.
@@ -4452,6 +4467,22 @@ function runScenario(state, scenario) {
     return run;
   }
   for (const target of JSON.parse(scenario.data).targets) {
+    if (target.type === "notify" && target.mode === "MESSAGE") {
+      // The whole event as seen on the owner's hub: it names no scenario
+      // (2026-12-22-notifications N1).
+      state.emitAfterReply?.({
+        server: {
+          message: {
+            created: hubNow(state),
+            icon: "fas fa-scroll",
+            text: target.text,
+          },
+          serial: state.hub.serial,
+        },
+      });
+      run.executed.push({ type: target.type, text: target.text });
+      continue;
+    }
     if (target.type !== "service") {
       run.skipped.push({ type: target.type, blockId: target.blockId });
       continue;
