@@ -1101,7 +1101,14 @@ test("unpaired Xiaomi discovery child vs main-space child with omitted Accessori
     child_absent: true,
     accessories_absent: [],
     accessories_remaining: [],
+    cards_known: false,
   });
+  // No card of it is seen, but the hub never said which one it had.
+  assert.equal(
+    orphanApplied.verification.result,
+    "device_removed_cards_unknown",
+  );
+  assert.match(orphanApplied.message, /not known/);
 
   // 3. extensionChild.list failure sets child_unread: true and linked_accessories_unconfirmed: true.
   const unreadWin = "Controller/xiaomi_1/Child/mi_unread_02/";
@@ -1821,4 +1828,59 @@ test("a physical device's card is deleted only once its controller no longer has
     hub.writes().some(({ method }) => method === "accessory.create"),
     false,
   );
+});
+
+// The owner's journal held a Remove of a device whose window listed no card
+// as a full removal, while its card stayed on the hub.
+test("a removed device whose card the hub did not name is not called gone until the card is", async (t) => {
+  let unread = false;
+  const { hub, client } = await setup(t, {
+    onRequest: ({ method }) => {
+      if (!unread || method !== "accessory.list") return;
+      hub.refuseNext(method, { code: -32603, message: "Temporary failure" });
+    },
+  });
+  delete hub.state.windows[ZIGBEE_CLEAN_WINDOW].options.find(
+    ({ key }) => key === "AccessoriesList",
+  ).validValues;
+  const prepared = await callOk(client, "prepare_native_change", {
+    operation: "window_button",
+    target_ref: windowRef(ZIGBEE_CLEAN_WINDOW),
+    option_key: "Remove",
+    reason: "Удалить розетку у стола",
+  });
+  assert.equal(prepared.device_remove.linked_accessories_unconfirmed, true);
+  const change = { change_ref: prepared.change_ref };
+
+  unread = true;
+  const unknown = await callOk(client, "apply_native_change", change);
+  assert.equal(unknown.status, "applied");
+  assert.equal(unknown.observed_effect.cards_known, false);
+  assert.ok(unknown.readback_error.card_search);
+  assert.equal(unknown.verification.fresh, false);
+  assert.match(unknown.message, /not known/);
+  assert.equal(unknown.next, undefined);
+
+  unread = false;
+  const seen = hub.requests.length;
+  const found = await callOk(client, "get_native_change", change);
+  const card = accessoryRef(ZIGBEE_CLEAN_ACC);
+  assert.deepEqual(found.observed_effect.accessories_remaining, [card]);
+  assert.equal(found.verification.result, "device_removal_partial");
+  assert.equal(found.next.arguments.operation, "virtual_device_delete");
+  assert.equal(found.next.arguments.target_ref, card);
+  // Only devices off the network are read one by one, not the whole home.
+  assert.ok(
+    hub.requests.slice(seen).filter(({ method }) => method === "accessory.get")
+      .length <= 3,
+  );
+
+  const deletion = await callOk(client, found.next.tool, found.next.arguments);
+  await callOk(client, "apply_native_change", {
+    change_ref: deletion.change_ref,
+  });
+  const gone = await callOk(client, "get_native_change", change);
+  assert.deepEqual(gone.observed_effect.accessories_absent, [card]);
+  assert.equal(gone.verification.result, "device_removal_observed");
+  assert.equal(gone.message, undefined);
 });
