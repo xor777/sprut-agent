@@ -116,6 +116,7 @@ import {
   isDashboardChangeKind,
   prepareDashboardChange,
   restoreDashboardChange,
+  widgetsShowing,
 } from "./dashboard-changes.mjs";
 import {
   characteristicRefOf,
@@ -235,7 +236,7 @@ import {
   withApplyAsking,
 } from "./owner-confirmation.mjs";
 import {
-  assertNoNewTransientUnread,
+  assertRemovalReadAgain,
   auditPhysicalDeviceRemove,
   physicalDeviceRemoveDrifted,
   physicalDeviceRemoveTellOwner,
@@ -270,6 +271,7 @@ import {
   existingRuleRelation,
   isBlockChange,
   isLogicSourceChange,
+  leftToDo,
   pauseHasNoProvenHubEffect,
   runnableScenarioSnapshot,
   runSnapshotsEqual,
@@ -312,6 +314,7 @@ import {
   sanitizeNativeData,
 } from "./spruthub-client.mjs";
 import {
+  assertNothingNewUnread,
   defaultServiceLogicEntry,
   dependenciesWithin,
   foundDependencies,
@@ -321,6 +324,8 @@ import {
   ownServices,
   recreateServices,
   sameCreatedDevice,
+  serviceSettings,
+  settingsToRestore,
   unreadDependencies,
   VIRTUAL_DEVICE,
   VIRTUAL_DEVICE_DELETE,
@@ -793,6 +798,14 @@ export class AutomationService {
         // The characteristic command no-op has never reported ownership.
         ...(kind.command ? {} : { owned_change_created: false }),
         ...(kind.notes ? kind.notes(draft) : {}),
+        ...leftToDo({
+          ...draft.fields,
+          kind: input.operation,
+          status: "applied",
+          home_ref: configuredHomeRef(this.hubSerial),
+          reason: input.reason,
+          requested_value: draft.requested,
+        }),
       };
     }
     return publicNativeChange(
@@ -1475,9 +1488,10 @@ export class AutomationService {
     const accessory = await this.client.getAccessory(id);
     const physical = accessory.virtual !== true;
     if (physical) await requireLeftoverCard(this.client, accessory);
-    const [room, dependencies] = await Promise.all([
+    const [room, dependencies, widgets] = await Promise.all([
       this.client.getRoom(accessory.roomId),
       this.#accessoryDependencies(accessory),
+      widgetsShowing(this.client, this.hubSerial, id),
     ]);
     const now = new Date().toISOString();
     const homeRef = configuredHomeRef(this.hubSerial);
@@ -1500,6 +1514,7 @@ export class AutomationService {
       target_name: accessory.name,
       baseline_snapshot: virtualDeviceSnapshot(accessory),
       dependencies,
+      dashboard_widgets: widgets,
       native_write_sent: false,
       native_acknowledged: false,
       last_verification: freshVerification("device_observed"),
@@ -1555,6 +1570,7 @@ export class AutomationService {
     // The owner confirmed what prepare named; something new since then is
     // theirs to hear of first.
     const dependencies = await this.#accessoryDependencies(accessory);
+    assertNothingNewUnread(dependencies, change.dependencies);
     if (!dependenciesWithin(dependencies, change.dependencies)) {
       return this.#finishNative(change, "conflict", undefined, {
         dependencies,
@@ -1563,6 +1579,7 @@ export class AutomationService {
       });
     }
     if (change.physical) await requireLeftoverCard(this.client, accessory);
+    change.service_settings = serviceSettings(accessory);
     await this.#persistNativeIntent(change, "applying", "apply");
     return this.#deleteVirtualDevice(change, id, "not_applied");
   }
@@ -1608,9 +1625,21 @@ export class AutomationService {
       roomId: snapshot.room_id,
     };
     if (change.recreated_id !== undefined) {
-      const accessory = await this.client.getAccessoryOrNull(
-        change.recreated_id,
-      );
+      let accessory = await this.client.getAccessoryOrNull(change.recreated_id);
+      if (accessory !== null && change.service_settings) {
+        const settings = change.service_settings;
+        const lost = settingsToRestore(settings, accessory);
+        if (!readOnly && lost.length > 0) {
+          await this.#writeServiceSettings(lost);
+          accessory =
+            (await this.client.getAccessoryOrNull(change.recreated_id)) ??
+            accessory;
+        }
+        change.settings_not_restored = settingsToRestore(
+          settings,
+          accessory,
+        ).map(({ what }) => what);
+      }
       return accessory === null
         ? this.#finishNative(change, "conflict", undefined, {
             conflict_reason: "recreated_device_missing",
@@ -1670,6 +1699,19 @@ export class AutomationService {
     change.recreated_id = created.id;
     await this.store.save(change);
     return this.#restoreVirtualDeviceDelete(change);
+  }
+
+  // One that fails is found by the read after it and named in not_restored.
+  async #writeServiceSettings(lost) {
+    for (const { target, notify, visible, grid } of lost) {
+      try {
+        await (notify !== undefined
+          ? this.client.updateCharacteristicNotify({ ...target, notify })
+          : this.client.updateService(target, grid ? { grid } : { visible }));
+      } catch (error) {
+        if (!(error instanceof SprutHubError)) throw error;
+      }
+    }
   }
 
   async #prepareVirtualLightGroup(input) {
@@ -7415,10 +7457,7 @@ export class AutomationService {
           this.#accessoryDependencies(accessory),
         failOnReadError: true,
       });
-      assertNoNewTransientUnread(
-        currentAudit.baseline,
-        change.device_remove_baseline,
-      );
+      assertRemovalReadAgain(currentAudit, change);
       if (
         physicalDeviceRemoveDrifted(
           currentAudit.baseline,
@@ -7486,7 +7525,6 @@ export class AutomationService {
       ...(createdAccessoryRefs
         ? { created_accessory_refs: createdAccessoryRefs }
         : {}),
-      configuration_matches: true,
       last_verification: verification,
     });
   }

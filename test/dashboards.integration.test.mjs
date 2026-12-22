@@ -367,13 +367,23 @@ test("end-to-end household dashboard flow: overview, create, all 8 widget types,
     assert.equal(err.error.code, "invalid_entity_ref", badRef);
   }
 
-  // Removing a referenced accessory marks that widget item missing: true on get_entity.
+  // Deleting the accessory leaves its widget empty (owner hub,
+  // 2026-12-22-live-outcomes).
   hub.request({ accessory: { delete: { id: 45 } } });
   const cameraAfterDelete = await call(client, "get_entity", {
     entity_ref: wCamera.created_widget_ref,
   });
-  assert.equal(cameraAfterDelete.entity.items[0].service_ref, cameraServiceRef);
-  assert.equal(cameraAfterDelete.entity.items[0].missing, true);
+  assert.deepEqual(cameraAfterDelete.entity.items, []);
+
+  // An item whose device is not in the home reads as missing.
+  const { camera } = hub.state.dashboards
+    .flatMap(({ columns }) => columns.flatMap(({ widgets }) => widgets))
+    .find((widget) => widget.camera);
+  camera.items = [{ aId: 45, sId: 13 }];
+  const dangling = await call(client, "get_entity", {
+    entity_ref: wCamera.created_widget_ref,
+  });
+  assert.equal(dangling.entity.items[0].missing, true);
 
   // dashboard_update, dashboard_column_create/update, dashboard_widget_update (+ already_desired).
   const { applied: uDash } = await prepareAndApply(client, {

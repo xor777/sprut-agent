@@ -859,6 +859,121 @@ test("a device with several cards, or one not read whole, is asked about", async
   assert.deepEqual(writes(hub), []);
 });
 
+// What prepare could read and apply could not may hide what the deletion now
+// breaks: the owner was not asked, so nothing goes.
+test("what can no longer be read stops a deletion, and a new one asks", async (t) => {
+  const home = await startHome(t, {
+    patch: (fixture) => {
+      withOldLamp(fixture);
+      fixture.scenarios = fixture.scenarios.filter(
+        ({ index }) => index !== EVENING,
+      );
+      fixture.links = [];
+    },
+  });
+  const { hub } = home;
+  putWindow(hub, OLD_WINDOW, "Старая лампа", [OLD_LAMP]);
+  const { client, questions } = await connect(t, home, {});
+  const refuse = (method) =>
+    hub.refuseNext(method, { code: -32603, message: "Temporary failure" });
+  const stops = async (change, method) => {
+    const before = writes(hub);
+    refuse(method);
+    const { isError, structuredContent } = await client.callTool({
+      name: "apply_native_change",
+      arguments: { change_ref: change.change_ref },
+    });
+    assert.equal(isError, true, JSON.stringify(structuredContent));
+    assert.equal(structuredContent.error.retryable, true);
+    assert.match(structuredContent.error.message, /Nothing was written/);
+    assert.deepEqual(writes(hub), before);
+  };
+
+  const removal = await removeOldLamp(client);
+  await stops(removal, "extensionChild.list");
+  await stops(removal, "scenario.get");
+  refuse("extensionChild.list");
+  assert.match((await removeOldLamp(client)).owner_confirmation, /asks/);
+  assert.equal((await apply(client, removal)).status, "applied");
+
+  const sent = writes(hub);
+  for (const [id, change] of [
+    [
+      OLD_LAMP,
+      () => {
+        const bridge = hub.state.extensions.find(
+          ({ bundleType }) => bundleType === "BRIDGE",
+        );
+        bridge.exported = { ...bridge.exported, [OLD_LAMP]: [13] };
+      },
+    ],
+    [
+      LAMP_GROUP,
+      () =>
+        hub.state.scenarios.push({
+          ...structuredClone(
+            hub.state.scenarios.find(({ index }) => index === "60"),
+          ),
+          index: "82",
+          name: "Старый скрипт",
+          type: "GLOBAL",
+          data: "for each (var id in list) { Hub.getAccessory(id); }",
+        }),
+    ],
+  ]) {
+    const deletion = () =>
+      prepare(client, {
+        operation: "virtual_device_delete",
+        target_ref: `${HOME_REF}/accessory/${id}`,
+      });
+    const prepared = await deletion();
+    assert.equal(prepared.owner_confirmation, undefined);
+    refuse("scenario.get");
+    assert.match((await deletion()).owner_confirmation, /asks/);
+    change();
+    await stops(prepared, "extensionChild.list");
+    await stops(prepared, "scenario.get");
+    const changed = await apply(client, prepared);
+    assert.equal(changed.conflict_reason, "dependencies_changed");
+    assert.deepEqual(questions, []);
+    const declined = await apply(client, await deletion());
+    assert.equal(declined.owner_answer, "declined");
+    assert.equal(questions.splice(0).length, 1);
+  }
+  assert.deepEqual(writes(hub), sent);
+});
+
+test("only a bridge that is on is a reason to ask before a deletion", async (t) => {
+  const home = await startHome(t, {
+    patch: (fixture) => {
+      withOldLamp(fixture);
+      fixture.scenarios = fixture.scenarios.filter(
+        ({ index }) => index !== EVENING,
+      );
+      fixture.links = [];
+    },
+  });
+  const { hub } = home;
+  const { client, questions } = await connect(t, home, {
+    answer: () => ({ action: "decline" }),
+  });
+  const bridge = hub.state.extensions.find(
+    ({ bundleType }) => bundleType === "BRIDGE",
+  );
+  bridge.exported = { ...bridge.exported, [OLD_LAMP]: [13] };
+  putWindow(hub, OLD_WINDOW, "Старая лампа", [OLD_LAMP]);
+
+  bridge.enabled = true;
+  await apply(client, await removeOldLamp(client));
+  assert.equal(questions.length, 1);
+  assert.match(questions[0], /Пропадёт из моста/);
+
+  bridge.enabled = false;
+  const removed = await apply(client, await removeOldLamp(client));
+  assert.equal(removed.status, "applied");
+  assert.equal(questions.length, 1);
+});
+
 test("a deletion that took effect while its reply was lost is neither asked nor sent again", async (t) => {
   const home = await startHome(t, {
     faults: { droppedReply: [{ method: "scenario.delete", applied: true }] },

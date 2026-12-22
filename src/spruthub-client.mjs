@@ -1353,13 +1353,15 @@ export class SprutHubClient {
   // The bridges that export the accessory: each bridge lists it as a child
   // in main while one of its services is exported (bridge export notes in
   // #readAccessoryBridges). A bridge whose list cannot be read is named
-  // with exported: null.
+  // with exported: null. A bridge that is off exports nothing.
   async accessoryBridgeExports(aId) {
     const deadline = Date.now() + this.timeoutMs;
     const { extensions } = await this.nativeExtensions(this.serial, deadline);
     const found = [];
     for (const extension of extensions) {
-      if (extension.bundle_type !== "BRIDGE") continue;
+      if (extension.bundle_type !== "BRIDGE" || extension.enabled === false) {
+        continue;
+      }
       let children;
       try {
         ({ children } = await this.nativeExtensionChildren(

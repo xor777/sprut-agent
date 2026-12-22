@@ -429,8 +429,8 @@ function conditionNow(read, target, node, held) {
   const holds = compareNow(node.cond, node.value, value);
   if (!held) return { current, holds_now: holds };
   // A hold needs how long the value has stood. Only «unchanged for more
-  // than» is decided by a value that does not match; «changed back within»
-  // is true just after the value stops matching, and an unknown hold is
+  // than» is decided by a value that does not match. «Changed back within»
+  // does not run as it reads (CHARACTERISTIC_HOLD), and an unknown hold is
   // not decided.
   return {
     current,
@@ -841,7 +841,7 @@ function decodeHeld(node) {
     return {
       op: "<",
       seconds,
-      text: `and changed back within ${durationText(seconds ?? 0)}`,
+      text: `and changed back within ${durationText(seconds ?? 0)} (the hub runs «then» at once and «else» on the change back)`,
     };
   }
   return {

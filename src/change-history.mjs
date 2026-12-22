@@ -41,7 +41,7 @@ import {
 import { SCENARIO_DELETE } from "./scenario-delete.mjs";
 import { SprutHubError, zonedTimestamp } from "./spruthub-client.mjs";
 import { VIRTUAL_DEVICE, VIRTUAL_DEVICE_DELETE } from "./virtual-device.mjs";
-import { WINDOW_BUTTON } from "./window-buttons.mjs";
+import { buttonShortfall, WINDOW_BUTTON } from "./window-buttons.mjs";
 import { canOwnCreatedAccessories } from "./xiaomi-join.mjs";
 
 const DATE_ONLY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -338,7 +338,7 @@ export function changeSummary(change) {
     target_ref: change.target_ref,
     ...(change.bridge_export ? { bridge: change.bridge_export.bridge } : {}),
     ...(value ? { value } : {}),
-    recorded_status: change.status,
+    recorded_status: buttonShortfall(change)?.status ?? change.status,
     restore_supported: summaryRestoreSupported(change),
     ...(change.kind === "block_action_pause"
       ? {

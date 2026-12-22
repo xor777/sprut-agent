@@ -11,6 +11,7 @@
 | D3 | В `extensionChild.list` контроллера (62 устройства) этого `deviceId` нет. |
 | D4 | `accessory.delete {id}` подтверждён ответом с `accessory.delete` за 80 и 50 мс (у виртуальных раньше 1,5–2,7 с). Сразу после этого `accessory.get` отвечает, что устройства нет, а в `accessory.list` исчезли ровно эти id. |
 | D5 | События пришли в пределах 76 мс, часть до ответа: `accessory` `EVENT_REMOVE {id}`; `window` `EVENT_REMOVE` на каждую характеристику (`Characteristic/<aId>.<sId>.<cId>/`) и на строку в каждом мосту (`Bridge/<key>/Child/<aId>/`); `extensionChild` `EVENT_UPDATE` со `spaceKey: "notConnected"`, затем `EVENT_REMOVE {extensionKey, id}` в каждом мосту. |
+| D6 | Чтение после удаления: `extensionChild.get` с `extensionKey` и `deviceId` ушедшей лампы и с выдуманным `id` хаб отклоняет как «не найден» (клиент возвращает `child: null` за 30–40 мс, вместе с подтверждением списком), существующего ребёнка отдаёт за 17 мс. `childCount` контроллера равен длине списка: 62 и 62, при `LOADED` и `enabled: true`. Дословный текст отказа не записан. |
 
 Не проверено: удаление карточки, на которую ссылается сценарий; карточки других контроллеров (Xiaomi);
 удаление устройства, которое ещё есть в контроллере.

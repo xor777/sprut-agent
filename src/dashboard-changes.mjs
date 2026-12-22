@@ -2125,6 +2125,27 @@ async function shortcutsTo(ctx, dashboardId) {
     );
 }
 
+// The widgets that show a device, each once, or null when the dashboards
+// could not be read. Deleting the device leaves them without it.
+export async function widgetsShowing(client, hubSerial, aId) {
+  let dashboards;
+  try {
+    dashboards = await client.getDashboards();
+  } catch (error) {
+    if (!(error instanceof SprutHubError)) throw error;
+    return null;
+  }
+  return dashboards.flatMap((dashboard) =>
+    widgetsOf(dashboard)
+      .filter(({ payload }) => payload.items?.some((item) => item.aId === aId))
+      .map(({ id, name, type }) => ({
+        ref: dashboardWidgetRef(hubSerial, dashboard.id, id),
+        name: redactSensitiveText(name || type),
+        dashboard: redactSensitiveText(dashboard.name),
+      })),
+  );
+}
+
 const shortcutIds = ({ payload }) => (payload?.items ?? []).map(({ id }) => id);
 
 const withShortcutIds = (widget, ids) => ({

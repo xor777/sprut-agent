@@ -122,8 +122,8 @@ export const METHOD_EVIDENCE = {
   ],
   "service.types": [OBSERVED, "2026-09-09-type-catalog"],
   "service.update": [
-    SCHEMA_ONLY,
-    "ServiceUpdateRequest in 18003-Service.proto; the web client sends {aId, sId, name} and {aId, sId, visible} (2026-09-24-web-client-evidence); not seen answered live",
+    OBSERVED,
+    "{aId, sId, name}, {aId, sId, visible} and {aId, sId, grid: {order, width, height}} on virtual devices, read back in accessory.get (2026-11-26-dashboards, 2026-12-22-live-outcomes)",
   ],
   "service.orders": [
     OBSERVED,
@@ -255,18 +255,22 @@ export const METHOD_EVIDENCE = {
   // A start while a fixture's device is in pairing mode: the device joins
   // as the web client's code suggests (child EVENT_ADD with status and
   // progressBar, then an accessory with extensionKey, deviceId and
-  // deviceWindow linked from the child window's AccessoriesList). No
-  // pairing was observed on a hub; the room and name of the new accessory
-  // are the fixture's assumption.
+  // deviceWindow linked from the child window's AccessoriesList). The
+  // owner's hub took the start and paired a ZigBee socket (PLAN.md); the
+  // events in between, the room and the name of the new accessory are the
+  // fixture's assumption.
   "extension.action {pairing}": [
-    SCHEMA_ONLY,
-    "2026-10-12-device-pairing K7-K9, H6, H9: inferred from the web client's code and reads of devices already paired",
+    OBSERVED,
+    "a ZigBee socket paired again on the owner's hub (PLAN.md); the events: 2026-10-12-device-pairing K7-K9, H6, H9, from the web client's code",
   ],
   "extensionChild.list": [
     OBSERVED,
     "2026-09-17-extension-child-empty-list; a bridge's children, one per exportable accessory with its id, main or notConnected, also of a bridge that does not run (2026-10-13-wave4-contracts 3.2)",
   ],
-  "extensionChild.get": [OBSERVED, "2026-09-16-extension-child-read"],
+  "extensionChild.get": [
+    OBSERVED,
+    "2026-09-16-extension-child-read; a device its controller does not have is refused as not found (2026-12-22-device-card-delete D6)",
+  ],
   "file.backups": [
     OBSERVED,
     "2026-11-25-backup-and-window-buttons B4: {loc: 'LOC_TMP', path, scope: 'tmp'} and pushed event.file {success, loc, path, length, scope} without an external SD card",
@@ -374,7 +378,7 @@ export const METHOD_EVIDENCE = {
 // (2026-09-24-web-client-action-map D16, D17, D10, D15, D13, D6), each with
 // what a hub has been seen storing. A create or update that carries one is
 // keyed by the first of them, so a run names the evidence its pass rests
-// on. Storage is observed for all of them; their run on a hub is not.
+// on. Storage is observed for all of them, a run only where it says so.
 const LIVE_4 = "2026-09-25-live-conformance-4";
 const EDITOR_BLOCK_FORMS = [
   [
@@ -389,17 +393,17 @@ const EDITOR_BLOCK_FORMS = [
   ],
   [
     "from",
-    `${LIVE_4}: stored with value "" dropped; the copy not observed`,
+    `${LIVE_4}: stored with value "" dropped; copies the source's value (2026-12-22-live-outcomes)`,
     (node) => node.type === "from",
   ],
   [
     "scenario mode",
-    `${LIVE_4}: ACTIVATE, DEACTIVATE, ACTIVATE_AND_FIRE and RESET stored as sent; not run`,
+    `${LIVE_4}: ACTIVATE, DEACTIVATE, ACTIVATE_AND_FIRE and RESET stored as sent; all but RESET run (2026-12-22-live-outcomes)`,
     (node) => node.type === "scenario" && node.mode !== "FIRE",
   ],
   [
     "branch repeat",
-    `${LIVE_4}: then_delay and else_delay 60000 stored as sent; repeat not observed`,
+    `${LIVE_4}: then_delay and else_delay 60000 stored as sent; then_delay repeats while the condition holds (2026-12-22-live-outcomes)`,
     (node) =>
       node.type === "if" && (node.then_delay > 0 || node.else_delay > 0),
   ],
@@ -1381,6 +1385,9 @@ export async function startSimulatedHub(
     stuckActuators: new Set(
       (faults.stuckActuators ?? []).map(({ aId }) => aId),
     ),
+    // Ids extensionChild.list leaves out while childCount and
+    // extensionChild.get still have them: a list not whole, not seen on a hub.
+    unlistedChildren: new Set(),
   };
   state.faultEvents = [];
   // Characteristics the owner changed by hand (changeByHand), with the time.
@@ -2699,16 +2706,18 @@ const HANDLERS = {
   // An empty list is left out of the answer, as the hub does
   // (2026-09-17-extension-child-empty-list).
   "extensionChild.list": (state, { extensionKey }) => {
-    const children = extensionChildren(state, extensionKey).map((child) => {
-      if (isJoining(state, child)) return child;
-      const { description: _d, status: _s, ...summary } = child;
-      return summary;
-    });
+    const children = extensionChildren(state, extensionKey)
+      .filter(({ id }) => !state.faults.unlistedChildren.has(id))
+      .map((child) => {
+        if (isJoining(state, child)) return child;
+        const { description: _d, status: _s, ...summary } = child;
+        return summary;
+      });
     return children.length === 0 ? {} : { children };
   },
   "extensionChild.get": (state, { extensionKey, id }) =>
     extensionChildren(state, extensionKey).find((child) => child.id === id) ??
-    null,
+    missingRead(state, `Child ${id}`),
   // Observed for ZigBee's main ACTION_DISCOVERY only (P1-P5). A missing
   // extension or action, an extension that does not run and other action
   // types were not sent to a hub: the simulator refuses them.
@@ -5755,6 +5764,16 @@ function deleteAccessoryFromState(state, id) {
       const [aId, sId, cId] = key.split(".").map(Number);
       const characteristic = findCharacteristic(state, { aId, sId, cId });
       if (characteristic) characteristic.hasLinks = false;
+    }
+  }
+  // A dashboard widget of the deleted accessory stays without it (owner hub,
+  // 3.0.0, 2026-12-22-live-outcomes).
+  for (const widget of state.dashboards.flatMap(({ columns }) =>
+    columns.flatMap(({ widgets }) => widgets),
+  )) {
+    const payload = widget[extractWidgetKindKey(widget)];
+    if (Array.isArray(payload?.items)) {
+      payload.items = payload.items.filter(({ aId }) => aId !== id);
     }
   }
   state.emitAfterReply?.({

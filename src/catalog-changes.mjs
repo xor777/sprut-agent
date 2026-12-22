@@ -100,6 +100,11 @@ export function catalogHubStepsSent(change, direction) {
 
 // Compact contracts (well under 4096 B) so prepare_native_change can inline
 // them on caller field errors.
+// Owner hub, 2026-12 (PLAN.md): Repair interviewed a socket again under its
+// old template; Remove and a new search put it under the new one.
+const PAIRED_DEVICES_NOTE =
+  "Devices already connected keep working under the template they were paired with; window_button Repair does not switch them. To switch one: window_button Remove, then device_search, keeping its card on the hub.";
+
 export function catalogContract(operation) {
   switch (operation) {
     case CATALOG_TEMPLATE_CREATE:
@@ -117,6 +122,7 @@ export function catalogContract(operation) {
           "INTERNAL (SprutHub always creates custom templates in INTERNAL with auto-assigned /N.json file)",
         hub_validation:
           "if SprutHub returns active=false or error, apply cleans up the created file and marks the change rejected instead of leaving a broken template on the hub",
+        connected_devices: PAIRED_DEVICES_NOTE,
         restore:
           "deletes the created INTERNAL template while its live content matches the applied snapshot",
         restore_supported: true,
@@ -133,6 +139,7 @@ export function catalogContract(operation) {
         },
         hub_validation:
           "if SprutHub returns active=false or error, apply rolls back to the saved baseline template and verifies readback",
+        connected_devices: PAIRED_DEVICES_NOTE,
         restore:
           "writes back the saved baseline template while live content matches the applied snapshot",
         restore_supported: true,
@@ -2058,7 +2065,8 @@ export function publicCatalogChange(change, options = {}) {
       restore_supported:
         change.creation_owned === true && change.status !== "rejected",
       limitations: [
-        "SprutHub creates custom templates in INTERNAL with an auto-assigned /N.json path; existing devices use the updated template only after re-pairing (e.g. ZigBee Repair) or controller reload.",
+        "SprutHub creates custom templates in INTERNAL with an auto-assigned /N.json path.",
+        PAIRED_DEVICES_NOTE,
         "If SprutHub marks a newly created template inactive with an error, apply attempts automatic cleanup via catalog.delete and marks the change rejected once deletion is confirmed.",
       ],
     };
@@ -2082,6 +2090,7 @@ export function publicCatalogChange(change, options = {}) {
       restore_supported: restoreSupported,
       limitations: [
         "Only INTERNAL writable catalog templates can be updated; MAIN templates are read-only.",
+        PAIRED_DEVICES_NOTE,
         "If SprutHub marks an updated template inactive with an error, apply attempts automatic rollback to the baseline template and verifies readback.",
       ],
     };

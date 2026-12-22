@@ -2,10 +2,15 @@
 // creates one in a room, virtual_device_delete deletes one or the card a
 // physical device left. What the hub does with them was observed on the
 // owner's hub, 3.0.0 (research/protocol/2026-10-23-virtual-devices.md).
+import { isDeepStrictEqual } from "node:util";
 import { newDependencyNext, nothingNew } from "./change-refs.mjs";
 import { CODE_DEPENDENCY_NOTE } from "./code-device-refs.mjs";
 import { nameWithinLimit } from "./native-values.mjs";
-import { SprutHubError } from "./spruthub-client.mjs";
+import {
+  characteristicNotifyOffered,
+  characteristicNotifyOn,
+  SprutHubError,
+} from "./spruthub-client.mjs";
 
 export { CODE_DEPENDENCY_NOTE };
 
@@ -165,8 +170,9 @@ export function virtualDeviceContract(operation) {
       dependencies:
         "prepare reads what refers to the device: the BLOCK scenarios the hub lists for it, code scenarios that name it (code), its links, bridge exports and the home's own LOGIC assigned to it (the hub's built-in logic goes with any device and is not listed). With a tell_owner in the result, name them and apply only after the owner confirms; without it, apply. Scenarios and code stay and no longer reach it; links and exports go with it. " +
         CODE_DEPENDENCY_NOTE,
+      dashboard_widgets: WIDGETS_NOTE,
       restore:
-        "creates the device again with the same name, room, service types and optional characteristics: a new id, and the scenarios, links, export and logic are not put back on it (not_restored). A physical device's card has no undo: only pairing again",
+        "creates the device again with the same name, room, service types, optional characteristics, tile size, visibility and notifications: a new id, and the scenarios, links, export and logic are not put back on it (not_restored). A physical device's card has no undo: only pairing again",
     };
   }
   return {
@@ -197,6 +203,9 @@ export function virtualDeviceContract(operation) {
       "deletes the created device by its id, unchanged since; refused (virtual_device_in_use) while scenarios, code, links, bridge exports or logic are found to refer to it. Code or bridges that could not be read are named (code_unread, bridges_unread) and do not stop it",
   };
 }
+
+const WIDGETS_NOTE =
+  "The widgets in dashboard_widgets stay on their dashboards without the device, also after undo; name them in the answer, it is no reason to ask. dashboard_widget_update puts another device there.";
 
 const LIMITATIONS = {
   [VIRTUAL_DEVICE]: [
@@ -278,6 +287,64 @@ export function virtualDeviceSnapshot(accessory) {
         .filter((type) => typeof type === "string" && type !== "Name"),
     })),
   };
+}
+
+// What the owner set on a device's tiles and the hub gives a new device its
+// own values of (2026-12-22-live-outcomes). Services are matched by type and
+// place among those of the type, as a new device numbers them anew.
+export function serviceSettings(accessory) {
+  const seen = {};
+  return (accessory.services ?? []).map((service) => {
+    seen[service.type] = (seen[service.type] ?? 0) + 1;
+    return {
+      key: `${service.type} ${seen[service.type]}`,
+      sId: service.sId,
+      name: service.name ?? service.type,
+      visible: service.visible !== false,
+      grid: {
+        order: service.grid?.order ?? 0,
+        width: service.grid?.width || 1,
+        height: service.grid?.height || 1,
+      },
+      notify: (service.characteristics ?? [])
+        .filter((one) => characteristicNotifyOffered(service, one))
+        .map((one) => ({
+          cId: one.cId,
+          type: one.control?.type ?? one.control?.key,
+          on: characteristicNotifyOn(one),
+        })),
+    };
+  });
+}
+
+// The settings of the deleted device that the one made again lacks: what
+// each is called, and the write that sets it.
+export function settingsToRestore(settings, accessory) {
+  const current = new Map(
+    serviceSettings(accessory).map((service) => [service.key, service]),
+  );
+  return settings.flatMap(({ key, name, visible, grid, notify }) => {
+    const service = current.get(key);
+    if (!service) return [];
+    const target = { aId: accessory.id, sId: service.sId };
+    const lost = [];
+    if (service.visible !== visible) {
+      lost.push({ what: `visibility of «${name}»`, target, visible });
+    }
+    if (!isDeepStrictEqual(service.grid, grid)) {
+      lost.push({ what: `tile size and place of «${name}»`, target, grid });
+    }
+    for (const { type, on } of notify) {
+      const same = service.notify.find((one) => one.type === type);
+      if (!same || on === null || same.on === on) continue;
+      lost.push({
+        what: `notification of ${type} («${name}»)`,
+        target: { ...target, cId: same.cId },
+        notify: on,
+      });
+    }
+    return lost;
+  });
 }
 
 // The device at a created device's id is that device as created: virtual,
@@ -435,6 +502,12 @@ export function publicVirtualDeviceChange(change, { verification }) {
       services: snapshot.services.map(({ type, name }) => ({ type, name })),
     },
     dependencies: change.dependencies,
+    ...(change.dashboard_widgets?.length > 0
+      ? { dashboard_widgets: change.dashboard_widgets }
+      : {}),
+    ...(change.dashboard_widgets === null
+      ? { dashboard_widgets_unread: true }
+      : {}),
     ...(recreated
       ? {
           recreated_device: {
@@ -446,21 +519,33 @@ export function publicVirtualDeviceChange(change, { verification }) {
               type,
             })),
           },
-          not_restored: notRestored(change.dependencies),
+          not_restored: notRestored(change),
         }
       : {}),
     ...tail,
     restore_supported: change.status === "applied" && !change.physical,
-    limitations: change.physical
-      ? PHYSICAL_CARD_LIMITATIONS
-      : LIMITATIONS[VIRTUAL_DEVICE_DELETE],
+    limitations: [
+      ...(change.physical
+        ? PHYSICAL_CARD_LIMITATIONS
+        : LIMITATIONS[VIRTUAL_DEVICE_DELETE]),
+      ...(change.dashboard_widgets?.length > 0 ? [WIDGETS_NOTE] : []),
+    ],
   };
 }
 
 // What undo of a deletion does not bring back to the new device.
-function notRestored(dependencies) {
+function notRestored(change) {
+  const { dependencies } = change;
   return [
     "the old id: the device is new",
+    // A record of an earlier version kept no settings.
+    ...(change.settings_not_restored ?? [
+      "tile size, visibility and notifications",
+    ]),
+    ...(change.dashboard_widgets ?? []).map(
+      ({ name, dashboard }) =>
+        `dashboard widget «${name}» of «${dashboard}» stays without the device`,
+    ),
     ...dependencies.scenarios.map(
       ({ name }) => `scenario «${name}» still refers to the old device`,
     ),
@@ -476,6 +561,42 @@ function notRestored(dependencies) {
   ];
 }
 
+// Code that cannot be read by reading it again.
+const LASTING_UNREAD = new Set(["not_parsed", "not_read"]);
+
+function unreadCodeKey({ ref, reason, scenarios }) {
+  return `code_unread ${ref ?? ""} ${reason} ${JSON.stringify(scenarios ?? null)}`;
+}
+
+// A read that failed right before the write and not at prepare may hide a new
+// dependency the owner was not asked about: nothing is written. child_unread
+// is the error code of the controller's list. Code that lasts unread is a new
+// dependency for dependenciesWithin.
+export function assertNothingNewUnread(current, prepared) {
+  const failed = (dependencies) =>
+    new Map([
+      ...(dependencies.code_unread ?? [])
+        .filter(({ reason }) => !LASTING_UNREAD.has(reason))
+        .map((entry) => [unreadCodeKey(entry), entry.reason]),
+      ...(dependencies.bridges_unread ?? []).map(({ ref }) => [ref]),
+      ...(dependencies.child_unread
+        ? [["child_unread", dependencies.child_unread]]
+        : []),
+    ]);
+  const known = failed(prepared);
+  const reasons = [...failed(current)]
+    .filter(([key]) => !known.has(key))
+    .map(([, reason]) => reason);
+  if (reasons.length === 0) return;
+  throw new SprutHubError(
+    reasons.some((reason) => ["timed_out", "timeout"].includes(reason))
+      ? "timeout"
+      : "connection_failed",
+    "What depends on this device could not be read again, so a new dependency may be missed. Nothing was written: retry apply_native_change, and if it fails again, prepare the change anew.",
+    "apply_native_change",
+  );
+}
+
 // Whether every way something refers to the device now was already named at
 // prepare, which the owner confirmed.
 export function dependenciesWithin(current, prepared) {
@@ -489,6 +610,9 @@ export function dependenciesWithin(current, prepared) {
     ...(dependencies.code ?? []).flatMap(({ ref, found_by: kinds = [] }) =>
       kinds.map((kind) => `code ${kind} ${ref}`),
     ),
+    ...(dependencies.code_unread ?? [])
+      .filter(({ reason }) => LASTING_UNREAD.has(reason))
+      .map(unreadCodeKey),
   ];
   return nothingNew(ways(current), ways(prepared));
 }

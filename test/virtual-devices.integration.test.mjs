@@ -125,6 +125,7 @@ function withVirtualDevices(fixture) {
     ({ extensionKey }) => extensionKey === "Bridge:yandex",
   );
   alice.exported[String(DESSERT)] = [13];
+  Object.assign(alice, { enabled: true, state: "LOADED" });
   return fixture;
 }
 
@@ -1336,4 +1337,152 @@ test("a deletion the hub refused is applied by the same call repeated", async (t
     hub.state.accessories.some(({ id }) => id === GUEST_MODE),
     false,
   );
+});
+
+// Owner hub, 2026-12-22 (research/protocol/2026-12-22-live-outcomes.md): the
+// hub creates the device again with its own tile size and no notifications,
+// and leaves a dashboard widget of the deleted device empty.
+async function guestModeWithSettings(client) {
+  const service = `${accessoryRef(GUEST_MODE)}/service/13`;
+  for (const change of [
+    { operation: "service_grid", target_ref: service, value: "2x1" },
+    { operation: "service_visible", target_ref: service, value: false },
+    {
+      operation: "characteristic_notify",
+      target_ref: `${service}/characteristic/15`,
+      value: true,
+    },
+  ]) {
+    await prepareAndApply(client, change);
+  }
+}
+
+async function prepareAndApply(client, change) {
+  const prepared = await call(client, "prepare_native_change", {
+    reason: "Владелец попросил",
+    ...change,
+  });
+  assert.equal(prepared.status, "prepared", JSON.stringify(prepared));
+  const applied = await call(client, "apply_native_change", {
+    change_ref: prepared.change_ref,
+  });
+  assert.equal(applied.status, "applied", JSON.stringify(applied));
+  return { prepared, applied };
+}
+
+const settingsOf = (accessory) => {
+  const [service] = ownServices(accessory);
+  const on = service.characteristics.find(
+    ({ control }) => control.type === "On",
+  );
+  return {
+    width: service.grid?.width,
+    height: service.grid?.height,
+    visible: service.visible,
+    notify: on.notify === true,
+  };
+};
+
+test("undo of a deletion gives the device back its tile size, visibility and notifications", async (t) => {
+  const { hub, client, before } = await setup(t);
+  await guestModeWithSettings(client);
+  const wanted = settingsOf(
+    hub.state.accessories.find(({ id }) => id === GUEST_MODE),
+  );
+  assert.deepEqual(wanted, {
+    width: 2,
+    height: 1,
+    visible: false,
+    notify: true,
+  });
+
+  const { applied } = await prepareAndApply(client, {
+    operation: "virtual_device_delete",
+    target_ref: accessoryRef(GUEST_MODE),
+  });
+  const restored = await call(client, "restore_native_change", {
+    change_ref: applied.change_ref,
+  });
+  assert.equal(restored.status, "restored");
+  assert.deepEqual(settingsOf(created(hub, before)[0]), wanted);
+  assert.doesNotMatch(
+    JSON.stringify(restored.not_restored),
+    /tile|visib|notif/i,
+  );
+});
+
+test("a setting the hub refuses on the device made again is named, and the device stays", async (t) => {
+  const { hub, client, before } = await setup(t);
+  await guestModeWithSettings(client);
+  const { applied } = await prepareAndApply(client, {
+    operation: "virtual_device_delete",
+    target_ref: accessoryRef(GUEST_MODE),
+  });
+  hub.refuseNext("characteristic.update", {
+    code: -32603,
+    message: "Internal error",
+  });
+  const restored = await call(client, "restore_native_change", {
+    change_ref: applied.change_ref,
+  });
+  assert.equal(restored.status, "restored");
+  const settings = settingsOf(created(hub, before)[0]);
+  assert.deepEqual(settings, {
+    width: 2,
+    height: 1,
+    visible: false,
+    notify: false,
+  });
+  assert.match(JSON.stringify(restored.not_restored), /notification of On/);
+  assert.doesNotMatch(JSON.stringify(restored.not_restored), /tile size/);
+});
+
+test("a dashboard widget of the device is named before it is deleted and after undo, without a question to the owner", async (t) => {
+  const { hub, client } = await setup(t);
+  const service = `${accessoryRef(GUEST_MODE)}/service/13`;
+  const { applied: dashboard } = await prepareAndApply(client, {
+    operation: "dashboard_create",
+    target_ref: homeRef,
+    name: "Прихожая",
+  });
+  const column = hub.state.dashboards.at(-1).columns[0];
+  const columnRef = `${dashboard.created_dashboard_ref}/column/${column.id}`;
+  const { applied: widget } = await prepareAndApply(client, {
+    operation: "dashboard_widget_create",
+    target_ref: columnRef,
+    widget: { type: "service", name: "Гости", item_refs: [service] },
+  });
+  await prepareAndApply(client, {
+    operation: "dashboard_widget_create",
+    target_ref: columnRef,
+    widget: {
+      type: "service",
+      name: "Свет",
+      item_refs: [`${accessoryRef(16)}/service/13`],
+    },
+  });
+
+  const { prepared, applied } = await prepareAndApply(client, {
+    operation: "virtual_device_delete",
+    target_ref: accessoryRef(GUEST_MODE),
+  });
+  assert.equal(prepared.tell_owner, undefined);
+  assert.deepEqual(prepared.dashboard_widgets, [
+    {
+      ref: widget.created_widget_ref,
+      name: "Гости",
+      dashboard: "Прихожая",
+    },
+  ]);
+  const restored = await call(client, "restore_native_change", {
+    change_ref: applied.change_ref,
+  });
+  assert.equal(restored.status, "restored");
+  const named = JSON.stringify(restored.not_restored);
+  assert.match(named, /«Гости»[^"]*«Прихожая»/);
+  assert.doesNotMatch(named, /«Свет»/);
+  // The hub keeps the widget, without the device.
+  const [kept] = hub.state.dashboards.at(-1).columns[0].widgets;
+  assert.equal(kept.name, "Гости");
+  assert.equal(kept.service.items?.length ?? 0, 0);
 });

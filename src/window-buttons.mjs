@@ -1,5 +1,6 @@
 import { valuesEqual } from "./change-contracts.mjs";
 import {
+  nativeChangeNext,
   newDependencyNext,
   parseWindowRef,
   REDACTED_MARK,
@@ -243,7 +244,7 @@ export function windowButtonContract(inspected = null) {
         window: "Controller/zigbee_<id>/Child/<child>/",
         buttons: {
           Repair:
-            "re-pairs/re-interviews a ZigBee device in place (e.g. after updating its catalog template); refuses ZigBee coordinator (short address 0000)",
+            "re-pairs/re-interviews a ZigBee device in place, under the catalog template it already has; refuses ZigBee coordinator (short address 0000)",
         },
       },
       xiaomi_join: {
@@ -265,7 +266,8 @@ export function windowButtonContract(inspected = null) {
       "one send per prepared change; prepare a new change for each explicit button press",
     delivery: {
       not_sent: "transport confirmed nothing was sent; prepare again",
-      acknowledged: "native window.update ACK received; effect read back",
+      acknowledged:
+        "native window.update ACK received; effect read back: status applied when it worked, failed or uncertain with message and next when the press was taken but did not work or is not known to",
       rejected: "SprutHub returned an explicit error; never resent",
       unknown: "ACK lost; marked uncertain (hub_effect=unknown), never resent",
     },
@@ -585,17 +587,8 @@ export function classifyWindowButtonDelivery(error) {
 
 // The cards of a removed device whose window did not list them, by its id in
 // accessory.get. accessory.list has no such id, so only the devices off the
-// network are read: Remove leaves the card offline. A card found by an earlier
-// read stays known after it is deleted.
+// network are read: Remove leaves the card offline.
 async function findUnlistedCards(client, change, listed) {
-  const seen = change.observed_effect ?? {};
-  const known = [
-    ...(seen.accessories_remaining ?? []),
-    ...(seen.accessories_absent ?? []),
-  ]
-    .map((ref) => Number(ref.split("/").at(-1)))
-    .filter((id) => !listed.includes(id));
-  if (known.length > 0) return known;
   const offline = (await client.listAccessories()).filter(
     ({ id, online }) => online !== true && !listed.includes(id),
   );
@@ -709,12 +702,14 @@ export async function observeWindowButtonEffect(client, change) {
       typeof childId === "string"
     ) {
       try {
-        const { children } = await client.nativeExtensionChildren(
+        // Asked by its id: a list that is not whole may leave it out.
+        const { child } = await client.nativeExtensionChild(
           client.selectedSerial(),
           change.extension_key,
+          childId,
           Date.now() + client.timeoutMs,
         );
-        childAbsent = !children.some((entry) => entry.id === childId);
+        childAbsent = child === null;
       } catch (error) {
         childError = readbackErrorSummary(error);
       }
@@ -725,14 +720,18 @@ export async function observeWindowButtonEffect(client, change) {
     const accessoryErrors = [];
     const homeRef = change.home_ref;
     const listed = change.device_remove_baseline?.linked_accessory_ids ?? [];
-    let found = [];
+    // Kept in the change: a card found once stays known until it is read gone,
+    // whatever a later read or search fails to show.
+    let found = change.found_card_ids ?? [];
     let searchError = null;
     const isSearched =
-      change.native_write_sent &&
+      windowAbsent !== false &&
       change.device_remove?.linked_accessories_unconfirmed === true;
     if (isSearched) {
       try {
-        found = await findUnlistedCards(client, change, listed);
+        const cards = await findUnlistedCards(client, change, listed);
+        found = [...new Set([...found, ...cards])];
+        if (found.length > 0) change.found_card_ids = found;
       } catch (error) {
         searchError = readbackErrorSummary(error);
       }
@@ -917,6 +916,75 @@ export async function observeWindowButtonEffect(client, change) {
   };
 }
 
+const LOOK_AGAIN = "get_native_change reads it again without pressing.";
+
+// The hub took the press; what was read after it may still say it did not
+// work ("failed"), or not say what happened ("uncertain"). null when the
+// press was not taken or nothing speaks against it.
+export function buttonShortfall(change) {
+  if (change.status !== "applied" || change.native_acknowledged !== true) {
+    return null;
+  }
+  const effect = change.observed_effect ?? {};
+  const failed = (message) => ({ status: "failed", message });
+  const unknown = {
+    status: "uncertain",
+    message: `SprutHub took the button press, but what came of it could not be read (readback_error). Do not call it done. ${LOOK_AGAIN}`,
+  };
+  const unread = change.readback_error !== undefined;
+  const reason = effect.window_error ? ` («${effect.window_error}»)` : "";
+  switch (change.button_kind) {
+    case "telegram_login":
+      if (effect.extension_state === "FAILED" || effect.window_error) {
+        return failed(
+          `The button was pressed, but Telegram is not logged in${reason}. It may still be connecting: ${LOOK_AGAIN} If it stays so, the bot token or the way to Telegram (proxy, BotApiUrl) is wrong: the owner checks the token in the SprutHub app, then press Login again with a new change.`,
+        );
+      }
+      return effect.extension_state === "LOADED" ||
+        effect.logout_visible === true
+        ? null
+        : unknown;
+    case "telegram_logout":
+      if (effect.login_visible === true) return null;
+      return effect.logout_visible === true
+        ? failed(
+            `The button was pressed, but Telegram is still logged in. ${LOOK_AGAIN}`,
+          )
+        : unknown;
+    case "zigbee_repair":
+      if (effect.child_online === false || effect.window_error) {
+        return failed(
+          `The button was pressed, but the device ${effect.child_online === false ? "is offline, so it was not re-paired" : "reports an error"}${reason}. Have the owner check its power and wake it if it runs on a battery. ${LOOK_AGAIN} When it is online, press Repair again with a new change.`,
+        );
+      }
+      return unread ? unknown : null;
+    case "xiaomi_join":
+      if (
+        effect.space_key === "main" ||
+        effect.created_accessories?.length > 0
+      ) {
+        return null;
+      }
+      return unread
+        ? unknown
+        : {
+            status: "uncertain",
+            message: `The button was pressed, but the device is not joined yet${effect.online === false ? ": it is offline. Have the owner check its power and network" : ""}. ${LOOK_AGAIN} If it stays so, press joinButton again with a new change.`,
+          };
+    case "physical_device_remove":
+      if (effect.window_absent === true || effect.child_absent === true) {
+        return null;
+      }
+      return unread
+        ? unknown
+        : failed(
+            `The button was pressed, but the device is still in its controller. ${LOOK_AGAIN}`,
+          );
+    default:
+      return unread ? unknown : null;
+  }
+}
+
 export function publicWindowButtonChange(change, { verification } = {}) {
   const effectiveVerification =
     verification !== undefined ? verification : change.last_verification;
@@ -924,9 +992,19 @@ export function publicWindowButtonChange(change, { verification } = {}) {
   const isZigbeeRepair = change.button_kind === "zigbee_repair";
   const isDeviceRemove = change.button_kind === "physical_device_remove";
   const isXiaomiJoin = change.button_kind === "xiaomi_join";
-  const isUncertain = change.status === "uncertain";
+  const shortfall = buttonShortfall(change);
+  const status = shortfall?.status ?? change.status;
   return {
-    status: change.status,
+    status,
+    ...(shortfall
+      ? {
+          message: shortfall.message,
+          next: {
+            tool: "get_native_change",
+            arguments: { change_ref: `spruthub-change://native/${change.id}` },
+          },
+        }
+      : {}),
     change_ref: `spruthub-change://native/${change.id}`,
     operation: WINDOW_BUTTON,
     reason: change.reason,
@@ -946,7 +1024,7 @@ export function publicWindowButtonChange(change, { verification } = {}) {
       : {}),
     native_write_sent: change.native_write_sent,
     native_acknowledged: change.native_acknowledged,
-    ...(isUncertain ? { hub_effect: "unknown" } : {}),
+    ...(status === "uncertain" ? { hub_effect: "unknown" } : {}),
     command_delivery: {
       ...structuredClone(change.button_delivery),
       native_acknowledged: change.native_acknowledged === true,
@@ -1006,6 +1084,16 @@ export function publicWindowButtonChange(change, { verification } = {}) {
 function remainingCardNext(change) {
   const effect = change.observed_effect;
   const cards = effect?.accessories_remaining ?? [];
+  const isPartial =
+    change.native_write_sent &&
+    change.last_verification?.result === "device_removal_partial";
+  if (isPartial && effect.child_absent === false) {
+    return {
+      message:
+        "The device is still in its controller (observed_effect.child_absent: false), though part of it is gone: it is not deleted, and its cards are not to be deleted yet. get_native_change reads it again.",
+      next: nativeChangeNext(`spruthub-change://native/${change.id}`),
+    };
+  }
   if (
     effect?.cards_known === false &&
     effect.window_absent !== false &&
@@ -1016,11 +1104,7 @@ function remainingCardNext(change) {
         "SprutHub did not say which card on the hub was this device's, and none was found: whether one stays is not known, so do not call the device deleted whole. get_native_change looks again.",
     };
   }
-  if (
-    !change.native_write_sent ||
-    change.last_verification?.result !== "device_removal_partial" ||
-    cards.length === 0
-  ) {
+  if (!isPartial || effect.child_absent !== true || cards.length === 0) {
     return {};
   }
   return {

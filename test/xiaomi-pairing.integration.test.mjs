@@ -1031,11 +1031,14 @@ test("Xiaomi joinButton honest readback covers prepared, pending/offline, lost r
     "unsent readback_error must NOT claim ACK or send",
   );
 
-  // 2. ACKed join on deferred/offline child still in discovery -> status=applied, xiaomi_join_pending!
+  // 2. The hub took the press, but the offline child is still in discovery: not a joined device.
   const appliedPending = await callOk(client, "apply_native_change", {
     change_ref: prepOffline.change_ref,
   });
-  assert.equal(appliedPending.status, "applied");
+  assert.equal(appliedPending.status, "uncertain");
+  assert.match(appliedPending.message, /not joined yet/);
+  assert.match(appliedPending.message, /offline/);
+  assert.equal(appliedPending.next.tool, "get_native_change");
   assert.equal(appliedPending.native_write_sent, true);
   assert.equal(appliedPending.native_acknowledged, true);
   assert.equal(appliedPending.observed_effect.space_key, "discovery");

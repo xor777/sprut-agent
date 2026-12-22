@@ -1694,3 +1694,44 @@ test("get_entity keeps requires_confirmation consistent on Telegram Logout with 
   assert.equal(driftConflict.native_write_sent, false);
   assert.deepEqual(hub.writes(), []);
 });
+
+test("a Telegram Login the hub took but Telegram refused is not a success, here or in history", async (t) => {
+  // The hub acknowledges the press and then fails to load the bot (a wrong
+  // token, no way to Telegram).
+  const { hub, client } = await setup(t, {
+    onRequest: ({ method }) => {
+      if (method !== "extension.get" || !hub.writes().length) return;
+      const extension = hub.state.extensions.find(
+        ({ extensionKey }) => extensionKey === TELEGRAM_EXTENSION_KEY,
+      );
+      const window = hub.state.windows[TELEGRAM_WINDOW];
+      extension.state = "FAILED";
+      window.label.error = "Ошибка загрузки";
+      for (const option of window.options) {
+        if (option.key === "Login") option.visible = true;
+        if (option.key === "Logout") option.visible = false;
+      }
+    },
+  });
+  const prepared = await callOk(client, "prepare_native_change", {
+    operation: "window_button",
+    target_ref: windowRef(TELEGRAM_WINDOW),
+    option_key: "Login",
+    reason: "Войти в Telegram-бота",
+  });
+  const pressed = await callOk(client, "apply_native_change", {
+    change_ref: prepared.change_ref,
+  });
+  assert.equal(pressed.status, "failed");
+  assert.equal(pressed.native_acknowledged, true);
+  assert.equal(pressed.observed_effect.extension_state, "FAILED");
+  assert.match(pressed.message, /not logged in/);
+  assert.match(pressed.message, /Ошибка загрузки/);
+  assert.match(pressed.message, /token/);
+  assert.equal(pressed.next.tool, "get_native_change");
+
+  const history = await callOk(client, "get_native_change", {
+    entity_ref: extensionRef(TELEGRAM_EXTENSION_KEY),
+  });
+  assert.equal(history.changes[0].recorded_status, "failed");
+});

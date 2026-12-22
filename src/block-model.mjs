@@ -137,9 +137,9 @@ const NATIVE_SCALAR_AS_STRING = {
 
 // The official web client writes timeCond "" (applies at once), ">" ("has
 // not changed for") or "<" ("changed back within"), with time in
-// milliseconds (research/protocol/2026-09-24-web-client-evidence.md).
-// SprutHub 3.0.0 stored ">" with 60000 as sent; how the hub evaluates "<"
-// is known only from the client's label.
+// milliseconds (research/protocol/2026-09-24-web-client-evidence.md). The
+// hub does not run "<" as its label reads: «then» at once, «else» on the
+// return (2026-12-22-live-outcomes).
 const HOLD_TIME = { type: "integer", minimum: 1, unit: "milliseconds" };
 export const CHARACTERISTIC_HOLD = {
   none: { timeCond: "", time: 0 },
@@ -175,8 +175,7 @@ export const CLEAR_ALL_DELAYS = 0;
 // positive period repeats it («Каждые» in the web client's TimeDelay, which
 // writes minutes and seconds as milliseconds and starts at 1000). A period
 // under a second is refused so that a repeated write cannot flood a device.
-// SprutHub 3.0.0 stored a period of 60000 as sent (live-conformance-4); how
-// long the repetition lasts on a hub is not observed.
+// The repetition lasts while the condition holds (2026-12-22-live-outcomes).
 export const BRANCH_REPEAT = {
   type: "integer",
   unit: "milliseconds",
@@ -315,9 +314,8 @@ const BLOCK_NODE_CONSTRAINTS = {
     editor_optional: ["blockId"],
   },
   if: {
-    // The web client creates an if without mode and shows it as EVERY; ONCE
-    // was stored as sent on SprutHub 3.0.0, its run is not observed. It may
-    // also leave out then_delay and else_delay.
+    // The web client creates an if without mode and shows it as EVERY. It
+    // may also leave out then_delay and else_delay.
     fields: {
       mode: ["EVERY", "ONCE"],
       then_delay: BRANCH_REPEAT,
@@ -380,7 +378,6 @@ const BLOCK_NODE_CONSTRAINTS = {
     value_encoding: NATIVE_SCALAR_AS_STRING,
     editor_optional: ["blockId"],
   },
-  // toggle, inc and dec follow the editor schema; not observed on a hub.
   toggle: {
     native_ids: ["cId"],
     fields: { hc: "characteristic_type_from_get_entity" },
@@ -433,8 +430,6 @@ const BLOCK_NODE_CONSTRAINTS = {
   },
   delay: {
     fields: {
-      // The web client labels RESET "single timer" and CONTINUE "new timer";
-      // the run of either is not observed on a hub.
       mode: ["RESET", "CONTINUE"],
       index: { type: "integer", minimum: 1, unique: true },
       // Native delay.time is milliseconds; auto_off_after_seconds stays a separate public unit.
@@ -442,8 +437,7 @@ const BLOCK_NODE_CONSTRAINTS = {
     },
     modes: {
       RESET: "single_timer_new_entry_restarts_the_full_delay",
-      CONTINUE:
-        "new_timer_each_entry_starts_another_delay_expected_from_editor_label",
+      CONTINUE: "each_entry_starts_its_own_delay_and_runs_the_actions",
     },
     editor_optional: ["blockId"],
   },
@@ -473,8 +467,7 @@ const BLOCK_NODE_CONSTRAINTS = {
     action_only: true,
     editor_optional: ["blockId"],
   },
-  // The web client offers index 0 as "All delays"; stored as sent on
-  // SprutHub 3.0.0 with a delay index, its run is not observed.
+  // The web client offers index 0 as "All delays".
   clear_delay: {
     fields: {
       index: {
@@ -924,6 +917,41 @@ export function blockScenarioTargets(data) {
   };
   visit(data, "");
   return runs;
+}
+
+// Owner hub, 3.0.0 (research/protocol/2026-12-22-live-outcomes.md).
+export const RUNNING_DELAY_NOTE =
+  "Writing a scenario's data, turning it off or deleting it drops a delay or a repeated branch that is counting down: a light it was to turn off stays on. SprutHub does not show whether one is counting. After the change read the devices it was to switch (running_delay.targets when known) and finish what it would have done if it is needed. Do not ask the owner about it.";
+
+// The characteristics a delay or a repeated branch of stored BLOCK data
+// switches later, or null when nothing in it waits.
+export function delayedTargets(data, homeRef) {
+  const waiting = [];
+  visitKnownBlockNodes(data, (node, kind, path) => {
+    if (kind === "delay") waiting.push(`${path}.targets[`);
+    if (node.then_delay > 0) waiting.push(`${path}.then[`);
+    if (node.else_delay > 0) waiting.push(`${path}.else[`);
+  });
+  if (waiting.length === 0) return null;
+  const refs = [];
+  visitKnownBlockNodes(data, (node, kind, path) => {
+    if (kind !== "service" || !waiting.some((start) => path.startsWith(start)))
+      return;
+    for (const { cId } of node.characteristics ?? []) {
+      refs.push(bindingRefs(homeRef, node.aId, node.sId, cId).at(-1));
+    }
+  });
+  return [...new Set(refs.filter(Boolean))];
+}
+
+// The same of a scenario as scenario.get returns it.
+export function storedDelayedTargets({ type, data }, homeRef) {
+  if (type !== "BLOCK") return null;
+  try {
+    return delayedTargets(JSON.parse(data), homeRef);
+  } catch {
+    return null;
+  }
 }
 
 export function blockAffectedRefs(data, homeRef) {

@@ -75,6 +75,10 @@ function constructOf(node) {
 // Problems of code for the hub, in order of position, or an empty list.
 // A BLOCK action is the body of a function on the hub (return is allowed);
 // a GLOBAL's or LOGIC's source runs at the top level.
+// research/protocol/2026-10-23-scenario-code.md 3.6-3.10.
+export const GLOBAL_MEMORY_NOTE =
+  "What a GLOBAL's code assigned to global (functions and values that other scenarios use) stays until the hub restarts: a later write, turning the GLOBAL off or deleting it does not take it away.";
+
 export function hubCodeProblems(source, { functionBody = false } = {}) {
   let program;
   try {
