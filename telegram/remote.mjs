@@ -315,9 +315,10 @@ export class Remotes {
     );
     if (!control) return undefined;
     const value = control[2];
+    // Pressing again after a lost command is the owner asking for it again.
     const { results } = await call("send_device_commands", {
       home_ref,
-      commands: [{ target_ref: ref, value }],
+      commands: [{ target_ref: ref, value, resend_unconfirmed: true }],
       reason,
     });
     const { status, sent_as } = results?.[0] ?? {};
