@@ -225,6 +225,12 @@ import {
   writeOutcomeUnknown,
 } from "./native-values.mjs";
 import {
+  ownerQuestion,
+  unconfirmedResult,
+  withApplyAsking,
+  withPrepareAsking,
+} from "./owner-confirmation.mjs";
+import {
   assertNoNewTransientUnread,
   auditPhysicalDeviceRemove,
   physicalDeviceRemoveDrifted,
@@ -397,9 +403,14 @@ function recreationSent(change) {
 
 export class AutomationService {
   #writeSequence = Promise.resolve();
+  // When the owner said yes, by change id, for this process.
+  #ownerConfirmed = new Map();
 
-  constructor({ client, stateDirectory, hubUrl, hubSerial }) {
+  // askOwner(question, { signal }) resolves to the owner's answer (accept,
+  // decline or cancel); without it nothing is asked.
+  constructor({ client, stateDirectory, hubUrl, hubSerial, askOwner = null }) {
     this.client = client;
+    this.askOwner = askOwner;
     this.hubSerial = hubSerial;
     this.store = new AutomationStore({
       directory: stateDirectory,
@@ -646,6 +657,12 @@ export class AutomationService {
       throw await attachInlineContract(error, input, (request) =>
         this.getNativeChangeContract(request),
       );
+    }
+    if (this.askOwner && result.status === "prepared") {
+      const change = await this.#requireNativeChange(
+        parseNativeChangeRef(result.change_ref),
+      );
+      if (ownerQuestion(change)) result = withApplyAsking(result);
     }
     // A prepared change the request asks for is applied without asking the
     // owner again; one the owner must hear of first (tell_owner) is not.
@@ -2714,10 +2731,18 @@ export class AutomationService {
     return entries;
   }
 
-  async applyNativeChange(changeReference) {
+  async applyNativeChange(changeReference, { signal } = {}) {
     const id = parseNativeChangeRef(changeReference);
-    return this.#exclusiveChangeWrite(id, "apply", async () => {
+    if (this.askOwner) {
+      const unconfirmed = await this.#askOwnerFirst(id, signal);
+      if (unconfirmed) return unconfirmed;
+    }
+    const result = await this.#exclusiveChangeWrite(id, "apply", async () => {
       const change = await this.#requireNativeChange(id);
+      if (this.#ownerConfirmed.has(id) && !change.owner_confirmed_at) {
+        change.owner_confirmed_at = this.#ownerConfirmed.get(id);
+        await this.store.save(change);
+      }
       return withOverwriteNote(
         change,
         await this.#ownUpToSentSteps(change, "apply", () =>
@@ -2725,6 +2750,24 @@ export class AutomationService {
         ),
       );
     });
+    return this.askOwner ? withPrepareAsking(result) : result;
+  }
+
+  // Asked before the write lock is taken: it holds the journal of every
+  // dialog, and the owner may take minutes. The apply after it reads the
+  // change and the home again. The yes is kept here until the journal has it,
+  // so a journal busy or unavailable then does not cost a second question.
+  async #askOwnerFirst(id, signal) {
+    if (this.#ownerConfirmed.has(id)) return null;
+    const change = await this.#requireNativeChange(id);
+    const question = ownerQuestion(change);
+    if (question === null) return null;
+    const action = await this.askOwner(question, { signal });
+    if (action !== "accept") {
+      return unconfirmedResult(publicStoredNativeChange(change), action);
+    }
+    this.#ownerConfirmed.set(id, new Date().toISOString());
+    return null;
   }
 
   // The one place a change of several steps says it stopped part way, whatever
@@ -3560,7 +3603,8 @@ export class AutomationService {
     const id = parseNativeChangeRef(changeReference);
     return this.#exclusiveWrite(async () => {
       const change = await this.#requireNativeChange(id);
-      return withOverwriteNote(change, await this.#getNative(change));
+      const result = withOverwriteNote(change, await this.#getNative(change));
+      return this.askOwner ? withPrepareAsking(result) : result;
     });
   }
 

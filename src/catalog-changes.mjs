@@ -644,6 +644,13 @@ async function prepareCatalogTemplateDelete(ctx, input) {
     baseline_snapshot: catalogSnapshot(live),
     device_count: devCount,
     linked_accessory_count: accCount,
+    linked_names: [
+      ...new Set(
+        [...(live.devices ?? []), ...(live.accessories ?? [])]
+          .map((entry) => entry?.name)
+          .filter((name) => typeof name === "string" && name.trim() !== ""),
+      ),
+    ],
     requires_confirmation: linked,
     native_write_sent: false,
     native_acknowledged: false,
