@@ -9,13 +9,13 @@ import {
   visitKnownBlockNodes,
   withHiddenHttpUrls,
 } from "./block-model.mjs";
+import { summaryRestoreSupported } from "./change-history.mjs";
+import { changeName } from "./change-restore.mjs";
 import {
   applicationTime,
   changeAppliedAt,
   compareApplication,
-  summaryRestoreSupported,
-} from "./change-history.mjs";
-import { changeName } from "./change-restore.mjs";
+} from "./change-write.mjs";
 import { isHidden, isPlainObject } from "./home-configuration-point.mjs";
 import { hubCodeProblems } from "./hub-code.mjs";
 import {

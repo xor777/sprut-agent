@@ -49,7 +49,6 @@ import {
 } from "./change-contracts.mjs";
 import {
   changeSummary,
-  compareApplication,
   compareChangeSummaries,
   encodeHistoryCursor,
   historyFiltersEcho,
@@ -106,7 +105,7 @@ import {
   restoreIntentTime,
   restoreItem,
 } from "./change-restore.mjs";
-import { isPendingApplyIntent } from "./change-write.mjs";
+import { compareApplication, isPendingApplyIntent } from "./change-write.mjs";
 import {
   applyDashboardChange,
   dashboardContract,

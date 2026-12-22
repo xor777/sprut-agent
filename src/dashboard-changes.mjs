@@ -3707,7 +3707,6 @@ async function returnShortcut(ctx, change, shortcut) {
   let lostReply = null;
   try {
     await ctx.client.updateDashboardWidget(dashboardId, id, {
-      name: live.name,
       kindKey: "shortcut",
       payload,
     });
@@ -5153,7 +5152,7 @@ function notBackMessage(change) {
     change.skipped_widgets?.length > 0 &&
       "Not everything came back: what the widgets in skipped_widgets show or lead to was not on the hub. Tell the owner; once it is there, add them with dashboard_widget_create.",
     skippedShortcuts(change).length > 0 &&
-      "The dashboard is back, but the shortcuts to it in skipped_shortcuts, on other dashboards, are not: each was changed (changed_since) or removed (widget_missing) after the deletion, or the hub refused it (hub_refused). Nothing of the owner's was written over. Tell the owner which; add one with dashboard_widget_update if they want it.",
+      "The dashboard is back, but the shortcuts to it in skipped_shortcuts, on other dashboards, are not: each was changed (changed_since) or removed (widget_missing) after the deletion, or the hub refused it (hub_refused). Nothing of the owner's was written over. Tell the owner which; if they want it, lead one that is there to the dashboard with dashboard_widget_update, and make a removed one anew with dashboard_widget_create.",
     change.kind === DASHBOARD_DELETE &&
       change.removed_shortcuts === undefined &&
       "Shortcuts to this dashboard on other dashboards, if there were any, are not back: this deletion was saved before they were remembered. Tell the owner.",
