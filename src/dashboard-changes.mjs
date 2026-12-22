@@ -2861,6 +2861,7 @@ async function getDashboardDelete(ctx, change) {
         verification: freshVerification("partial_recreation_observed"),
       });
     }
+    await forgetReturnedShortcuts(ctx, change);
     return publicDashboardChange(change, {
       verification: freshVerification("recreated_dashboard_observed"),
     });
@@ -3829,7 +3830,7 @@ async function returnShortcut(ctx, change, shortcut) {
         target === change.recreated_dashboard_id || now.includes(target),
     );
     if (isSameShortcut(seen[0], shortcut, wanted)) return {};
-    return seen.some((widget) => isSameShortcut(widget, shortcut, left))
+    return isSameShortcut(seen.at(-1), shortcut, left)
       ? { live, wanted }
       : { reason: "changed_since" };
   };
@@ -3863,6 +3864,29 @@ async function returnShortcut(ctx, change, shortcut) {
     ...RECREATED_PARTS.incomplete,
     conflict_reason: RECREATED_PARTS.unknownReason,
   });
+}
+
+// A shortcut named as not back may be since: with the undo of a later change,
+// or by hand. It is not named any longer; nothing is sent.
+async function forgetReturnedShortcuts(ctx, change) {
+  if (skippedShortcuts(change).length === 0) return;
+  const deletions = undoneDeletions(await ctx.store.list()).filter(
+    ({ home_ref: homeRef }) => homeRef === change.home_ref,
+  );
+  const id = recreatedDashboards(deletions)[change.dashboard_id];
+  change.removed_shortcuts = removedShortcuts(change, deletions);
+  let changed = false;
+  for (const shortcut of change.removed_shortcuts) {
+    if (shortcut.reason === undefined) continue;
+    const live = await ctx.client
+      .getDashboardWidget(shortcut.dashboard_id, shortcut.id)
+      .catch(() => null);
+    if (live?.type === "shortcut" && shortcutIds(live).includes(id)) {
+      shortcut.reason = undefined;
+      changed = true;
+    }
+  }
+  if (changed) await ctx.store.save(change);
 }
 
 // A deletion saved before it remembered the shortcuts cannot put them back, nor
@@ -4017,9 +4041,10 @@ function withNewIds(value, ids, listed) {
     return value.map((entry) => withNewIds(entry, ids, listed));
   }
   if (!isRecord(value)) return value;
+  const own = isRecord(value.payload) ? "widget" : listed;
   return Object.fromEntries(
     Object.entries(value).map(([field, held]) => {
-      const type = field === "id" ? listed : ID_FIELDS[field];
+      const type = field === "id" ? own : ID_FIELDS[field];
       if (type) return [field, ids[type].get(held) ?? held];
       if (["payload", "removed_shortcuts"].includes(field))
         return [field, held];
@@ -4107,7 +4132,10 @@ async function findLaterAppliedDashboardLayoutChange(ctx, change) {
 }
 
 export async function restoreDashboardChange(ctx, change) {
-  if (change.status === "restored") return ctx.publicStored(change);
+  if (change.status === "restored") {
+    await forgetReturnedShortcuts(ctx, change);
+    return ctx.publicStored(change);
+  }
   const unfinished = await followStored(ctx, change);
   // Single shared pre-write gate across all 10 dashboard operations:
   // prepared, hub-refused not_applied, or pre-write conflict (native_write_sent=false)
