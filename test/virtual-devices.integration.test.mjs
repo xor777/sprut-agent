@@ -1160,3 +1160,53 @@ test("undo of a virtual Lightbulb ignores hub-auto-attached default LightbulbCon
   assert.equal(blockedTransient.status, "conflict");
   assert.equal(blockedTransient.conflict_reason, "virtual_device_in_use");
 });
+
+test("a deletion the hub refused stays not applied, and a device the owner then deletes is not brought back", async (t) => {
+  const { hub, client, before } = await setup(t);
+  const { change_ref } = await call(client, "prepare_native_change", {
+    operation: "virtual_device_delete",
+    target_ref: accessoryRef(GUEST_MODE),
+    reason: "Удалить режим гостей",
+  });
+  hub.refuseNext("accessory.delete", { code: -32001, message: "busy" });
+  const refusal = await client.callTool({
+    name: "apply_native_change",
+    arguments: { change_ref },
+  });
+  assert.equal(refusal.isError, true);
+  assert.equal(refusal.structuredContent.hub_effect, "not_applied");
+  const seen = await call(client, "get_native_change", { change_ref });
+  assert.equal(seen.status, "not_applied");
+
+  hub.state.accessories.splice(
+    hub.state.accessories.findIndex(({ id }) => id === GUEST_MODE),
+    1,
+  );
+  const applied = await call(client, "apply_native_change", { change_ref });
+  assert.equal(applied.status, "conflict");
+  assert.equal(applied.conflict_reason, "virtual_device_missing");
+  const undone = await call(client, "restore_native_change", { change_ref });
+  assert.equal(undone.status, "not_owned");
+  assert.deepEqual(created(hub, before), []);
+});
+
+test("a deletion the hub refused is applied by the same call repeated", async (t) => {
+  const { hub, client } = await setup(t);
+  const { change_ref } = await call(client, "prepare_native_change", {
+    operation: "virtual_device_delete",
+    target_ref: accessoryRef(GUEST_MODE),
+    reason: "Удалить режим гостей",
+  });
+  hub.refuseNext("accessory.delete", { code: -32001, message: "busy" });
+  await client.callTool({
+    name: "apply_native_change",
+    arguments: { change_ref },
+  });
+  await call(client, "get_native_change", { change_ref });
+  const applied = await call(client, "apply_native_change", { change_ref });
+  assert.equal(applied.status, "applied");
+  assert.equal(
+    hub.state.accessories.some(({ id }) => id === GUEST_MODE),
+    false,
+  );
+});

@@ -492,3 +492,49 @@ test("a lost create reply on undo is found by the scenario's fields", async (t) 
     1,
   );
 });
+
+// The owner agreed to the deletion of a scenario nothing depends on, or to
+// losing what was named; what appeared since is theirs to hear of first.
+test("what came to depend on a scenario after prepare stops its deletion and is named", async (t) => {
+  const { hub, client } = await setup(t);
+  const runs = async (index) => {
+    const runner = scenarioOf(hub, RUNNER);
+    const data = JSON.parse(runner.data);
+    data.targets[0].then.unshift({ type: "scenario", index, mode: "FIRE" });
+    runner.data = JSON.stringify(data);
+  };
+
+  const studyOff = await prepareDelete(client, STUDY_OFF);
+  assert.equal(studyOff.tell_owner, undefined);
+  await runs(STUDY_OFF);
+  const kept = await call(client, "apply_native_change", {
+    change_ref: studyOff.change_ref,
+  });
+  assert.equal(kept.status, "conflict");
+  assert.equal(kept.conflict_reason, "dependencies_changed");
+  assert.deepEqual(
+    kept.dependencies.scenario_targets.map(({ name }) => name),
+    ["Кнопка: ночь"],
+  );
+
+  const leak = await prepareDelete(client, LEAK);
+  const [assignment] = hub.state.logics.filter(({ type }) => type === LEAK);
+  hub.state.logics.push({ ...assignment, aId: 33, sId: 13 });
+  const assigned = await call(client, "apply_native_change", {
+    change_ref: leak.change_ref,
+  });
+  assert.equal(assigned.status, "conflict");
+  assert.equal(assigned.conflict_reason, "dependencies_changed");
+  assert.equal(assigned.dependencies.logic_assignments.length, 2);
+  assert.deepEqual(writes(hub), []);
+
+  // What the owner was told of may move or go; that is no news.
+  const night = await prepareDelete(client, NIGHT);
+  assert.equal(typeof night.tell_owner, "string");
+  await runs(STUDY_OFF);
+  const deleted = await call(client, "apply_native_change", {
+    change_ref: night.change_ref,
+  });
+  assert.equal(deleted.status, "applied", JSON.stringify(deleted));
+  assert.equal(scenarioOf(hub, NIGHT), undefined);
+});

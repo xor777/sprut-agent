@@ -4856,3 +4856,59 @@ test("an edit of a widget put back is still not undone over what the owner chang
   assert.equal(kept.conflict_reason, "widget_changed_since");
   assert.equal(widget.name, "Моё имя");
 });
+
+test("a widget moved by hand after prepare is not deleted from its new column, and one moved within its column comes back where it was", async (t) => {
+  const { hub, client } = await setup(t);
+  const refs = await filledDashboard(client);
+  const prepareDeletion = async (operation, target_ref) =>
+    (
+      await call(client, "prepare_native_change", {
+        operation,
+        target_ref,
+        reason: "Убрать виджет",
+      })
+    ).change_ref;
+  const widgetNamed = (name) =>
+    hub.state.dashboards[0].columns
+      .flatMap(({ widgets }) => widgets)
+      .find((widget) => widget.name === name);
+
+  const clock = await prepareDeletion("dashboard_widget_delete", refs.clock);
+  const [{ id: dashboardId, columns }] = hub.state.dashboards;
+  hub.request({
+    dashboardWidget: {
+      orders: {
+        orders: [
+          {
+            dashboardId,
+            columnId: columns.find(({ name }) => name === "Позже").id,
+            id: widgetNamed("Часы").id,
+            order: 5,
+          },
+        ],
+      },
+    },
+  });
+  const shown = shownDashboards(hub);
+  const kept = await call(client, "apply_native_change", { change_ref: clock });
+  assert.equal(kept.status, "conflict");
+  assert.equal(kept.conflict_reason, "widget_changed_since");
+  assert.deepEqual(shownDashboards(hub), shown);
+  assert.equal(sentCount(hub, "dashboardWidget.delete"), 0);
+
+  // «Плитка» goes to the other side of «Часы» after each prepare.
+  for (const [operation, target_ref, order] of [
+    ["dashboard_widget_delete", refs.tile, 9],
+    ["dashboard_column_delete", refs.later, 1],
+    ["dashboard_delete", refs.ref, 9],
+  ]) {
+    const change_ref = await prepareDeletion(operation, target_ref);
+    widgetNamed("Плитка").order = order;
+    const now = shownDashboards(hub);
+    const applied = await call(client, "apply_native_change", { change_ref });
+    assert.equal(applied.status, "applied", operation);
+    const undone = await call(client, "restore_native_change", { change_ref });
+    assert.equal(undone.status, "restored", operation);
+    assert.deepEqual(shownDashboards(hub), now, operation);
+  }
+});
