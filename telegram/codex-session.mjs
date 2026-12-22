@@ -19,6 +19,7 @@ import {
   redactTelegramSecrets,
 } from "./config.mjs";
 import { TELEGRAM_DEVELOPER_INSTRUCTIONS } from "./persona.mjs";
+import { REMOTE_TOOL } from "./remote.mjs";
 
 const DEFAULT_REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -39,6 +40,9 @@ const TELEGRAM_APPROVAL_POLICY = Object.freeze({
     skill_approval: false,
   }),
 });
+// The bot's own tools for the model. Codex gives them to a thread only when it
+// starts: one begun before them is not resumed, but replaced once.
+const DYNAMIC_TOOLS = [REMOTE_TOOL];
 const V2_APPROVAL_METHODS = new Set([
   "item/commandExecution/requestApproval",
   "item/fileChange/requestApproval",
@@ -346,6 +350,7 @@ class CodexAppServerClient {
     interruptGraceMs = 2000,
     onProgress = null,
     onQuestion = null,
+    onTool = null,
   }) {
     let resolveCompletion;
     let rejectCompletion;
@@ -366,6 +371,7 @@ class CodexAppServerClient {
       settled: false,
       onProgress: typeof onProgress === "function" ? onProgress : null,
       onQuestion: typeof onQuestion === "function" ? onQuestion : null,
+      onTool,
       clock: new TurnClock(),
       // Aborted with the turn: a question outlives neither it nor Codex.
       ended: new AbortController(),
@@ -570,6 +576,8 @@ class CodexAppServerClient {
             ? { action: "accept", content: {}, _meta: { persist: "session" } }
             : { action: "decline" },
         });
+      } else if (msg.method === "item/tool/call") {
+        this.#runOwnTool(msg);
       } else if (V2_APPROVAL_METHODS.has(msg.method)) {
         this.#write({
           jsonrpc: "2.0",
@@ -622,6 +630,30 @@ class CodexAppServerClient {
         jsonrpc: "2.0",
         id,
         result: action === "accept" ? { action, content: {} } : { action },
+      });
+    } catch {
+      // Codex is gone, and the turn with it.
+    }
+  }
+
+  // The model calls a tool of the bot (DYNAMIC_TOOLS).
+  async #runOwnTool({ id, params }) {
+    let answer = { success: false, text: "Такого инструмента здесь нет." };
+    try {
+      const { onTool } = this.#activeTurns.get(params.threadId) ?? {};
+      if (onTool && DYNAMIC_TOOLS.some(({ name }) => name === params.tool)) {
+        answer = await onTool(params.arguments);
+      }
+    } catch (error) {
+      this.#logger(`[telegram] ${params.tool} failed: ${error?.message}`);
+      answer = { success: false, text: `Не получилось: ${error?.message}` };
+    }
+    const contentItems = [{ type: "inputText", text: answer.text }];
+    try {
+      this.#write({
+        jsonrpc: "2.0",
+        id,
+        result: { success: answer.success, contentItems },
       });
     } catch {
       // Codex is gone, and the turn with it.
@@ -755,6 +787,8 @@ export class CodexSessionManager {
   #packageVersion;
   #interruptGraceMs;
   #sessions = new Map();
+  // Threads being started or resumed, by chat.
+  #openingThreads = new Map();
   #chatQueues = new Map();
   #saveQueue = Promise.resolve();
   #client = null;
@@ -879,6 +913,7 @@ export class CodexSessionManager {
           ) {
             this.#sessions.set(chatId, {
               threadId: entry.threadId,
+              hasTools: entry.hasTools === true,
               updatedAt:
                 typeof entry.updatedAt === "string"
                   ? entry.updatedAt
@@ -902,6 +937,7 @@ export class CodexSessionManager {
         for (const [chatId, entry] of this.#sessions) {
           chats[chatId] = {
             threadId: entry.threadId,
+            hasTools: entry.hasTools,
             updatedAt: entry.updatedAt,
           };
         }
@@ -985,9 +1021,26 @@ export class CodexSessionManager {
     };
   }
 
-  async #ensureThread(client, chatKey) {
+  // A message and a press on a remote may need the thread at the same time.
+  #ensureThread(client, chatKey) {
+    const opening = this.#openingThreads.get(chatKey);
+    if (opening) return opening;
+    const run = this.#openThread(client, chatKey).finally(() =>
+      this.#openingThreads.delete(chatKey),
+    );
+    this.#openingThreads.set(chatKey, run);
+    return run;
+  }
+
+  #rememberThread(chatKey, threadId) {
+    const updatedAt = new Date().toISOString();
+    this.#sessions.set(chatKey, { threadId, hasTools: true, updatedAt });
+    return this.#saveSessions();
+  }
+
+  async #openThread(client, chatKey) {
     const existing = this.#sessions.get(chatKey);
-    if (existing?.threadId) {
+    if (existing?.hasTools) {
       if (client.loadedThreads.has(existing.threadId)) {
         return existing.threadId;
       }
@@ -998,11 +1051,7 @@ export class CodexSessionManager {
         });
         const resolvedId = result?.thread?.id || existing.threadId;
         client.loadedThreads.add(resolvedId);
-        this.#sessions.set(chatKey, {
-          threadId: resolvedId,
-          updatedAt: new Date().toISOString(),
-        });
-        await this.#saveSessions();
+        await this.#rememberThread(chatKey, resolvedId);
         return resolvedId;
       } catch (error) {
         if (!(error instanceof CodexRpcError)) {
@@ -1014,17 +1063,16 @@ export class CodexSessionManager {
       }
     }
 
-    const result = await client.request("thread/start", this.#threadParams());
+    const result = await client.request("thread/start", {
+      ...this.#threadParams(),
+      dynamicTools: DYNAMIC_TOOLS,
+    });
     const threadId = result?.thread?.id ?? result?.threadId ?? result?.id;
     if (typeof threadId !== "string" || threadId.length === 0) {
       throw new CodexTurnError("codex thread/start did not return a thread id");
     }
     client.loadedThreads.add(threadId);
-    this.#sessions.set(chatKey, {
-      threadId,
-      updatedAt: new Date().toISOString(),
-    });
-    await this.#saveSessions();
+    await this.#rememberThread(chatKey, threadId);
     return threadId;
   }
 
@@ -1042,24 +1090,42 @@ export class CodexSessionManager {
     return run;
   }
 
+  // The app-server and the chat's thread loaded in it.
+  async #ready(chatKey) {
+    const client = await this.#ensureClient();
+    try {
+      return { client, threadId: await this.#ensureThread(client, chatKey) };
+    } catch (error) {
+      if (!(error instanceof CodexTransportError) || this.#closed) {
+        throw error;
+      }
+      // App-server died while idle right before thread setup; respawn once.
+      const next = await this.#ensureClient();
+      return {
+        client: next,
+        threadId: await this.#ensureThread(next, chatKey),
+      };
+    }
+  }
+
+  // Runs a sprut-agent tool without the model and beside its turns; resolves
+  // to the tool's answer, a refusal as { error }.
+  async callTool(chatId, tool, args) {
+    const { client, threadId } = await this.#ready(String(chatId));
+    const { structuredContent, content } = await client.request(
+      "mcpServer/tool/call",
+      { threadId, server: SPRUT_AGENT_MCP_SERVER, tool, arguments: args },
+    );
+    return structuredContent ?? JSON.parse(content[0].text);
+  }
+
   // onQuestion(message, { signal }) puts a question of sprut-agent to the owner
-  // and resolves to accept, decline or cancel.
-  sendTurn(chatId, input, { onProgress, onQuestion } = {}) {
+  // and resolves to accept, decline or cancel; onTool(args) runs show_remote
+  // and resolves to { success, text }.
+  sendTurn(chatId, input, { onProgress, onQuestion, onTool } = {}) {
     const chatKey = String(chatId);
     return this.#enqueueChat(chatKey, async () => {
-      let client = await this.#ensureClient();
-      let threadId;
-      try {
-        threadId = await this.#ensureThread(client, chatKey);
-      } catch (error) {
-        if (!(error instanceof CodexTransportError) || this.#closed) {
-          throw error;
-        }
-        // App-server died while idle right before thread setup; respawn once.
-        client = await this.#ensureClient();
-        threadId = await this.#ensureThread(client, chatKey);
-      }
-
+      const { client, threadId } = await this.#ready(chatKey);
       const reply = await client.runTurn({
         threadId,
         model: this.#config.codexModel,
@@ -1070,13 +1136,9 @@ export class CodexSessionManager {
         interruptGraceMs: this.#interruptGraceMs,
         onProgress,
         onQuestion,
+        onTool,
       });
-
-      this.#sessions.set(chatKey, {
-        threadId,
-        updatedAt: new Date().toISOString(),
-      });
-      await this.#saveSessions();
+      await this.#rememberThread(chatKey, threadId);
       return reply;
     });
   }

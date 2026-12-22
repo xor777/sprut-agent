@@ -14,6 +14,7 @@ import {
   redactTelegramSecrets,
   saveAllowedUserIds,
 } from "./config.mjs";
+import { Remotes } from "./remote.mjs";
 import {
   MAX_TELEGRAM_PHOTO_BYTES,
   TelegramApi,
@@ -196,6 +197,7 @@ export class TelegramBotRunner {
   #config;
   #api;
   #sessions;
+  #remotes;
   #allowedUserIds;
   #logger;
   #pollTimeoutSec;
@@ -273,6 +275,14 @@ export class TelegramBotRunner {
     this.#startedAt = this.#now();
     this.#abortController = new AbortController();
 
+    this.#remotes = new Remotes({
+      file: path.join(this.#config.stateDir, "remotes.json"),
+      api: this.#api,
+      callTool: (...call) => this.#sessions.callTool(...call),
+      logger: this.#logger,
+      signal: this.#abortController.signal,
+    });
+    await this.#remotes.load();
     await this.#sessions.prepareEnvironment();
     const savedLastUpdateId = await loadSavedOffset(this.#offsetFile);
     if (savedLastUpdateId !== null) {
@@ -480,6 +490,11 @@ export class TelegramBotRunner {
 
   async #handleButton(query) {
     const isOwner = this.#allowedUserIds.has(query.from?.id);
+    if (isOwner && query.data?.startsWith("r:")) {
+      const chat = query.message?.chat;
+      await this.#remotes.press(query, chat?.type === "private" && chat.id);
+      return;
+    }
     const [id, answer] = String(query.data ?? "").split(":");
     const question = this.#questions.get(id);
     const isLive =
@@ -610,6 +625,7 @@ export class TelegramBotRunner {
           }
           return action;
         },
+        onTool: (args) => this.#remotes.show(chatId, args),
       });
       stopTyping();
       await progress.finish();

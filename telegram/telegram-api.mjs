@@ -379,6 +379,32 @@ export class TelegramApi {
     }
   }
 
+  // https://core.telegram.org/bots/api/rich-messages.md; names are data, so
+  // nothing in them becomes a link.
+  sendRichMessage(chatId, html, options = {}) {
+    return this.call(
+      "sendRichMessage",
+      {
+        chat_id: chatId,
+        rich_message: { html: this.#scrub(html), skip_entity_detection: true },
+      },
+      options,
+    );
+  }
+
+  async editRichMessage(chatId, messageId, html, options = {}) {
+    const params = {
+      chat_id: chatId,
+      message_id: messageId,
+      rich_message: { html: this.#scrub(html), skip_entity_detection: true },
+    };
+    try {
+      await this.call("editMessageText", params, options);
+    } catch (error) {
+      if (!TELEGRAM_NOT_MODIFIED_ERROR_RE.test(error?.message)) throw error;
+    }
+  }
+
   deleteMessage(chatId, messageId, options = {}) {
     return this.call(
       "deleteMessage",
