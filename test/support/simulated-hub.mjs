@@ -3020,12 +3020,12 @@ const HANDLERS = {
       input?.dashboardId,
       input?.id,
     );
-    if (Object.hasOwn(input ?? {}, "name")) {
-      if (typeof input.name !== "string") {
-        throw invalidParams("Dashboard widget name must be a string");
-      }
-      widget.name = storedDashboardName(input.name);
+    // The hub clears a name that is not sent (live hub, 2026-12-22).
+    const { name = "" } = input;
+    if (typeof name !== "string") {
+      throw invalidParams("Dashboard widget name must be a string");
     }
+    widget.name = storedDashboardName(name);
     const kindKey = extractWidgetKindKey(input);
     if (kindKey) {
       for (const candidate of DASHBOARD_WIDGET_KINDS) delete widget[candidate];
