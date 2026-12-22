@@ -1582,18 +1582,12 @@ test("a repeated group command reports a member that did not receive the native 
     appliedCommand.structuredContent.conflict_reason,
     "group_members_not_converged",
   );
-  assert.equal(
-    appliedCommand.structuredContent.group_delivery_confirmed,
-    false,
-  );
+  assert.equal(appliedCommand.structuredContent.lamp_group.confirmed, 1);
   assert.deepEqual(
-    appliedCommand.structuredContent.group_member_observations.map(
-      ({ member_ref, value }) => ({ member_ref, value: value.value }),
+    appliedCommand.structuredContent.lamp_group.unconfirmed.map(
+      ({ target_ref, observed_value }) => [target_ref, observed_value],
     ),
-    [
-      { member_ref: memberServiceRefs[0], value: 10 },
-      { member_ref: memberServiceRefs[1], value: 70 },
-    ],
+    [[`${memberServiceRefs[1]}/characteristic/21`, 70]],
   );
 
   const preparedDifferentCommand = await client.callTool({
@@ -1612,10 +1606,10 @@ test("a repeated group command reports a member that did not receive the native 
     },
   });
   assert.equal(appliedDifferentCommand.structuredContent.status, "applied");
-  assert.equal(
-    appliedDifferentCommand.structuredContent.group_delivery_confirmed,
-    true,
-  );
+  assert.deepEqual(appliedDifferentCommand.structuredContent.lamp_group, {
+    lamps: 2,
+    confirmed: 2,
+  });
   assert.deepEqual(
     [
       findCharacteristic(hub.state, { aId: 34, sId: 13, cId: 16 }),
@@ -2078,13 +2072,10 @@ test("omitted characteristic_types auto-infers all 5 Lightbulb controls and sele
   });
   assert.equal(hueApplied.isError, undefined, hueApplied.content[0]?.text);
   assert.equal(hueApplied.structuredContent.status, "applied");
-  assert.equal(hueApplied.structuredContent.group_delivery_confirmed, true);
-  assert.deepEqual(
-    hueApplied.structuredContent.group_member_observations.map(
-      ({ member_ref, value }) => ({ member_ref, value: value.value }),
-    ),
-    [{ member_ref: memberServiceRefs[0], value: 240 }],
-  );
+  assert.deepEqual(hueApplied.structuredContent.lamp_group, {
+    lamps: 1,
+    confirmed: 1,
+  });
 
   const inspected = await client.callTool({
     name: "get_native_change",

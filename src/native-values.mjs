@@ -16,7 +16,6 @@ import {
   configuredHomeRef,
   logicInfoInCode,
   logicNotFound,
-  nativeTargetKey,
   parseCharacteristicRef,
   parseLogicRef,
   parseRoomRef,
@@ -958,79 +957,21 @@ export async function inspectCharacteristicValue(service, input) {
 
 export async function prepareCharacteristicValue(service, input) {
   return characteristicValueDraft(
-    service,
     input,
     await inspectCharacteristicValue(service, input),
   );
 }
 
-// changes: the journal already read by the caller, else it is read here.
-export async function characteristicValueDraft(
-  service,
-  input,
-  { fields, contract, value },
-  changes = undefined,
-) {
-  const requested = validateCharacteristicValue(input.value, contract);
-  const virtualGroup = ownedVirtualGroupContext(
-    changes ?? (await service.store.list()),
-    fields.target,
-  );
+export function characteristicValueDraft(input, { fields, contract, value }) {
   return {
     fields,
     contract,
     value,
-    requested,
-    // A virtual group or a command with unknown semantics is still delivered.
-    alwaysSend:
-      Boolean(virtualGroup) || !isKnownCharacteristicSetting(contract.type),
-    extra: virtualGroup
-      ? {
-          virtual_group_change_ref: `spruthub-change://native/${virtualGroup.change_id}`,
-          group_characteristic_type: virtualGroup.characteristic_type,
-          group_member_targets: virtualGroup.members,
-        }
-      : {},
+    requested: validateCharacteristicValue(input.value, contract),
+    // A command with unknown semantics is delivered even when the hub shows
+    // its value: a lamp group's lamps may differ from what it shows.
+    alwaysSend: !isKnownCharacteristicSetting(contract.type),
   };
-}
-
-export function ownedVirtualGroupContext(changes, target) {
-  const matches = [];
-  for (const change of changes) {
-    if (
-      change.kind !== "virtual_light_group" ||
-      change.status !== "applied" ||
-      change.virtual_accessory_creation_owned !== true
-    ) {
-      continue;
-    }
-    for (const type of change.characteristic_types) {
-      if (
-        nativeTargetKey(change.virtual_target?.characteristics?.[type]) !==
-        nativeTargetKey(target)
-      ) {
-        continue;
-      }
-      matches.push({
-        change_id: change.id,
-        characteristic_type: type,
-        members: change.members
-          .filter((member) => member.characteristics?.[type] !== undefined)
-          .map((member) => ({
-            member_ref: member.ref,
-            target: structuredClone(member.characteristics[type]),
-          })),
-      });
-    }
-  }
-  if (matches.length > 1) {
-    throw new SprutHubError(
-      "incompatible_local_state",
-      "More than one owned virtual-light journal claims this characteristic.",
-      "get_native_change",
-    );
-  }
-  return matches[0] ?? null;
 }
 
 export async function readCharacteristicValueState(service, change, options) {
@@ -2085,6 +2026,20 @@ export function withoutLaterChange(change) {
     : {};
 }
 
+// A device command whose value the hub shows while its devices may not have
+// it: a lamp of the group did not take it, or the device is offline and the
+// hub shows its last known values. The write itself is settled (so an undo
+// goes on), its status stays uncertain until a later read shows delivery.
+export function commandUndelivered(change) {
+  return (
+    change.status === "uncertain" &&
+    nativeValueProvenApply(change) &&
+    ["group_members_not_converged", "device_offline"].includes(
+      change.conflict_reason,
+    )
+  );
+}
+
 export function nativeValueIntentEvidence(change) {
   if (!isNativeValueChange(change)) {
     return { outcome: "not_applicable", unresolved: false };
@@ -2092,6 +2047,9 @@ export function nativeValueIntentEvidence(change) {
   const intent = change.write_intent;
   if (!intent || change.native_write_sent !== true) {
     return { outcome: "not_sent", unresolved: false };
+  }
+  if (commandUndelivered(change)) {
+    return { outcome: "requested_value_observed", unresolved: false };
   }
   if (
     ["sending", "needs_reconciliation"].includes(intent.phase) ||

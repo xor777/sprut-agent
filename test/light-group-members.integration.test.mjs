@@ -445,7 +445,8 @@ test("undo after the owner put the lamps back by hand says it is already as befo
 // The group takes the on/off of a lamp that joins (2026-10-14
 // light-group-relink, 11 and 14) and a command equal to what it shows
 // does not reach the lamps (12): a new lamp that is on leaves the kept,
-// switched-off lamps out of step, and «включи люстру» then misses them.
+// switched-off lamps out of step, and «включи люстру» from the app then
+// misses them. The agent's command does not.
 test("a lamp that joins switched on leaves the kept lamps out of step, and the preview names them", async (t) => {
   const { client: quiet } = await setup(t);
   const allOff = await prepareMembers(quiet, [41, 42, NEW_LAMP]);
@@ -471,8 +472,7 @@ test("a lamp that joins switched on leaves the kept lamps out of step, and the p
   assert.ok(note, JSON.stringify(prepared.notes));
   assert.match(note, /Лампа люстры 2/);
   assert.doesNotMatch(note, /Лампа люстры 3/);
-  // What the note warns of: after apply the group reads on, and turning it
-  // on reaches none of the kept lamps.
+  // After apply the group reads on; turned on, it lights the kept lamps too.
   await call(client, "apply_native_change", {
     change_ref: prepared.change_ref,
   });
@@ -486,8 +486,8 @@ test("a lamp that joins switched on leaves the kept lamps out of step, and the p
     ],
     reason: "Включи люстру",
   });
-  assert.notEqual(sent.results[0].status, "rejected");
-  assert.equal(value(hub, 41, LAMP_CHARACTERISTICS.On), false);
+  assert.equal(sent.results[0].status, "applied");
+  assert.equal(value(hub, 41, LAMP_CHARACTERISTICS.On), true);
 });
 
 // «Люстра» is a lamp to the ordinary reads; they say it is a group of

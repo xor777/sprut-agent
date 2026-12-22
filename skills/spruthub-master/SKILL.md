@@ -57,7 +57,9 @@ description: Инженерное руководство к MCP-серверу s
   цели; перед кодом `LOGIC`/`GLOBAL`/узла `code` — `get_entity` дома с
   `include: ["sdk"]`.
 - **Разовые команды (`send_device_commands`):** вкл/выкл, яркость, цвет,
-  положение, уставка — одним вызовом.
+  положение, уставка — одним вызовом. Лампы группы, до которых не дошло
+  (`lamp_group.unconfirmed`), и прибор не в сети (`device_offline`) назови
+  владельцу, а не отвечай «сделано».
 - **Изменения, история и возврат (`get_native_change_contract`,
   `prepare_native_change`, `apply_native_change`, `get_native_change`,
   `restore_native_change`):** для сложных `BLOCK`/кода читай контракт заранее

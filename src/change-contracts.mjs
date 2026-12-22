@@ -499,14 +499,6 @@ export function valuesEqual(left, right) {
   return left?.kind === right?.kind && Object.is(left?.value, right?.value);
 }
 
-export function groupValuesEqual(left, right) {
-  const numericKinds = new Set(["intValue", "longValue", "doubleValue"]);
-  if (numericKinds.has(left?.kind) && numericKinds.has(right?.kind)) {
-    return Object.is(Number(left.value), Number(right.value));
-  }
-  return valuesEqual(left, right);
-}
-
 export function roomNameLimits() {
   return {
     max_length: ROOM_NAME_MAX_LENGTH,

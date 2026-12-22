@@ -53,9 +53,10 @@ function chandelier({ group, on = [], offline = [] }) {
   };
 }
 
-async function setup(t, patch = (fixture) => fixture) {
+async function setup(t, patch = (fixture) => fixture, hubOptions = {}) {
   const hub = await startSimulatedHub(
     patch(await loadHomeFixture("kitchen-chandelier")),
+    hubOptions,
   );
   const stateDirectory = await mkdtemp(
     path.join(tmpdir(), "sprut-agent-outcomes-"),
@@ -158,6 +159,38 @@ test("a group whose lamps follow gets one write and no direct ones", async (t) =
   assert.equal(sent.status, "ok");
   assert.deepEqual(lampsOn(hub), [true, true, true]);
   assert.deepEqual(valueWrites(hub), [GROUP.aId]);
+});
+
+test("a lamp that missed the group's command gets it directly, and undo is complete", async (t) => {
+  let hub;
+  let missed = false;
+  const started = await setup(t, chandelier({ group: false }), {
+    onRequest: ({ method, params }) => {
+      if (missed || method !== "accessory.get") return;
+      if (params.accessory.get.id !== 42 || valueWrites(hub).length === 0) {
+        return;
+      }
+      missed = true;
+      hub.state.accessories
+        .find(({ id }) => id === 42)
+        .services.find(({ sId }) => sId === 13)
+        .characteristics.find(
+          ({ cId }) => cId === LAMP_CHARACTERISTICS.On,
+        ).control.value = { boolValue: false };
+    },
+  });
+  hub = started.hub;
+  const sent = await send(started.client, [[GROUP_ON, true]]);
+  assert.equal(missed, true);
+  assert.equal(sent.status, "ok", JSON.stringify(sent));
+  assert.deepEqual(valueWrites(hub), [GROUP.aId, 42]);
+  assert.deepEqual(lampsOn(hub), [true, true, true]);
+
+  const restored = await call(started.client, "restore_native_change", {
+    change_ref: sent.group_ref,
+  });
+  assert.equal(restored.status, "ok", JSON.stringify(restored));
+  assert.deepEqual(lampsOn(hub), [false, false, false]);
 });
 
 test("a lamp given its own command in the call is left to it", async (t) => {

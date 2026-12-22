@@ -138,6 +138,78 @@ export function incomingLinks(links) {
     );
 }
 
+// Whether a characteristic may be a lamp group's: only then are its links
+// read.
+export function mayBeLampGroup(accessory, { sId, cId }) {
+  const service = accessory?.services?.find((entry) => entry.sId === sId);
+  const characteristic = service?.characteristics?.find(
+    (entry) => entry.cId === cId,
+  );
+  return (
+    accessory?.virtual === true &&
+    service?.type === "Lightbulb" &&
+    characteristic?.hasLinks === true &&
+    LAMP_GROUP_TYPES.includes(controlType(characteristic))
+  );
+}
+
+// Lamps round the level and colour they are given.
+const LAMP_ROUNDING = {
+  Brightness: 2,
+  Hue: 5,
+  Saturation: 5,
+  ColorTemperature: 10,
+};
+
+function lampTook(value, requested, type) {
+  if (typeof value !== "number" || typeof requested !== "number") {
+    return value === requested;
+  }
+  const difference = Math.abs(value - requested);
+  return (
+    (type === "Hue" ? Math.min(difference, 360 - difference) : difference) <=
+    LAMP_ROUNDING[type]
+  );
+}
+
+// What the lamps of a group show after its command. A lamp with its own
+// command in the same call (own_command) answers for itself.
+export function lampGroupOutcome(lamps, { requested_value, contract }) {
+  const followers = lamps.filter(({ ownCommand }) => !ownCommand);
+  const lagging = followers.filter(
+    ({ value }) => !lampTook(value, requested_value.value, contract.type),
+  );
+  const unconfirmed = followers.filter(
+    (lamp) => lamp.offline || lagging.includes(lamp),
+  );
+  return {
+    lagging,
+    lamp_group: {
+      lamps: lamps.length,
+      confirmed: followers.length - unconfirmed.length,
+      ...(followers.length < lamps.length
+        ? { own_command: lamps.length - followers.length }
+        : {}),
+      ...(lamps.some(({ sentDirectly }) => sentDirectly)
+        ? {
+            sent_directly: lamps.filter(({ sentDirectly }) => sentDirectly)
+              .length,
+          }
+        : {}),
+      ...(unconfirmed.length > 0
+        ? {
+            unconfirmed: unconfirmed.map(({ ref, name, value, offline }) => ({
+              target_ref: ref,
+              ...(name ? { name } : {}),
+              ...(value !== undefined ? { observed_value: value } : {}),
+              ...(offline ? { device_offline: true } : {}),
+            })),
+          }
+        : {}),
+    },
+  };
+}
+
 // The characteristics the group links: those with at least one lamp, or,
 // for a group without any, every lamp control it has.
 export function linkedTypes(controls, links) {
@@ -458,7 +530,8 @@ export function lampIsOn(accessory, sId) {
 // (2026-10-14-light-group-relink, 11, 12 and 14). So after the change the
 // group shows the on/off of the last lamp linked on On, and the online
 // lamps it keeps that show the other value are out of step: the next
-// «включи» or «выключи» may miss them. Null when none is.
+// «включи» or «выключи» from the app or a scenario may miss them. Null when
+// none is.
 export function outOfStepLamps(steps, desired) {
   const last = steps
     .filter(({ action, type }) => action === "add" && type === "On")
@@ -485,7 +558,7 @@ export function lampGroupNotes(members, outOfStep) {
   if (outOfStep) {
     const names = outOfStep.lamps.map((name) => `«${name}»`).join(", ");
     notes.push(
-      `After «${outOfStep.joined}» joins, the group shows ${outOfStep.shows ? "on" : "off"} like it, while ${names} ${outOfStep.lamps.length === 1 ? "is" : "are"} ${outOfStep.shows ? "off" : "on"}. A group command equal to what the group shows does not reach them: to bring them in step, switch the group ${outOfStep.shows ? "off and on" : "on and off"} once, or switch those lamps.`,
+      `After «${outOfStep.joined}» joins, the group shows ${outOfStep.shows ? "on" : "off"} like it, while ${names} ${outOfStep.lamps.length === 1 ? "is" : "are"} ${outOfStep.shows ? "off" : "on"}. The group's on/off sent with send_device_commands reaches them all the same; from the app or a scenario it does not until the group is switched ${outOfStep.shows ? "off and on" : "on and off"} once.`,
     );
   }
   for (const member of members) {

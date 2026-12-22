@@ -112,16 +112,23 @@ export class HomeTools {
     ) {
       catalog = await this.catalog({ refresh: true });
     }
+    // Characteristics whose device is offline: they show a last known value.
+    const offline = new Set();
     const current = await this.#currentValues(
       catalog,
       roomsTouched(catalog, commands),
+      offline,
     );
     const plan = planCommands(catalog, commands, current, {
       turn: this.#turn++,
     });
     if (plan.problems.length > 0) return notSent(plan.problems);
     const toSend = plan.writes.filter(
-      (write) => write.force || !sameValue(current.get(write.ref), write.value),
+      (write) =>
+        write.force ||
+        offline.has(write.ref) ||
+        !sameValue(current.get(write.ref), write.value) ||
+        hasBulbApart(catalog, write, current, offline),
     );
     if (dryRun) {
       return {
@@ -184,6 +191,7 @@ export class HomeTools {
         ...(result.error && !result.rejection
           ? { reason: result.error.message }
           : {}),
+        ...(isUndelivered(result) ? { reason: undeliveredText(result) } : {}),
         ...(result.observed_value !== undefined
           ? { now: result.observed_value }
           : {}),
@@ -279,7 +287,10 @@ export class HomeTools {
   // by then, within the device's rounding, makes the write applied.
   async #confirmLate(catalog, outcomes) {
     const unconfirmed = [...outcomes].filter(
-      ([, result]) => result.status === "uncertain" && result.sent !== false,
+      ([, result]) =>
+        result.status === "uncertain" &&
+        result.sent !== false &&
+        !isUndelivered(result),
     );
     if (unconfirmed.length === 0) return;
     await new Promise((resolve) => setTimeout(resolve, this.#verifyDelayMs));
@@ -304,16 +315,17 @@ export class HomeTools {
 
   // Current values of every characteristic in the given rooms, one fresh
   // room read each. Without them every write is sent.
-  async #currentValues(catalog, rooms) {
+  async #currentValues(catalog, rooms, offline = new Set()) {
     const values = new Map();
     try {
       const pages = await mapLimit(rooms, 4, (room) =>
         this.#readRoom(catalog.homeRef, room.ref),
       );
       for (const page of pages) {
-        for (const { service } of page.services) {
+        for (const { device, service } of page.services) {
           for (const value of service.values ?? []) {
             if (value.ref) values.set(value.ref, value.value);
+            if (device.available === false) offline.add(value.ref);
           }
         }
       }
@@ -514,6 +526,35 @@ function closeEnough(current, write) {
   const distance =
     write.type === "Hue" ? Math.min(difference, 360 - difference) : difference;
   return distance <= (TOLERANCE[write.type] ?? 0);
+}
+
+// A group shows its last changed bulb: whether another one differs, or is
+// offline.
+function hasBulbApart(catalog, { device, type, value }, current, offline) {
+  return (
+    type === "On" &&
+    (device.members ?? []).some((id) => {
+      const ref = catalog.devices.get(id)?.writable.power?.ref;
+      return offline.has(ref) || !sameValue(current.get(ref), value);
+    })
+  );
+}
+
+// The hub shows the value, but the device is offline or bulbs of the group
+// did not take it: reading the same value later changes nothing.
+function isUndelivered({ warning, lamp_group: group }) {
+  return warning?.code === "device_offline" || Boolean(group?.unconfirmed);
+}
+
+function undeliveredText({ lamp_group: group }) {
+  return group?.unconfirmed
+    ? `bulbs not confirmed: ${group.unconfirmed
+        .map(
+          ({ name, target_ref: ref, device_offline: offline }) =>
+            `${name ?? ref}${offline ? " (offline)" : ""}`,
+        )
+        .join(", ")}`
+    : "the device is offline and may not have got the command";
 }
 
 function rejectionText(result) {

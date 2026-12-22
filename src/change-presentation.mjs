@@ -9,6 +9,7 @@ import {
   isDashboardChangeKind,
   publicDashboardChange,
 } from "./dashboard-changes.mjs";
+import { DEVICE_OFFLINE_WARNING } from "./device-commands.mjs";
 import { hubCodeErrorFields } from "./hub-code.mjs";
 import {
   LIGHT_GROUP_MEMBERS,
@@ -867,7 +868,16 @@ export function publicNativeChange(
         kind: change.requested_value.kind,
       },
     },
-    ...(change.warnings ? { warnings: structuredClone(change.warnings) } : {}),
+    ...(change.warnings || change.conflict_reason === "device_offline"
+      ? {
+          warnings: [
+            ...structuredClone(change.warnings ?? []),
+            ...(change.conflict_reason === "device_offline"
+              ? [DEVICE_OFFLINE_WARNING]
+              : []),
+          ],
+        }
+      : {}),
     ...(change.notification_services
       ? {
           notification_services: structuredClone(change.notification_services),
@@ -896,14 +906,27 @@ export function publicNativeChange(
     ...(change.recovered_after_uncertain_write
       ? { recovered_after_uncertain_write: true }
       : {}),
-    ...(change.group_member_observations
+    ...(change.lamp_group && change.status !== "restored"
+      ? { lamp_group: structuredClone(change.lamp_group) }
+      : {}),
+    // Sent as send_device_commands, an on/off reaches the lamps left out.
+    ...(change.conflict_reason === "group_members_not_converged" &&
+    change.contract.type === "On" &&
+    change.lamp_group?.unconfirmed?.some((lamp) => !lamp.device_offline)
       ? {
-          virtual_group_change_ref: change.virtual_group_change_ref,
-          group_characteristic_type: change.group_characteristic_type,
-          group_member_observations: structuredClone(
-            change.group_member_observations,
-          ),
-          group_delivery_confirmed: change.group_delivery_confirmed === true,
+          next: {
+            tool: "send_device_commands",
+            arguments: {
+              home_ref: change.home_ref,
+              commands: [
+                {
+                  target_ref: change.target_ref,
+                  value: change.requested_value.value,
+                },
+              ],
+              reason: change.reason,
+            },
+          },
         }
       : {}),
     ...(optionChange
@@ -935,9 +958,9 @@ export function publicNativeChange(
             "A setting write other than characteristic_value (an option, active flag, room or service name, service visibility, or service grid) with an unknown outcome may be retried only while this change retains ownership; a characteristic-value write is not retried automatically. After ownership is lost, any further authorized write requires a newly prepared change.",
           ]),
       ...(kind.limitations?.(change) ?? []),
-      ...(change.group_member_targets
+      ...(change.lamp_group
         ? [
-            "Delivery is checked against every journal-known group member; a same-valued native virtual command may be suppressed by SprutHub.",
+            "A lamp group shows its last changed lamp, and SprutHub passes a value the group already shows to no lamp; lamp_group tells what the lamps linked now show.",
           ]
         : []),
       ...(change.caused_by_change_id

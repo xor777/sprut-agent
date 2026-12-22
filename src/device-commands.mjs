@@ -112,6 +112,12 @@ export function deviceCommandName(accessory, { sId }) {
 // in one round.
 export const DEVICE_COMMAND_CONCURRENCY = 32;
 
+export const DEVICE_OFFLINE_WARNING = {
+  code: "device_offline",
+  message:
+    "The hub shows this device offline: its value is the last known one, and the device may not have got the command. Tell the owner so; do not say it is done.",
+};
+
 export const LAMP_LEVEL_ZERO_NOTE = {
   code: "lamp_level_zero_is_off",
   message:
@@ -233,6 +239,23 @@ export function characteristicRefOf(serial, { aId, sId, cId }) {
   return characteristicRef(serial, aId, sId, cId);
 }
 
+// A lamp of a group as its device read shows it.
+export function groupLamp(serial, read, target) {
+  const lamp = {
+    target,
+    ref: characteristicRefOf(serial, target),
+    accessory: read.accessory,
+    offline: read.accessory?.online === false,
+  };
+  try {
+    lamp.name = deviceCommandName(read.accessory, target);
+    lamp.value = inspectedCommandValue(read.accessory, target).value.value;
+  } catch {
+    // Not read, or no such characteristic: what it shows is unknown.
+  }
+  return lamp;
+}
+
 export function resendDeviceCommandNext(homeRef, command, reason) {
   return {
     tool: "send_device_commands",
@@ -272,6 +295,10 @@ export function deviceCommandOutcome(result) {
       : {}),
     ...(result.conflict_reason
       ? { conflict_reason: result.conflict_reason }
+      : {}),
+    ...(result.lamp_group ? { lamp_group: result.lamp_group } : {}),
+    ...(result.conflict_reason === "device_offline"
+      ? { warning: DEVICE_OFFLINE_WARNING }
       : {}),
     ...(result.local_state ? { local_state: result.local_state } : {}),
     ...(status === "applied"

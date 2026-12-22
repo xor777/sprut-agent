@@ -339,7 +339,7 @@ test("a breezer that acknowledges «выключи» but keeps running is not re
   assert.equal(breezer.status, "uncertain", JSON.stringify(breezer));
   assert.equal(breezer.sent, true);
   assert.equal(breezer.observed_value, 1);
-  assert.equal(breezer.conflict_reason, "ack_without_requested_result");
+  assert.equal(breezer.conflict_reason, "device_offline");
   assert.equal(currentValue(hub, BREEZER_ACTIVE), 1);
 });
 

@@ -5559,8 +5559,8 @@ test("a characteristic value uses one recoverable native change path", async (t)
     },
   ]);
   assert.equal(
-    hub.requests.at(-1).characteristic?.get?.cId,
-    15,
+    hub.requests.at(-1).accessory?.get?.id,
+    34,
     "a separate readback must follow the native ACK",
   );
   const readback = await firstClient.callTool({

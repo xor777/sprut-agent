@@ -28,6 +28,20 @@ export function restoreIntentTime(change) {
     : undefined;
 }
 
+// A lamp switched directly for its group (group_change_id) goes right after
+// the group: undone before it, the lamp would change what the group shows,
+// which would read as a change by hand.
+export function groupsBeforeTheirLamps(changes) {
+  const ids = new Set(changes.map(({ id }) => id));
+  const followsGroup = ({ group_change_id: id }) => ids.has(id);
+  return changes
+    .filter((change) => !followsGroup(change))
+    .flatMap((change) => [
+      change,
+      ...changes.filter(({ group_change_id: id }) => id === change.id),
+    ]);
+}
+
 export function restoreItemBase(change) {
   const name = changeName(change);
   const value = isNativeValueChange(change) ? summaryValue(change) : undefined;
@@ -113,6 +127,10 @@ export function restoreItem(change, result, before) {
           note: "nothing_to_restore",
           ...observed,
         };
+      }
+      // Its group's own undo, right before, put the lamp back.
+      if (change.group_change_id !== undefined) {
+        return { ...base, status: "restored", sent: false, ...observed };
       }
       // Back as it was without this restore: someone else undid it.
       return {
