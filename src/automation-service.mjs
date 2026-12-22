@@ -7436,25 +7436,30 @@ export class AutomationService {
     };
   }
 
+  // What the hub shows after a press, as the change keeps it.
+  async #readButtonEffect(change) {
+    const { observedEffect, readbackError, verification } =
+      await observeWindowButtonEffect(this.client, change);
+    const created = mergeCreatedAccessoryRefs(change, observedEffect);
+    return {
+      observed_effect: observedEffect,
+      readback_error: readbackError,
+      ...(created ? { created_accessory_refs: created } : {}),
+      last_verification: verification,
+    };
+  }
+
   async #applyWindowButton(change) {
     if (
       change.status === "applying" &&
       change.button_delivery?.status === "unknown"
     ) {
-      const { observedEffect, readbackError, verification } =
-        await observeWindowButtonEffect(this.client, change);
-      const createdAccessoryRefs = mergeCreatedAccessoryRefs(
+      return this.#finishNative(
         change,
-        observedEffect,
+        "uncertain",
+        undefined,
+        await this.#readButtonEffect(change),
       );
-      return this.#finishNative(change, "uncertain", undefined, {
-        observed_effect: observedEffect,
-        readback_error: readbackError,
-        ...(createdAccessoryRefs
-          ? { created_accessory_refs: createdAccessoryRefs }
-          : {}),
-        last_verification: verification,
-      });
     }
     if (change.status !== "prepared") return publicStoredNativeChange(change);
     const check = await reverifyWindowButtonBeforeApply(this.client, change);
@@ -7519,37 +7524,17 @@ export class AutomationService {
           { last_verification: failedVerification(error) },
         );
       }
-      const { observedEffect, readbackError } = await observeWindowButtonEffect(
-        this.client,
-        change,
-      );
-      const createdAccessoryRefs = mergeCreatedAccessoryRefs(
-        change,
-        observedEffect,
-      );
       return this.#finishNative(change, "uncertain", undefined, {
-        observed_effect: observedEffect,
-        readback_error: readbackError,
-        ...(createdAccessoryRefs
-          ? { created_accessory_refs: createdAccessoryRefs }
-          : {}),
+        ...(await this.#readButtonEffect(change)),
         last_verification: failedVerification(error),
       });
     }
-    const { observedEffect, readbackError, verification } =
-      await observeWindowButtonEffect(this.client, change);
-    const createdAccessoryRefs = mergeCreatedAccessoryRefs(
+    return this.#finishNative(
       change,
-      observedEffect,
+      "applied",
+      undefined,
+      await this.#readButtonEffect(change),
     );
-    return this.#finishNative(change, "applied", undefined, {
-      observed_effect: observedEffect,
-      readback_error: readbackError,
-      ...(createdAccessoryRefs
-        ? { created_accessory_refs: createdAccessoryRefs }
-        : {}),
-      last_verification: verification,
-    });
   }
 
   async #getWindowButton(change) {
@@ -7566,19 +7551,8 @@ export class AutomationService {
         at: new Date().toISOString(),
       });
     }
-    const { observedEffect, readbackError, verification } =
-      await observeWindowButtonEffect(this.client, change);
-    const createdAccessoryRefs = mergeCreatedAccessoryRefs(
-      change,
-      observedEffect,
-    );
     Object.assign(change, {
-      observed_effect: observedEffect,
-      readback_error: readbackError,
-      ...(createdAccessoryRefs
-        ? { created_accessory_refs: createdAccessoryRefs }
-        : {}),
-      last_verification: verification,
+      ...(await this.#readButtonEffect(change)),
       updated_at: new Date().toISOString(),
     });
     const saved = await this.#trySave(change);
