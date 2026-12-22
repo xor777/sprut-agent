@@ -843,7 +843,7 @@ test("uncertain/dropped reply recovery and refused write + retry on apply and re
     ordersBeforeDropRestore + 1,
   );
 
-  // 5. Lost request on apply -> uncertain; get_native_change and restore_native_change do NOT resend!
+  // 5. Lost request on apply -> uncertain; get_native_change does NOT resend!
   //    AND a later uncertain room_service_order blocks restoring an earlier applied one (later_owned_change),
   //    whereas a later pre-write refused (not_applied) one does NOT block restoring an earlier applied one!
   const { applied: cEarlierForGuard } = await prepareAndApply(client, {
@@ -899,10 +899,6 @@ test("uncertain/dropped reply recovery and refused write + retry on apply and re
     change_ref: pLoseApply.change_ref,
   });
   assert.equal(gLoseApply.status, "uncertain");
-  const rLoseApply = await call(client, "restore_native_change", {
-    change_ref: pLoseApply.change_ref,
-  });
-  assert.equal(rLoseApply.status, "uncertain");
   assert.equal(
     hub.requests.filter(({ method }) => method === "service.orders").length,
     ordersBeforeLoseApply + 1,
@@ -918,10 +914,21 @@ test("uncertain/dropped reply recovery and refused write + retry on apply and re
     blockedByUncertain.restore_first_change_ref,
     pLoseApply.change_ref,
   );
+  // Its undo finds the room as it was: nothing is written, the change is named
+  // not applied and no longer stands in the way of the earlier one.
+  const rLoseApply = await call(client, "restore_native_change", {
+    change_ref: pLoseApply.change_ref,
+  });
+  assert.equal(rLoseApply.status, "not_owned");
+  assert.equal(rLoseApply.conflict_reason, "change_was_not_applied");
   assert.equal(
     hub.requests.filter(({ method }) => method === "service.orders").length,
     ordersBeforeLoseApply + 1,
   );
+  const unblocked = await call(client, "restore_native_change", {
+    change_ref: cEarlier2.change_ref,
+  });
+  assert.equal(unblocked.status, "restored");
 
   // 6. Lost request on restore -> uncertain; get_native_change sends 0 writes; retry restore completes!
   const { applied: cLoseRestore } = await prepareAndApply(client, {
@@ -1361,4 +1368,45 @@ test("review return 1: retried not_applied C1 applied after C2/C3 restores witho
       assert.equal(chandelierTile.name, "[REDACTED]");
     },
   );
+});
+
+test("a room order that never reached the hub is finished by the same call repeated, unless the owner reordered the room meanwhile", async (t) => {
+  const { hub, client } = await setup(t);
+  const sent = () =>
+    hub.requests.filter(({ method }) => method === "service.orders").length;
+  const loseOrder = async (memberRef) => {
+    const { change_ref } = await call(client, "prepare_native_change", {
+      operation: "room_service_order",
+      target_ref: LIVING_ROOM_REF,
+      member_service_refs: [memberRef],
+      reason: "Порядок плиток при плохой связи",
+    });
+    hub.loseNext("service.orders");
+    const lost = await call(client, "apply_native_change", { change_ref });
+    assert.equal(lost.status, "uncertain");
+    return { change_ref, lost };
+  };
+
+  const { change_ref, lost } = await loseOrder(LED_STRIP_REF);
+  const applied = await call(client, "apply_native_change", { change_ref });
+  assert.equal(applied.status, "applied");
+  assert.equal(sent(), 2);
+  assert.deepEqual(lost.next, {
+    tool: "apply_native_change",
+    arguments: { change_ref },
+  });
+
+  const overtaken = await loseOrder(AC_REF);
+  hub.request({
+    service: {
+      orders: { orders: [{ aId: 18, sId: 13, grid: { order: 9 } }] },
+    },
+  });
+  const before = sent();
+  const kept = await call(client, "apply_native_change", {
+    change_ref: overtaken.change_ref,
+  });
+  assert.equal(kept.status, "conflict");
+  assert.equal(kept.conflict_reason, "room_layout_changed_since");
+  assert.equal(sent(), before);
 });

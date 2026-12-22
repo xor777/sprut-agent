@@ -37,7 +37,11 @@ const DASHBOARD_OPERATIONS = [
   "dashboard_widget_move",
 ];
 
-async function setup(t, mutateFixture, hubOptions = {}) {
+async function setup(
+  t,
+  mutateFixture,
+  { timeoutMs = 2_500, ...hubOptions } = {},
+) {
   const fixture = await loadHomeFixture("apartment");
   if (mutateFixture) mutateFixture(fixture);
   const hub = await startSimulatedHub(fixture, hubOptions);
@@ -53,7 +57,7 @@ async function setup(t, mutateFixture, hubOptions = {}) {
       env: {
         PATH: process.env.PATH,
         ...hub.connectionEnv(),
-        SPRUTHUB_TIMEOUT_MS: "2500",
+        SPRUTHUB_TIMEOUT_MS: String(timeoutMs),
         SPRUT_AGENT_STATE_DIR: stateDirectory,
       },
       stderr: "pipe",
@@ -1471,7 +1475,7 @@ test("review P1-2: pre-write conflict and unconfirmed apply never overwrite owne
     "pre-write delete conflict must NOT recreate manually deleted dashboard",
   );
 
-  // 2c. Unconfirmed apply (loseNext on dashboard.update -> still baseline on hub) must stay uncertain on restore!
+  // 2c. Unconfirmed apply (loseNext on dashboard.update -> still baseline on hub): its undo writes nothing and names it not applied!
   const { applied: dash2 } = await prepareAndApply(client, {
     operation: "dashboard_create",
     target_ref: HOME_REF,
@@ -1495,7 +1499,8 @@ test("review P1-2: pre-write conflict and unconfirmed apply never overwrite owne
   const restoreUncertain = await call(client, "restore_native_change", {
     change_ref: pLostUpd.change_ref,
   });
-  assert.equal(restoreUncertain.status, "uncertain");
+  assert.equal(restoreUncertain.status, "not_owned");
+  assert.equal(restoreUncertain.conflict_reason, "change_was_not_applied");
   assert.equal(
     hub.requests.filter(({ method }) => method === "dashboard.update").length,
     updatesBeforeUncertainRestore,
@@ -2797,11 +2802,12 @@ test("dashboard_widget_move: cross-column move, intra-column reorder, emptying c
     ordersBeforeLose + 1,
     "lost dashboardWidget.orders request must NOT be resent blindly by get_native_change",
   );
-  // Restore of unconfirmed move stays uncertain without writing:
+  // The undo of a move that never arrived writes nothing and names it not applied:
   const restoreLoseMove = await call(client, "restore_native_change", {
     change_ref: pLoseMove.change_ref,
   });
-  assert.equal(restoreLoseMove.status, "uncertain");
+  assert.equal(restoreLoseMove.status, "not_owned");
+  assert.equal(restoreLoseMove.conflict_reason, "change_was_not_applied");
   assert.equal(
     hub.requests.filter(({ method }) => method === "dashboardWidget.orders")
       .length,
@@ -4133,3 +4139,338 @@ test("review return 1: service_grid decouples grid.order from service.order and 
     },
   );
 });
+
+// ---- A bad connection ------------------------------------------------------
+// hub.loseNext: the request never reached the hub. droppedReply: the hub did
+// it, only the answer is lost. Both end in the same timeout.
+
+const LOST_WRITE_TIMEOUT_MS = 600;
+
+// What the owner sees of a dashboard, without the ids the hub gives.
+function shownDashboards(hub) {
+  return hub.state.dashboards.map((dashboard) => ({
+    name: dashboard.name,
+    columns: [...dashboard.columns]
+      .sort((left, right) => left.order - right.order)
+      .map((column) => ({
+        name: column.name,
+        widgets: [...column.widgets]
+          .sort((left, right) => left.order - right.order)
+          .map(({ name }) => name),
+      })),
+  }));
+}
+
+// «Сейчас» with «Часы» and «Погода», «Позже» with «Плитка».
+async function filledDashboard(client, name = "Дом") {
+  const { applied } = await prepareAndApply(client, {
+    operation: "dashboard_create",
+    target_ref: HOME_REF,
+    name,
+    column_names: ["Сейчас", "Позже"],
+    reason: "Дашборд для проверки связи",
+  });
+  const [now, later] = applied.created_columns.map(({ ref }) => ref);
+  const widgets = {};
+  for (const [key, columnRef, type, title] of [
+    ["clock", now, "clock", "Часы"],
+    ["weather", now, "weather", "Погода"],
+    ["tile", later, "tile", "Плитка"],
+  ]) {
+    widgets[key] = (
+      await prepareAndApply(client, {
+        operation: "dashboard_widget_create",
+        target_ref: columnRef,
+        widget: { type, name: title },
+        reason: "Заполнить колонку",
+      })
+    ).applied.created_widget_ref;
+  }
+  return {
+    created: applied,
+    ref: applied.created_dashboard_ref,
+    now,
+    later,
+    ...widgets,
+  };
+}
+
+const sentCount = (hub, method) =>
+  hub.requests.filter((request) => request.method === method).length;
+
+// Each edit, the hub method that makes it, the one that takes it back and an
+// edit the owner makes to the same place by hand meanwhile.
+const LOST_EDITS = [
+  {
+    operation: "dashboard_update",
+    method: "dashboard.update",
+    undo: "dashboard.update",
+    args: ({ ref }) => ({ target_ref: ref, name: "Квартира" }),
+    byHand: ([dashboard]) => {
+      dashboard.name = "Моё имя";
+    },
+  },
+  {
+    operation: "dashboard_delete",
+    method: "dashboard.delete",
+    undo: "dashboard.create",
+    args: ({ ref }) => ({ target_ref: ref }),
+    byHand: ([dashboard]) => {
+      dashboard.columns[0].widgets[0].name = "Мои часы";
+    },
+  },
+  {
+    operation: "dashboard_column_update",
+    method: "dashboardColumn.update",
+    undo: "dashboardColumn.update",
+    args: ({ now }) => ({ target_ref: now, name: "Главное" }),
+    byHand: ([dashboard]) => {
+      dashboard.columns[0].name = "Моя колонка";
+    },
+  },
+  {
+    operation: "dashboard_column_delete",
+    method: "dashboardColumn.delete",
+    undo: "dashboardColumn.create",
+    args: ({ now }) => ({ target_ref: now }),
+    byHand: ([dashboard]) => {
+      dashboard.columns[0].widgets.pop();
+    },
+  },
+  {
+    operation: "dashboard_widget_update",
+    method: "dashboardWidget.update",
+    undo: "dashboardWidget.update",
+    args: ({ clock }) => ({
+      target_ref: clock,
+      widget: { type: "clock", name: "Время" },
+    }),
+    byHand: ([dashboard]) => {
+      dashboard.columns[0].widgets[0].name = "Мои часы";
+    },
+  },
+  {
+    operation: "dashboard_widget_delete",
+    method: "dashboardWidget.delete",
+    undo: "dashboardWidget.create",
+    args: ({ clock }) => ({ target_ref: clock }),
+    byHand: ([dashboard]) => {
+      dashboard.columns[0].widgets[0].name = "Мои часы";
+    },
+  },
+  {
+    operation: "dashboard_widget_move",
+    method: "dashboardWidget.orders",
+    undo: "dashboardWidget.orders",
+    args: ({ clock, later }) => ({ target_ref: clock, column_ref: later }),
+    byHand: ([dashboard]) => {
+      dashboard.columns[1].widgets[0].order = 5;
+    },
+  },
+];
+
+async function losePreparedEdit({ hub, client }, edit, dashboard) {
+  const { change_ref } = await call(client, "prepare_native_change", {
+    operation: edit.operation,
+    ...edit.args(dashboard),
+    reason: "Правка при плохой связи",
+  });
+  hub.loseNext(edit.method);
+  const lost = await call(client, "apply_native_change", { change_ref });
+  assert.equal(lost.status, "uncertain", edit.operation);
+  return { change_ref, next: lost.next };
+}
+
+for (const edit of LOST_EDITS) {
+  test(`${edit.operation} that never reached the hub is finished by the same call repeated, and so is its undo`, async (t) => {
+    const context = await setup(t, undefined, {
+      timeoutMs: LOST_WRITE_TIMEOUT_MS,
+    });
+    const { hub, client, connect } = context;
+    const dashboard = await filledDashboard(client);
+    const before = shownDashboards(hub);
+    const { change_ref, next } = await losePreparedEdit(
+      context,
+      edit,
+      dashboard,
+    );
+
+    const sent = sentCount(hub, edit.method);
+    const read = await call(client, "get_native_change", { change_ref });
+    assert.equal(read.status, "uncertain");
+    assert.equal(sentCount(hub, edit.method), sent, "get never writes");
+    assert.deepEqual(shownDashboards(hub), before);
+
+    // The same after a restart: the journal alone carries it.
+    const reopened = await connect();
+    const applied = await call(reopened, "apply_native_change", { change_ref });
+    assert.equal(applied.status, "applied");
+    assert.equal(applied.next, undefined);
+    assert.equal(sentCount(hub, edit.method), sent + 1);
+    assert.notDeepEqual(shownDashboards(hub), before);
+    for (const step of [next, read.next]) {
+      assert.deepEqual(step, {
+        tool: "apply_native_change",
+        arguments: { change_ref },
+      });
+    }
+
+    const undoSent = sentCount(hub, edit.undo);
+    hub.loseNext(edit.undo);
+    const lostUndo = await call(reopened, "restore_native_change", {
+      change_ref,
+    });
+    assert.equal(lostUndo.status, "uncertain");
+    assert.notDeepEqual(shownDashboards(hub), before);
+    const restored = await call(reopened, "restore_native_change", {
+      change_ref,
+    });
+    assert.equal(restored.status, "restored");
+    assert.equal(sentCount(hub, edit.undo), undoSent + 2);
+    assert.deepEqual(shownDashboards(hub), before);
+    assert.deepEqual(lostUndo.next, {
+      tool: "restore_native_change",
+      arguments: { change_ref },
+    });
+  });
+
+  test(`${edit.operation} that never reached the hub: «верни как было» writes nothing and names it not applied, and the owner's later edit is never overwritten`, async (t) => {
+    const context = await setup(t, undefined, {
+      timeoutMs: LOST_WRITE_TIMEOUT_MS,
+    });
+    const { hub, client } = context;
+    const dashboard = await filledDashboard(client);
+    const before = shownDashboards(hub);
+
+    const undoneEdit = await losePreparedEdit(context, edit, dashboard);
+    let writes = hub.requests.length;
+    const undone = await call(client, "restore_native_change", {
+      change_refs: [undoneEdit.change_ref],
+    });
+    assert.equal(undone.results[0].status, "skipped");
+    assert.equal(undone.results[0].reason, "not_applied");
+    const written = hub.requests
+      .slice(writes)
+      .filter(({ method }) => [edit.method, edit.undo].includes(method));
+    assert.deepEqual(written, []);
+    assert.deepEqual(shownDashboards(hub), before);
+
+    const { change_ref } = await losePreparedEdit(context, edit, dashboard);
+    edit.byHand(hub.state.dashboards);
+    const byHand = shownDashboards(hub);
+    writes = sentCount(hub, edit.method);
+    const overtaken = await call(client, "apply_native_change", { change_ref });
+    assert.equal(overtaken.status, "conflict");
+    await call(client, "restore_native_change", { change_ref });
+    assert.equal(sentCount(hub, edit.method), writes);
+    assert.deepEqual(shownDashboards(hub), byHand);
+  });
+}
+
+const LOST_CREATES = [
+  {
+    operation: "dashboard_create",
+    method: "dashboard.create",
+    candidates: "candidate_dashboards",
+    args: () => ({ target_ref: HOME_REF, name: "Новое", column_names: [] }),
+    byHand: ({ hub }) =>
+      hub.request({ dashboard: { create: { name: "Моё новое" } } }),
+  },
+  {
+    operation: "dashboard_column_create",
+    method: "dashboardColumn.create",
+    candidates: "candidate_columns",
+    args: ({ ref }) => ({ target_ref: ref, name: "Новое" }),
+    byHand: ({ hub, dashboardId }) =>
+      hub.request({
+        dashboardColumn: { create: { dashboardId, name: "Моё новое" } },
+      }),
+  },
+  {
+    operation: "dashboard_widget_create",
+    method: "dashboardWidget.create",
+    candidates: "candidate_widgets",
+    args: ({ now }) => ({
+      target_ref: now,
+      widget: { type: "clock", name: "Новое" },
+    }),
+    byHand: ({ hub, dashboardId, columnId }) =>
+      hub.request({
+        dashboardWidget: {
+          create: { dashboardId, columnId, name: "Моё новое", clock: {} },
+        },
+      }),
+  },
+];
+
+for (const creation of LOST_CREATES) {
+  test(`${creation.operation} is sent again only when the hub proves that nothing was created`, async (t) => {
+    const { hub, client } = await setup(t, undefined, {
+      timeoutMs: LOST_WRITE_TIMEOUT_MS,
+    });
+    const dashboard = await filledDashboard(client);
+    const place = {
+      hub,
+      dashboardId: hub.state.dashboards[0].id,
+      columnId: hub.state.dashboards[0].columns[0].id,
+    };
+    // Two of them are prepared together: the first one is no doubt about the
+    // second.
+    const prepare = async () =>
+      (
+        await call(client, "prepare_native_change", {
+          operation: creation.operation,
+          ...creation.args(dashboard),
+          reason: "Создание при плохой связи",
+        })
+      ).change_ref;
+    const [first, lostRequest] = [await prepare(), await prepare()];
+    await call(client, "apply_native_change", { change_ref: first });
+
+    const before = sentCount(hub, creation.method);
+    hub.loseNext(creation.method);
+    const lost = await call(client, "apply_native_change", {
+      change_ref: lostRequest,
+    });
+    assert.equal(lost.status, "uncertain");
+    const applied = await call(client, "apply_native_change", {
+      change_ref: lostRequest,
+    });
+    assert.equal(applied.status, "applied");
+    assert.equal(sentCount(hub, creation.method), before + 2);
+    assert.deepEqual(lost[creation.candidates], []);
+    assert.equal(lost.next?.tool, "apply_native_change");
+
+    // The hub created it and only the answer is lost: never a second one.
+    const lostAnswer = await prepare();
+    hub.state.faults.droppedReply.push({
+      method: creation.method,
+      remaining: 1,
+    });
+    await call(client, "apply_native_change", { change_ref: lostAnswer });
+    const named = await call(client, "apply_native_change", {
+      change_ref: lostAnswer,
+    });
+    assert.equal(named.status, "uncertain");
+    assert.equal(named[creation.candidates].length, 1);
+    assert.deepEqual(named.next, {
+      tool: "get_entity",
+      arguments: { entity_ref: named[creation.candidates][0].ref },
+    });
+    assert.equal(sentCount(hub, creation.method), before + 3);
+
+    // The owner created another one meanwhile: no proof, so nothing is sent.
+    const unproven = await prepare();
+    hub.loseNext(creation.method);
+    await call(client, "apply_native_change", { change_ref: unproven });
+    creation.byHand(place);
+    const shown = shownDashboards(hub);
+    const held = await call(client, "apply_native_change", {
+      change_ref: unproven,
+    });
+    assert.equal(held.status, "uncertain");
+    assert.ok(held.next, "an uncertain answer names the next step");
+    assert.notEqual(held.next.tool, "apply_native_change");
+    assert.deepEqual(shownDashboards(hub), shown);
+  });
+}

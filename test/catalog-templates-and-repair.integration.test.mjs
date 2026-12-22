@@ -2041,3 +2041,134 @@ test("regression P3-1: isValidCatalogFile rejects backslashes, empty/trailing se
     );
   }
 });
+
+test("a catalog template edit that never reached the hub is finished by the same call repeated, and so is its undo", async (t) => {
+  const { hub, client } = await setup(t, { timeoutMs: 350 });
+  const sent = (method) =>
+    hub.requests.filter((request) => request.method === method).length;
+  const internal = () =>
+    hub.state.catalogs
+      .filter(({ store }) => store === "INTERNAL")
+      .map(({ template }) => JSON.parse(template).model);
+  const { applied: created } = await prepareAndApply(client, {
+    operation: "catalog_template_create",
+    target_ref: HOME_REF,
+    value: "zigbee",
+    source: JSON.stringify({ manufacturer: "Lost", model: "V1" }),
+    reason: "Шаблон для проверки связи",
+  });
+  const target_ref = created.created_catalog_ref;
+
+  for (const { operation, method, undo, fields, shown } of [
+    {
+      operation: "catalog_template_update",
+      method: "catalog.update",
+      undo: "catalog.update",
+      fields: {
+        target_ref,
+        source: JSON.stringify({ manufacturer: "Lost", model: "V2" }),
+      },
+      shown: ["V2"],
+    },
+    {
+      operation: "catalog_template_delete",
+      method: "catalog.delete",
+      undo: "catalog.create",
+      fields: { target_ref },
+      shown: [],
+    },
+  ]) {
+    const prepare = () =>
+      callOk(client, "prepare_native_change", {
+        operation,
+        ...fields,
+        reason: "Правка при плохой связи",
+      });
+
+    // «Верни как было» of a write that never arrived has nothing to undo.
+    const unsent = await prepare();
+    hub.loseNext(method);
+    await callOk(client, "apply_native_change", {
+      change_ref: unsent.change_ref,
+    });
+    const undone = await callOk(client, "restore_native_change", {
+      change_ref: unsent.change_ref,
+    });
+    assert.equal(undone.status, "not_owned", operation);
+    assert.equal(undone.conflict_reason, "change_was_not_applied");
+    assert.deepEqual(internal(), ["V1"]);
+
+    const { change_ref } = await prepare();
+    const before = sent(method);
+    hub.loseNext(method);
+    const lost = await callOk(client, "apply_native_change", { change_ref });
+    assert.equal(lost.status, "uncertain");
+    const applied = await callOk(client, "apply_native_change", {
+      change_ref,
+    });
+    assert.equal(applied.status, "applied", operation);
+    assert.equal(sent(method), before + 2);
+    assert.deepEqual(internal(), shown);
+    assert.equal(lost.next?.tool, "apply_native_change");
+
+    hub.loseNext(undo);
+    const lostUndo = await callOk(client, "restore_native_change", {
+      change_ref,
+    });
+    assert.equal(lostUndo.status, "uncertain");
+    assert.equal(lostUndo.next?.tool, "restore_native_change");
+    const restored = await callOk(client, "restore_native_change", {
+      change_ref,
+    });
+    assert.equal(restored.status, "restored", operation);
+    assert.deepEqual(internal(), ["V1"]);
+  }
+});
+
+test("a catalog template edit whose answer and the read after it are lost is undone by one «верни как было»", async (t) => {
+  const hooks = {};
+  const { hub, client } = await setup(t, {
+    timeoutMs: 350,
+    onRequest: (request) => hooks.onRequest?.(request),
+  });
+  const { applied: created } = await prepareAndApply(client, {
+    operation: "catalog_template_create",
+    target_ref: HOME_REF,
+    value: "zigbee",
+    source: JSON.stringify({ manufacturer: "Lost", model: "V1" }),
+    reason: "Шаблон для проверки связи",
+  });
+  let target_ref = created.created_catalog_ref;
+  for (const [operation, method, fields] of [
+    [
+      "catalog_template_update",
+      "catalog.update",
+      { source: JSON.stringify({ manufacturer: "Lost", model: "V2" }) },
+    ],
+    ["catalog_template_delete", "catalog.delete", {}],
+  ]) {
+    const { change_ref } = await callOk(client, "prepare_native_change", {
+      operation,
+      target_ref,
+      ...fields,
+      reason: "Правка при плохой связи",
+    });
+    hub.state.faults.droppedReply.push({ method, remaining: 1 });
+    hooks.onRequest = ({ method: requested }) => {
+      if (requested !== method) return;
+      hooks.onRequest = undefined;
+      hub.refuseNext("catalog.get", { code: -32000, message: "busy" });
+    };
+    const lost = await callOk(client, "apply_native_change", { change_ref });
+    assert.equal(lost.status, "uncertain", operation);
+    const undone = await callOk(client, "restore_native_change", {
+      change_ref,
+    });
+    assert.equal(undone.status, "restored", operation);
+    const [entry] = hub.state.catalogs.filter(
+      ({ store }) => store === "INTERNAL",
+    );
+    assert.equal(JSON.parse(entry.template).model, "V1");
+    target_ref = undone.restored_catalog_ref ?? target_ref;
+  }
+});
