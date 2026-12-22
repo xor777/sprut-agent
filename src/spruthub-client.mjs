@@ -5612,7 +5612,7 @@ function isNativeNotFoundCandidate(error) {
 // found: 'Accessory 170'» (2026-10-23-virtual-devices 22), for a window «Not
 // found: 'Window not found: …'» (2026-10-14-bridge-export-write 11). -32603
 // with another text is a failure inside the hub and proves nothing.
-function isHubNotFound(error) {
+export function isHubNotFound(error) {
   return (
     isNativeNotFoundCandidate(error) &&
     /^Not found\b/i.test(error.hubError?.message ?? "")

@@ -444,7 +444,7 @@ export function scenarioDeleteContract() {
       unsupported_scenario_type: "types other than BLOCK, LOGIC and GLOBAL",
     },
     preparation:
-      "saves the scenario and lists dependencies; with any, tell_owner and no next call",
+      "saves the scenario and lists dependencies; with any, tell_owner and no next call; without tell_owner, apply",
     apply:
       "reads the scenario again: an edit since preparation (name, description, data or code, start, sync) is a conflict; on/off is not compared; so is a dependency prepare did not name (dependencies_changed)",
     restore:

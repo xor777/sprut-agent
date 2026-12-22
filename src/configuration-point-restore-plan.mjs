@@ -648,7 +648,8 @@ function planHomeRemovedAccessory(ctx, item, currentRooms) {
   if (attribution === "agent" && entries.length > 0) {
     const active = extractEligibleApplyEntries(ctx, entries);
     const deleteEntries = (active ?? []).filter(
-      ({ change }) => change.kind === "virtual_device_delete",
+      ({ change }) =>
+        change.kind === "virtual_device_delete" && !change.physical,
     );
     if (active && deleteEntries.length === 1 && active.length === 1) {
       const baseRoomId =
@@ -1742,7 +1743,8 @@ function planSelectedMissingEntity(ctx, entity) {
   ) {
     const active = extractEligibleApplyEntries(ctx, entries);
     const deleteEntries = (active ?? []).filter(
-      ({ change }) => change.kind === "virtual_device_delete",
+      ({ change }) =>
+        change.kind === "virtual_device_delete" && !change.physical,
     );
     if (active && deleteEntries.length === 1 && active.length === 1) {
       const baseRoomId =

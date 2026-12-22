@@ -985,7 +985,7 @@ test("a virtual device nothing refers to is deleted without asking, and a physic
     target_ref: accessoryRef(16),
     reason: "Удалить торшер",
   });
-  assert.equal(lamp.error.code, "device_absence_unconfirmed");
+  assert.equal(lamp.error.code, "device_in_controller");
   assert.deepEqual(writes(hub, "accessory.delete"), []);
 });
 

@@ -658,6 +658,8 @@ test("ZigBee child Remove audits BLOCK, code id lists, code_unread, links, bridg
       target_ref: accessoryRef(ZIGBEE_BUSY_ACC),
       reason: "Удалить лампу у кровати из сети ZigBee",
     },
+    // Remove also comes before pairing under a new template: the card stays.
+    when: "the owner wants to get rid of the device, not to pair it again",
   });
   assert.equal(
     hub.state.accessories.some(({ id }) => id === ZIGBEE_CLEAN_ACC),
@@ -1467,7 +1469,7 @@ test("room.get failure preserves dependencies on prepare, while transient read f
   );
   assert.equal(prepBusy.device_remove.dependencies.links.length, 1);
   assert.equal(prepBusy.device_remove.dependencies.bridges.length, 1);
-  assert.equal(prepBusy.device_remove.dependencies.logics.length, 1);
+  assert.deepEqual(prepBusy.device_remove.dependencies.logics, []);
 
   // 2. Transient scenario.list failure during apply must throw error, send zero
   //    writes, leave change prepared (not conflict), and let retry succeed!
@@ -1713,7 +1715,15 @@ test("isZigbeeCoordinatorWindow catches HTML-wrapped and 0x0000 coordinator Info
 // accessory.delete takes any card. Only one whose device its controller no
 // longer has may go this way: an offline device is still in the network.
 test("a physical device's card is deleted only once its controller no longer has the device", async (t) => {
-  const { hub, client } = await setup(t);
+  let unread = false;
+  const { hub, client } = await setup(t, {
+    onRequest: ({ method, params }) => {
+      const list = params?.extensionChild?.list;
+      if (!unread || list?.extensionKey !== ZIGBEE_EXT_KEY) return;
+      unread = false;
+      hub.refuseNext(method, { code: -32603, message: "Temporary failure" });
+    },
+  });
   const deletion = {
     operation: "virtual_device_delete",
     target_ref: accessoryRef(ZIGBEE_CLEAN_ACC),
@@ -1734,10 +1744,7 @@ test("a physical device's card is deleted only once its controller no longer has
       codes.push((await callError(client, tool, args)).error.code);
     }
     Object.assign(zigbee, { state: "LOADED", enabled: true });
-    hub.refuseNext("extensionChild.list", {
-      code: -32603,
-      message: "Temporary child list failure",
-    });
+    unread = true;
     codes.push((await callError(client, tool, args)).error.code);
     return codes;
   };
@@ -1785,6 +1792,7 @@ test("a physical device's card is deleted only once its controller no longer has
   const deletes = () =>
     hub.writes().filter(({ method }) => method === "accessory.delete").length;
   assert.equal(deletes(), 0);
+  const point = await callOk(client, "configuration_point", { scope: "home" });
 
   const applied = await callOk(client, "apply_native_change", change);
   assert.equal(applied.status, "applied", JSON.stringify(applied));
@@ -1793,6 +1801,22 @@ test("a physical device's card is deleted only once its controller no longer has
   assert.equal(deletes(), 1);
   const undo = await callError(client, "restore_native_change", change);
   assert.equal(undo.error.code, "restore_unsupported");
+  // A return of the whole home does not promise it either.
+  const { restore_plan: plan } = await callOk(client, "configuration_point", {
+    point_ref: point.point_ref,
+    compare: true,
+    plan_restore: true,
+    max_bytes: 32_768,
+  });
+  assert.ok(
+    plan.not_restorable.some(
+      ({ entity_ref, reason }) =>
+        entity_ref === accessoryRef(ZIGBEE_CLEAN_ACC) &&
+        reason === "physical_device_removed",
+    ),
+    JSON.stringify(plan),
+  );
+  assert.ok(!JSON.stringify(plan).includes(prepared.change_ref));
   assert.equal(
     hub.writes().some(({ method }) => method === "accessory.create"),
     false,

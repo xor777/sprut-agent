@@ -1,7 +1,7 @@
 // Virtual switches, buttons and sensors the owner asks for: virtual_device
-// creates one in a room, virtual_device_delete deletes one. What the hub
-// does with them was observed on the owner's hub, 3.0.0
-// (research/protocol/2026-10-23-virtual-devices.md).
+// creates one in a room, virtual_device_delete deletes one or the card a
+// physical device left. What the hub does with them was observed on the
+// owner's hub, 3.0.0 (research/protocol/2026-10-23-virtual-devices.md).
 import { newDependencyNext, nothingNew } from "./change-refs.mjs";
 import { CODE_DEPENDENCY_NOTE } from "./code-device-refs.mjs";
 import { nameWithinLimit } from "./native-values.mjs";
@@ -156,24 +156,17 @@ export function virtualDeviceOptionalCharacteristics(types, serviceType) {
   return [...types];
 }
 
-export function notAVirtualDevice() {
-  return new SprutHubError(
-    "not_a_virtual_device",
-    "This is a physical device; virtual_device_delete deletes only virtual devices. Nothing was written.",
-    "find_devices",
-  );
-}
-
 export function virtualDeviceContract(operation) {
   if (operation === VIRTUAL_DEVICE_DELETE) {
     return {
       write: "accessory.delete({id})",
-      target: "a virtual accessory's ref; a physical one is refused",
+      target:
+        "the ref of a virtual accessory, or of the card a physical one left on the hub after window_button Remove: its controller is read (LOADED) and no longer has the device. A device still there, even offline, is refused (device_in_controller), as is one whose controller could not tell (device_absence_unconfirmed)",
       dependencies:
-        "prepare reads what refers to the device: the BLOCK scenarios the hub lists for it, code scenarios that name it (code), its links, bridge exports and logic. With any, the result has tell_owner: name them and apply only after the owner confirms. Scenarios and code stay and no longer reach it; links and exports go with it. " +
+        "prepare reads what refers to the device: the BLOCK scenarios the hub lists for it, code scenarios that name it (code), its links, bridge exports and the home's own LOGIC assigned to it (the hub's built-in logic goes with any device and is not listed). With a tell_owner in the result, name them and apply only after the owner confirms; without it, apply. Scenarios and code stay and no longer reach it; links and exports go with it. " +
         CODE_DEPENDENCY_NOTE,
       restore:
-        "creates the device again with the same name, room, service types and optional characteristics: a new id, and the scenarios, links, export and logic are not put back on it (not_restored)",
+        "creates the device again with the same name, room, service types and optional characteristics: a new id, and the scenarios, links, export and logic are not put back on it (not_restored). A physical device's card has no undo: only pairing again",
     };
   }
   return {
@@ -217,17 +210,28 @@ const LIMITATIONS = {
   ],
 };
 
+const PHYSICAL_CARD_LIMITATIONS = [
+  "This was the card of a physical device: restore_native_change cannot put it back, only pairing the device again brings it back.",
+  CODE_DEPENDENCY_NOTE,
+];
+
 export const VIRTUAL_DEVICE_DUPLICATE_NOTE =
   "A virtual device of this name is already in this room (matching_devices). Tell the owner; apply only if they want a second one.";
 
 export const VIRTUAL_DEVICE_DEPENDENCIES_NOTE =
-  "Things refer to this device (dependencies). Name them to the owner and apply only after they confirm: its scenarios stay but no longer react to it or act on it, its links, bridge export and logic go, and undo brings back only a new device of the same name and type. Code with found_by accessory_id_list holds its id as a number in a list, which may only coincide.";
+  "Things refer to this device (dependencies). Name them to the owner and apply only after they confirm: its scenarios stay but no longer react to it or act on it, its links, bridge export and logic go, and undo brings back only a new device of the same name and type (a physical one: nothing). Code with found_by accessory_id_list holds its id as a number in a list, which may only coincide.";
 
 // The device's own services: the information service is the hub's.
 export function ownServices(accessory) {
   return (accessory.services ?? []).filter(
     ({ type }) => type !== "AccessoryInformation",
   );
+}
+
+// A LOGIC scenario of this home is assigned under its number as the type; the
+// hub's own logics have a name there (LightbulbControl).
+export function isHomeLogicType(type) {
+  return /^\d+$/.test(type);
 }
 
 // SprutHub 3.0.0 auto-attaches hub-default logics to some newly created
@@ -446,8 +450,10 @@ export function publicVirtualDeviceChange(change, { verification }) {
         }
       : {}),
     ...tail,
-    restore_supported: change.status === "applied",
-    limitations: LIMITATIONS[VIRTUAL_DEVICE_DELETE],
+    restore_supported: change.status === "applied" && !change.physical,
+    limitations: change.physical
+      ? PHYSICAL_CARD_LIMITATIONS
+      : LIMITATIONS[VIRTUAL_DEVICE_DELETE],
   };
 }
 

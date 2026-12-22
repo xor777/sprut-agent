@@ -1,12 +1,7 @@
 import { CATALOG_TEMPLATE_DELETE } from "./catalog-changes.mjs";
-import {
-  DASHBOARD_COLUMN_DELETE,
-  DASHBOARD_DELETE,
-} from "./dashboard-changes.mjs";
 import { SCENARIO_DELETE } from "./scenario-delete.mjs";
 import { sanitizeAgentOutput } from "./spruthub-client.mjs";
 import {
-  foundDependencies,
   hasDependencies,
   unreadDependencies,
   VIRTUAL_DEVICE_DELETE,
@@ -19,25 +14,34 @@ import { WINDOW_BUTTON } from "./window-buttons.mjs";
 
 const MAX_NAMES = 5;
 const MAX_NAME_LENGTH = 60;
+const PAIR_AGAIN = "Вернуть можно, только подключив устройство заново.";
 
-// The one rule of which changes wait for the owner's yes: the deletions that
-// take something else with them or do not come back, and the window buttons
-// marked requires_confirmation.
+// The one rule of which changes wait for the owner's yes: a deletion that
+// breaks something else, or may (what could not be read), and the other
+// changes marked requires_confirmation. That a deletion does not come back is
+// no reason to ask: the owner named what to delete.
 function needsOwner(change) {
+  const device = change.device_remove;
   switch (change.kind) {
     case SCENARIO_DELETE:
       return Object.keys(change.dependencies ?? {}).length > 0;
     case VIRTUAL_DEVICE_DELETE:
       return hasDependencies(change.dependencies);
-    case DASHBOARD_DELETE:
-    case DASHBOARD_COLUMN_DELETE:
-      return change.widget_count > 0;
     case CATALOG_TEMPLATE_DELETE:
-    case WINDOW_BUTTON:
       return change.requires_confirmation === true;
+    case WINDOW_BUTTON:
+      return device
+        ? hasDependencies(device.dependencies) ||
+            device.linked_accessories.length > 1 ||
+            isPartlyUnread(device)
+        : change.requires_confirmation === true;
     default:
       return false;
   }
+}
+
+function isPartlyUnread(device) {
+  return device.linked_accessories_unconfirmed || device.child_unread;
 }
 
 // The question to ask before this change is applied, or null when it needs
@@ -67,24 +71,11 @@ function questionLines(change) {
       return scenarioLines(snapshot, change.dependencies);
     case VIRTUAL_DEVICE_DELETE:
       return [
-        `Удалить виртуальное устройство ${placed(change.target_name, change.room_name)}?`,
+        `Удалить ${change.physical ? "" : "виртуальное "}устройство ${placed(change.target_name, change.room_name)}?`,
         ...dependencyLines(change.dependencies),
-        "Само устройство потом можно вернуть, эти связи нет.",
-      ];
-    case DASHBOARD_DELETE:
-      return [
-        `Удалить дашборд ${quoted(snapshot.name)}?`,
-        say(
-          snapshot.columns.flatMap(({ widgets }) => widgets),
-          "Вместе с ним уйд{ёт|ут} виджет{|ы:} %.",
-        ),
-        "Потом можно вернуть.",
-      ];
-    case DASHBOARD_COLUMN_DELETE:
-      return [
-        `Удалить колонку ${quoted(snapshot.name)} с дашборда ${quoted(change.dashboard_name)}?`,
-        say(snapshot.widgets, "Вместе с ней уйд{ёт|ут} виджет{|ы:} %."),
-        "Потом можно вернуть.",
+        change.physical
+          ? PAIR_AGAIN
+          : "Само устройство потом можно вернуть, эти связи нет.",
       ];
     case CATALOG_TEMPLATE_DELETE:
       return [
@@ -138,20 +129,14 @@ function windowButtonLines(change) {
   const linked = device.linked_accessories;
   const rooms = new Set(linked.map(({ room_name: room }) => room));
   const name = device.child_name ?? linked[0]?.name;
-  const unread =
-    device.linked_accessories_unconfirmed === true ||
-    device.child_unread === true;
   return [
     `Удалить устройство ${placed(name, rooms.size === 1 && [...rooms][0])}?`,
     (linked.length > 1 || linked.some((entry) => entry.name !== name)) &&
       say(linked, "Вместе с ним уйд{ёт|ут:} %."),
     ...dependencyLines(device.dependencies),
-    unread && "Хаб показал не всё, что связано с этим устройством.",
-    !unread &&
-      !foundDependencies(device.dependencies) &&
-      Object.keys(unreadDependencies(device.dependencies)).length === 0 &&
-      "Ни в сценариях, ни в связях его нет.",
-    "Вернуть потом не получится, только подключать к хабу заново.",
+    isPartlyUnread(device) &&
+      "Хаб показал не всё, что связано с этим устройством.",
+    PAIR_AGAIN,
   ];
 }
 
@@ -163,6 +148,7 @@ function dependencyLines(dependencies) {
     ways?.length > 0 && ways.every((way) => way === "accessory_id_list");
   const scenarios = [
     ...dependencies.scenarios,
+    ...dependencies.logics,
     ...code.filter((entry) => !isGuess(entry)),
   ];
   const guesses = code.filter(isGuess);
@@ -172,7 +158,6 @@ function dependencyLines(dependencies) {
     say(guesses, "Возможно, оно нужно и сценари{ю|ям:} %."),
     say(linked, "Пропадёт связь с устройств{ом|ами:} %."),
     say(dependencies.bridges, "Пропадёт из мост{а|ов:} %."),
-    say(dependencies.logics, "Сним{ется|утся} логик{а|и:} %."),
     Object.keys(unreadDependencies(dependencies)).length > 0 &&
       "Часть сценариев или мостов проверить не получилось.",
   ];
@@ -227,9 +212,12 @@ function quoted(name) {
 
 // ---- What the agent is told ------------------------------------------------
 
-// A prepared change that waits for the owner leads straight to apply: the
-// question in words (tell_owner) would be a second one.
-export function withApplyAsking({ tell_owner: _, ...result }) {
+// A prepared deletion or button leads straight to apply, which asks the owner
+// itself or has nothing to ask: their tell_owner would be a second question.
+export function withApplyAsking(change, prepared) {
+  if (!/_delete$|^window_button$/.test(change.kind)) return prepared;
+  const { tell_owner: _, ...result } = prepared;
+  if (!ownerQuestion(change)) return result;
   return {
     ...result,
     owner_confirmation:

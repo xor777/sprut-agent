@@ -271,7 +271,7 @@ export function dashboardContract(operation) {
         write: "dashboard.delete({id})",
         fields: { target_ref: "dashboard_ref", reason: "required" },
         confirmation:
-          "if widget_count > 0, prepare returns tell_owner with no next call until owner confirms.",
+          "if widget_count > 0, prepare returns tell_owner with no next call until owner confirms; without tell_owner, apply.",
         restore:
           "recreates dashboard, columns and widgets under a new dashboard ID, skipping widgets whose devices or shortcut dashboards no longer exist (reported in skipped_widgets), and puts it back into the shortcuts of other dashboards that the hub took it out of, except those changed since (reported in skipped_shortcuts).",
         restore_supported: true,
@@ -315,7 +315,7 @@ export function dashboardContract(operation) {
         write: "dashboardColumn.delete({dashboardId,id})",
         fields: { target_ref: "dashboard_column_ref", reason: "required" },
         confirmation:
-          "cascades widgets in the column; if widget_count > 0, prepare returns tell_owner with no next call.",
+          "cascades widgets in the column; if widget_count > 0, prepare returns tell_owner with no next call; without tell_owner, apply.",
         restore:
           "recreates column and widgets if the parent dashboard still exists (refuses dashboard_missing), skipping widgets whose devices or shortcut dashboards are gone.",
         restore_supported: true,

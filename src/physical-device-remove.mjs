@@ -1,5 +1,6 @@
-import { readRoomOrNull } from "./change-refs.mjs";
+import { configuredHomeRef, readRoomOrNull } from "./change-refs.mjs";
 import {
+  isHubNotFound,
   isHubReadFailure,
   SprutHubError,
   sanitizeNativeData,
@@ -162,6 +163,54 @@ export async function auditPhysicalDeviceRemove({
       linked_accessories_unconfirmed: linkedAccessoriesUnconfirmed,
     },
   };
+}
+
+// After Remove the hub keeps the device's card, offline and without a
+// deviceWindow (2026-12-22-device-card-delete), and accessory.delete takes it.
+// It would take the card of any device, so the controller must run and no
+// longer have this one: a device that is only offline is still in its list.
+export async function requireLeftoverCard(client, accessory) {
+  const { extensionKey, deviceId, deviceWindow } = accessory;
+  const unconfirmed = (why) =>
+    new SprutHubError(
+      "device_absence_unconfirmed",
+      `This is a physical device, and only the card of one its controller no longer has can be deleted; ${why}. Nothing was written.`,
+      "get_entity",
+    );
+  if (!extensionKey || !deviceId) {
+    throw unconfirmed("SprutHub does not name this one's controller");
+  }
+  const read = (method, key) =>
+    client[method](client.selectedSerial(), key, Date.now() + client.timeoutMs);
+  const goneWindow = (error) => {
+    if (!isHubNotFound(error)) throw error;
+    return null;
+  };
+  let isPresent;
+  try {
+    const { extension } = await read("nativeExtension", extensionKey);
+    if (extension.state !== "LOADED" || extension.enabled !== true) {
+      throw unconfirmed("the controller is off or not loaded now");
+    }
+    const { children } = await read("nativeExtensionChildren", extensionKey);
+    isPresent =
+      children.some(({ id }) => id === deviceId) ||
+      (Boolean(deviceWindow) &&
+        (await read("nativeWindow", deviceWindow).catch(goneWindow)) !== null);
+  } catch (error) {
+    if (error.hubError === undefined) throw error;
+    throw unconfirmed("the controller could not be read: try again later");
+  }
+  if (isPresent) {
+    throw new SprutHubError(
+      "device_in_controller",
+      "This physical device is still in its controller, offline or not: remove it there first with window_button Remove on its device window, then delete the card that stays. Nothing was written.",
+      "prepare_native_change",
+      deviceWindow && {
+        device_window_ref: `${configuredHomeRef(client.selectedSerial())}/window/${encodeURIComponent(deviceWindow)}`,
+      },
+    );
+  }
 }
 
 export function assertNoNewTransientUnread(current, prepared) {
@@ -334,7 +383,8 @@ function sanitizeDependencies(dependencies) {
           })),
         }
       : {}),
-    logics: (dependencies.logics ?? []).map(({ name }) => ({
+    logics: (dependencies.logics ?? []).map(({ ref, name }) => ({
+      ref,
       name: sanitizeText(name),
     })),
   };

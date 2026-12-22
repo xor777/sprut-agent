@@ -22,6 +22,7 @@ import {
   SprutHubError,
   sanitizeNativeData,
 } from "./spruthub-client.mjs";
+import { VIRTUAL_DEVICE_DELETE } from "./virtual-device.mjs";
 import {
   inspectXiaomiJoin,
   observeXiaomiJoinEffect,
@@ -256,7 +257,7 @@ export function windowButtonContract(inspected = null) {
         window: "Controller/(zigbee|xiaomi)_<id>/Child/<child>/",
         buttons: {
           Remove:
-            "BUTTON_DANGER; audits linked accessories and dependencies (BLOCK, code/id lists, links, bridges, logics), always returns tell_owner for one owner confirmation, refuses ZigBee coordinator (short address 0000); requires physical re-pairing to bring back",
+            "BUTTON_DANGER; audits linked accessories and dependencies (BLOCK, code/id lists, links, bridges, logics), returns tell_owner for one owner confirmation where the client cannot ask the owner itself, refuses ZigBee coordinator (short address 0000); the device's card may stay on the hub (accessories_remaining): next deletes it, unless the device is to be paired again; requires physical re-pairing to bring back",
         },
       },
     },
@@ -917,6 +918,7 @@ export function publicWindowButtonChange(change, { verification } = {}) {
     ...(change.conflict_reason
       ? { conflict_reason: change.conflict_reason }
       : {}),
+    ...remainingCardNext(change),
     ...newDependencyNext(change),
     restore_supported: false,
     limitations: [
@@ -924,7 +926,7 @@ export function publicWindowButtonChange(change, { verification } = {}) {
       ...(isDeviceRemove
         ? [
             "Removing a physical device cannot be undone automatically with restore_native_change; bringing it back requires physical re-pairing.",
-            "Live SprutHub response and events for removing a physical ZigBee or Xiaomi child have not yet been observed on a live hub (only the Remove button wire format was observed live on a temporary scenario on 25.11.2026).",
+            "On the owner's hub Remove left the card of a ZigBee lamp behind, offline (22.12.2026); removing a Xiaomi child has not been observed.",
             "Scenarios and code still mentioning removed accessory IDs remain on the hub and will no longer reach the device.",
             CODE_DEPENDENCY_NOTE,
           ]
@@ -951,6 +953,30 @@ export function publicWindowButtonChange(change, { verification } = {}) {
       ...readbackErrorLimitation(change),
       "An unknown outcome after a lost reply is never resent automatically; check get_native_change before preparing a new press.",
     ],
+  };
+}
+
+// Remove takes the device out of its controller; the hub keeps its cards.
+function remainingCardNext(change) {
+  const cards = change.observed_effect?.accessories_remaining ?? [];
+  if (
+    !change.native_write_sent ||
+    change.last_verification?.result !== "device_removal_partial" ||
+    cards.length === 0
+  ) {
+    return {};
+  }
+  return {
+    message: `The device left its controller, but ${cards.length} card(s) of it stay on the hub (observed_effect.accessories_remaining): it is not deleted whole. To get rid of it, delete each card; next is the first. To pair it again (a new template), keep them.`,
+    next: {
+      tool: "prepare_native_change",
+      arguments: {
+        operation: VIRTUAL_DEVICE_DELETE,
+        target_ref: cards[0],
+        reason: change.reason,
+      },
+      when: "the owner wants to get rid of the device, not to pair it again",
+    },
   };
 }
 

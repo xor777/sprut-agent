@@ -232,6 +232,7 @@ import {
   auditPhysicalDeviceRemove,
   physicalDeviceRemoveDrifted,
   physicalDeviceRemoveTellOwner,
+  requireLeftoverCard,
 } from "./physical-device-remove.mjs";
 import {
   accessoryPlacementMatches,
@@ -308,7 +309,7 @@ import {
   foundDependencies,
   hasDependencies,
   isDefaultServiceLogic,
-  notAVirtualDevice,
+  isHomeLogicType,
   ownServices,
   recreateServices,
   sameCreatedDevice,
@@ -665,7 +666,7 @@ export class AutomationService {
       const change = await this.#requireNativeChange(
         parseNativeChangeRef(result.change_ref),
       );
-      if (ownerQuestion(change)) result = withApplyAsking(result);
+      result = withApplyAsking(change, result);
     }
     // A prepared change the request asks for is applied without asking the
     // owner again; one the owner must hear of first (tell_owner) is not.
@@ -1278,7 +1279,8 @@ export class AutomationService {
     const changed = await this.#changedCreatedDevice(change, accessory);
     if (changed) return changed;
     const dependencies = await this.#accessoryDependencies(accessory, {
-      ignoreDefaultLogics: change.created_default_logics,
+      isHubLogic: (sId, logic) =>
+        isDefaultServiceLogic(sId, logic, change.created_default_logics),
     });
     if (foundDependencies(dependencies)) {
       return this.#finishNative(change, "conflict", undefined, {
@@ -1355,8 +1357,13 @@ export class AutomationService {
 
   // What refers to an accessory: the scenarios the hub lists for it,
   // the devices its characteristics are linked with, the bridges that
-  // export it, the logic assigned to its services, and code mentions.
-  async #accessoryDependencies(accessory, { ignoreDefaultLogics } = {}) {
+  // export it, the logic assigned to its services, and code mentions. The
+  // hub's own logics come and go with a service: a deletion counts only this
+  // home's LOGIC scenarios, whose type is their number.
+  async #accessoryDependencies(
+    accessory,
+    { isHubLogic = (_, { type }) => !isHomeLogicType(type) } = {},
+  ) {
     const homeRef = configuredHomeRef(this.hubSerial);
     const services = ownServices(accessory);
     const scenarios = (
@@ -1402,10 +1409,11 @@ export class AutomationService {
         aId: accessory.id,
         sId: service.sId,
       })) {
-        if (isDefaultServiceLogic(service.sId, logic, ignoreDefaultLogics)) {
-          continue;
-        }
+        if (isHubLogic(service.sId, logic)) continue;
         logics.push({
+          ...(isHomeLogicType(logic.type)
+            ? { ref: `${homeRef}/scenario/${logic.type}` }
+            : {}),
           name:
             typeof logic.name === "string" ? logic.name : String(logic.type),
         });
@@ -1446,11 +1454,12 @@ export class AutomationService {
     };
   }
 
-  // «Удали кнопку Десерт».
+  // «Удали кнопку Десерт», and the card a physical device left on the hub.
   async #prepareVirtualDeviceDelete(input) {
     const { id } = parseAccessoryRef(input.target_ref, this.hubSerial);
     const accessory = await this.client.getAccessory(id);
-    if (accessory.virtual !== true) throw notAVirtualDevice();
+    const physical = accessory.virtual !== true;
+    if (physical) await requireLeftoverCard(this.client, accessory);
     const [room, dependencies] = await Promise.all([
       this.client.getRoom(accessory.roomId),
       this.#accessoryDependencies(accessory),
@@ -1460,6 +1469,7 @@ export class AutomationService {
     const change = {
       id: this.store.newId(),
       kind: VIRTUAL_DEVICE_DELETE,
+      ...(physical ? { physical } : {}),
       status: "prepared",
       home_ref: homeRef,
       reason: input.reason,
@@ -1537,6 +1547,7 @@ export class AutomationService {
         last_verification: freshVerification("dependencies_changed"),
       });
     }
+    if (change.physical) await requireLeftoverCard(this.client, accessory);
     await this.#persistNativeIntent(change, "applying", "apply");
     return this.#deleteVirtualDevice(change, id, "not_applied");
   }
@@ -3820,6 +3831,13 @@ export class AutomationService {
       return this.#restoreVirtualDevice(change);
     }
     if (change.kind === VIRTUAL_DEVICE_DELETE) {
+      if (change.physical) {
+        throw new SprutHubError(
+          "restore_unsupported",
+          "The card of a physical device cannot be put back with restore_native_change; bringing the device back requires pairing it again.",
+          "get_native_change",
+        );
+      }
       return this.#restoreVirtualDeviceDelete(change);
     }
     if (isDashboardChangeKind(change.kind)) {
