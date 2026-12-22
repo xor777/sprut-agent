@@ -49,8 +49,10 @@ export const MAX_AGE_MS = 5 * 60_000;
 // The owner's hub pushes 14 to 25 events a minute at rest
 // (2026-10-13-voice-latency-baseline, section 5;
 // 2026-10-13-structure-events); in a home that pushes fewer, an answer
-// after a quiet minute costs the whole read it cost before this state.
-const QUIET_MS = 60_000;
+// after a quiet minute costs the whole read it cost before this state. A
+// connection over which nothing at all came this long takes no new requests
+// either (SprutHubClient #retireIfSilent).
+export const QUIET_MS = 60_000;
 // Accessories read again one by one before an answer; past that one whole
 // read is cheaper (accessory.get about 90 ms each on the owner's hub, the
 // whole home 245 ms; 81 parallel reads took about 9 s,

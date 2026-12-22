@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { WebSocket, WebSocketServer } from "ws";
@@ -25,6 +25,9 @@ const projectRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
 );
+const clockModule = pathToFileURL(
+  path.join(projectRoot, "test/support/shifted-clock.mjs"),
+).href;
 const homeRef = "spruthub://hub/sim-apartment-01";
 const hallLight = `${homeRef}/accessory/12`;
 const floorLamp = `${homeRef}/accessory/16`;
@@ -155,6 +158,11 @@ async function startRelay(hub) {
     silence() {
       for (const connection of connections) connection.silent = true;
     },
+    // The far side of every open connection reads nothing more and answers
+    // nothing, not even a close.
+    halfOpen() {
+      for (const socket of server.clients) socket._socket.pause();
+    },
     // Every open connection stops passing requests to the hub and stays
     // open while the hub's events still come over it, as from a hub that
     // keeps pushing events but no longer answers there.
@@ -168,17 +176,21 @@ async function startRelay(hub) {
   };
 }
 
-async function setup(t) {
-  const hub = await startSimulatedHub(await loadHomeFixture("apartment"), {
-    eventEveryMs: EVENT_EVERY_MS,
-  });
+// With clockStepMs shiftClock moves the server's clock that far forward, as
+// a sleep of the machine does; with events: false the hub is as quiet as a
+// home in which nothing happens.
+async function setup(t, { clockStepMs, events = true } = {}) {
+  const hub = await startSimulatedHub(
+    await loadHomeFixture("apartment"),
+    events ? { eventEveryMs: EVENT_EVERY_MS } : {},
+  );
   const relay = await startRelay(hub);
   const stateDirectory = await mkdtemp(
     path.join(tmpdir(), "sprut-agent-hub-connection-"),
   );
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: ["src/server.mjs"],
+    args: [...(clockStepMs ? ["--import", clockModule] : []), "src/server.mjs"],
     cwd: projectRoot,
     env: {
       PATH: process.env.PATH,
@@ -186,6 +198,7 @@ async function setup(t) {
       SPRUTHUB_URL: relay.url,
       SPRUTHUB_TIMEOUT_MS: String(TIMEOUT_MS),
       SPRUT_AGENT_STATE_DIR: stateDirectory,
+      ...(clockStepMs ? { SPRUT_TEST_CLOCK_STEP_MS: String(clockStepMs) } : {}),
     },
     stderr: "pipe",
   });
@@ -201,7 +214,15 @@ async function setup(t) {
     const result = await client.callTool({ name, arguments: args });
     return { result, at: Date.now() };
   };
-  return { hub, relay, call };
+  const shiftClock = async () => {
+    const shifted = once(transport.stderr, "data");
+    process.kill(transport.pid, "SIGUSR2");
+    assert.match(String(await shifted), /clock shifted/);
+  };
+  const exited = new Promise((resolve) => {
+    client.onclose = resolve;
+  });
+  return { hub, relay, call, shiftClock, exited, pid: transport.pid };
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -382,6 +403,182 @@ test(
     assert.equal(relay.connections[1].closedAt, null);
   },
 );
+
+const SLEEP_MS = 8 * 3_600_000;
+const QUIET_STEP_MS = 90_000;
+const updatesOf = (hub) =>
+  hub.writes().filter(({ method }) => method === "characteristic.update");
+const switchFloorLampOff = {
+  home_ref: homeRef,
+  commands: [{ target_ref: floorLampOn, value: false }],
+  reason: "Выключить торшер",
+};
+
+// A laptop that slept wakes to a connection that is gone without a close.
+// The first request after it, a command said to a voice assistant, must not
+// spend its time on that connection.
+test(
+  "the first calls after a sleep are answered over one new connection, and a command goes out once",
+  BOUNDED,
+  async (t) => {
+    const { hub, relay, call, shiftClock } = await setup(t, {
+      clockStepMs: SLEEP_MS,
+    });
+    assertAnswered(await call("home_overview", {}));
+    assert.equal(relay.connections.length, 1);
+    relay.silence();
+    await shiftClock();
+
+    const calls = await Promise.all([
+      call("find_devices", { home_ref: homeRef, query: "торшер" }),
+      call("send_device_commands", switchFloorLampOff),
+      call("get_entity", { entity_ref: hallLight }),
+    ]);
+
+    for (const outcome of calls) assertAnswered(outcome);
+    assert.equal(
+      calls[1].result.structuredContent.results[0].status,
+      "applied",
+    );
+    assert.equal(updatesOf(hub).length, 1);
+    const [slept, fresh, ...more] = relay.connections;
+    assert.deepEqual(more, []);
+    await within(TIMEOUT_MS, slept.closed, "closing the connection of before");
+    // The home is read once for these calls, not once per connection.
+    assert.equal(
+      fresh.requests.filter(({ method }) => method === "accessory.list").length,
+      1,
+    );
+    const again = await call("find_devices", {
+      home_ref: homeRef,
+      query: "торшер",
+    });
+    assertAnswered(again);
+    assert.equal(relay.connections.length, 2);
+  },
+);
+
+test(
+  "a request already on a connection that went quiet still gets its answer there",
+  BOUNDED,
+  async (t) => {
+    const { relay, call, shiftClock } = await setup(t, {
+      clockStepMs: QUIET_STEP_MS,
+      events: false,
+    });
+    assertAnswered(await call("get_entity", { entity_ref: floorLamp }));
+    const held = relay.hold(accessoryRead(12));
+    const waiting = call("get_entity", { entity_ref: hallLight });
+    await held.requested;
+    await shiftClock();
+
+    const beside = await call("get_entity", { entity_ref: floorLamp });
+
+    assertAnswered(beside);
+    assert.equal(relay.connections.length, 2);
+    const [quiet, fresh] = relay.connections;
+    assert.equal(quiet.closedAt, null);
+    assert(fresh.requests.length > 0);
+    held.release();
+    const waited = await waiting;
+    assertAnswered(waited);
+    assert.equal(waited.result.structuredContent.entity.ref, hallLight);
+    await within(TIMEOUT_MS, quiet.closed, "closing after the last answer");
+  },
+);
+
+// A home in which nothing happens sends nothing either. That costs one new
+// connection per quiet minute, not one per call, and a running watch keeps
+// the connection its subscriptions are on.
+test(
+  "in a quiet home a new connection opens once per quiet minute and a running watch stays on its own",
+  BOUNDED,
+  async (t) => {
+    const { hub, relay, call, shiftClock } = await setup(t, {
+      clockStepMs: QUIET_STEP_MS,
+      events: false,
+    });
+    assertAnswered(await call("get_entity", { entity_ref: floorLamp }));
+    const started = await call("read_hub_log", {
+      home_ref: homeRef,
+      watch: {
+        characteristic_refs: [floorLampOn],
+        scenario_ref: `${homeRef}/scenario/9`,
+        seconds: 300,
+      },
+    });
+    assertAnswered(started);
+    const { observation_ref: watch } = started.result.structuredContent;
+    assert.equal(relay.connections.length, 2);
+    await shiftClock();
+
+    for (let read = 0; read < 3; read += 1) {
+      assertAnswered(await call("get_entity", { entity_ref: floorLamp }));
+    }
+    assert.equal(relay.connections.length, 3);
+    const watching = relay.connections[1];
+    assert.equal(watching.closedAt, null);
+
+    hub.changeByHand({
+      aId: 16,
+      sId: 13,
+      cId: 14,
+      value: { boolValue: false },
+    });
+    await sleep(150);
+    const stopped = await call("read_hub_log", {
+      observation_ref: watch,
+      stop: true,
+    });
+    assertAnswered(stopped);
+    const result = stopped.result.structuredContent;
+    assert.deepEqual(
+      result.events.map(({ ref, value }) => [ref, value.value]),
+      [[floorLampOn, false]],
+    );
+    assert.equal(result.cleanup.status, "unsubscribed");
+    assert.deepEqual(watching.requests.map(({ method }) => method).slice(-2), [
+      "scenario.unsubscribe",
+      "log.unsubscribe",
+    ]);
+    assert.equal(relay.connections.length, 3);
+  },
+);
+
+// The far side of a connection that is gone answers no close either: the
+// client that started this server waits for it to exit.
+for (const { name, watch } of [
+  { name: "a connection that answers no close", watch: false },
+  { name: "such a connection of a running watch", watch: true },
+]) {
+  test(
+    `the server exits soon after SIGTERM with ${name}`,
+    BOUNDED,
+    async (t) => {
+      const { relay, call, exited, pid } = await setup(t);
+      assertAnswered(await call("get_entity", { entity_ref: floorLamp }));
+      if (watch) {
+        assertAnswered(
+          await call("read_hub_log", {
+            home_ref: homeRef,
+            watch: {
+              characteristic_refs: [floorLampOn],
+              scenario_ref: `${homeRef}/scenario/9`,
+              seconds: 300,
+            },
+          }),
+        );
+      }
+      relay.halfOpen();
+
+      const asked = Date.now();
+      process.kill(pid, "SIGTERM");
+      await within(2 * TIMEOUT_MS, exited, "the exit");
+
+      assert(Date.now() - asked < 2 * TIMEOUT_MS);
+    },
+  );
+}
 
 // The owner's hub pushes events to every socket, so a connection that still
 // carries frames may no longer answer requests.

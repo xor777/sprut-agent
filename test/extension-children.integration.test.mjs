@@ -1362,10 +1362,22 @@ test("empty notification children stay empty and keep provider status when the c
     arguments: { entity_ref: telegramRef, include: ["children"] },
   });
   assert.equal(missingProvider.isError, true);
+  // The hub's «Not found» says that the provider is gone: the answer names
+  // the list of what is there.
   assert.equal(
     missingProvider.structuredContent.error.code,
-    "request_rejected",
+    "entity_not_found",
   );
+  const { next } = missingProvider.structuredContent;
+  assert.deepEqual(next, {
+    tool: "home_overview",
+    arguments: { home_ref: homeRef, list: "extensions" },
+  });
+  const providers = await client.callTool({
+    name: next.tool,
+    arguments: next.arguments,
+  });
+  assert.equal(providers.isError, undefined, providers.content[0]?.text);
   assert.equal(
     Object.hasOwn(missingProvider.structuredContent, "entity"),
     false,

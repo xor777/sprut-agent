@@ -797,6 +797,93 @@ test("relations of the corridor light list only its own roles with branch, value
   assertReadOnly(hub);
 });
 
+// A ref kept from an earlier answer may name what the owner has removed
+// since. The hub answers it with an error (-32603 «Not found»); get: null is
+// the protocol's other form of the same answer.
+for (const { name, prepare } of [
+  { name: "as the hub refuses it", prepare: undefined },
+  { name: "as get: null", prepare: (hub) => hub.answerMissingWithNull() },
+]) {
+  test(`a removed device or room is answered as not found with where to look next, ${name}`, async (t) => {
+    const { hub, client } = await setup(t, prepare);
+    const devices = {
+      tool: "find_devices",
+      arguments: { home_ref: homeRef },
+    };
+    const gone = `${homeRef}/accessory/9999`;
+    for (const [entityRef, next] of [
+      [gone, devices],
+      [`${gone}/service/13`, devices],
+      [`${gone}/service/13/characteristic/14`, devices],
+      [`${gone}/service/13/logic/9`, devices],
+      [
+        `${homeRef}/room/9999`,
+        { tool: "home_overview", arguments: { home_ref: homeRef } },
+      ],
+      [
+        `${homeRef}/accessory/16/service/99`,
+        {
+          tool: "get_entity",
+          arguments: { entity_ref: `${homeRef}/accessory/16` },
+        },
+      ],
+    ]) {
+      const result = await client.callTool({
+        name: "get_entity",
+        arguments: { entity_ref: entityRef },
+      });
+      assert.equal(result.isError, true, entityRef);
+      const { error, next: offered } = result.structuredContent;
+      assert.equal(error.code, "entity_not_found", entityRef);
+      assert.equal(error.action, next.tool, entityRef);
+      assert.deepEqual(offered, next, entityRef);
+      const followed = await client.callTool({
+        name: offered.tool,
+        arguments: offered.arguments,
+      });
+      assert.equal(followed.isError, undefined, followed.content[0]?.text);
+    }
+
+    const command = await client.callTool({
+      name: "send_device_commands",
+      arguments: {
+        home_ref: homeRef,
+        commands: [
+          {
+            target_ref: `${gone}/service/13/characteristic/14`,
+            value: false,
+          },
+        ],
+        reason: "Выключить удалённую лампу",
+      },
+    });
+    assert.equal(command.isError, true);
+    assert.equal(
+      command.structuredContent.invalid_commands[0].code,
+      "entity_not_found",
+      JSON.stringify(command.structuredContent),
+    );
+    assertReadOnly(hub);
+  });
+}
+
+test("an internal error of the hub on a read by ref is not told as a removed device or room", async (t) => {
+  const { hub, client } = await setup(t);
+  for (const [entityRef, method] of [
+    [`${homeRef}/accessory/16`, "accessory.get"],
+    [`${homeRef}/room/3`, "room.get"],
+  ]) {
+    hub.refuseNext(method, { code: -32603, message: "Internal error" });
+    const refused = await client.callTool({
+      name: "get_entity",
+      arguments: { entity_ref: entityRef },
+    });
+    assert.equal(refused.isError, true);
+    assert.equal(refused.structuredContent.error.code, "request_rejected");
+    await read(client, { entity_ref: entityRef });
+  }
+});
+
 test("a large room gives its size and hands the device list to find_devices", async (t) => {
   const study = `${homeRef}/room/7`;
   const { hub, client } = await setup(t, (hub) => {

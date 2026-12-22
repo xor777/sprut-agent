@@ -1239,6 +1239,14 @@ function notFound(what) {
   return new SimulatorError(-32603, `Not found: '${what}'`);
 }
 
+// A get of an accessory or a room the home lacks: the live -32603 «Not
+// found: 'Accessory 170'» (2026-10-23-virtual-devices 22), or null after
+// answerMissingWithNull.
+function missingRead(state, what) {
+  if (state.missingAsNull) return null;
+  throw notFound(what);
+}
+
 function invalidParams(message) {
   return new SimulatorError(-32602, message);
 }
@@ -1364,6 +1372,7 @@ export async function startSimulatedHub(
   state.faultEvents = [];
   // Characteristics the owner changed by hand (changeByHand), with the time.
   state.handChanges = [];
+  state.missingAsNull = false;
   state.pending = new Set();
   // Timers of the hub's own later steps (a search ending, a device joining);
   // close() clears them.
@@ -1642,6 +1651,12 @@ export async function startSimulatedHub(
       queue.push(LOST_REQUEST);
       refusals.set(method, queue);
     },
+    // From now on accessory.get and room.get of what the home lacks answer
+    // get: null, which the protocol allows and no live hub was seen to do,
+    // instead of the live -32603 «Not found».
+    answerMissingWithNull: () => {
+      state.missingAsNull = true;
+    },
     // Replies to this method from now on are sent ms after the request is
     // handled; 0 sends them at once again.
     delayReplies: (method, ms) => {
@@ -1668,13 +1683,16 @@ export async function startSimulatedHub(
     // is recorded, so a grader tells it apart from the MCP server's writes.
     changeByHand: ({ aId, sId, cId, value }) => {
       const characteristic = requireCharacteristic(state, { aId, sId, cId });
+      // Taken before the value's event goes out: a client may receive it in
+      // the same millisecond the change is recorded.
+      const at = new Date().toISOString();
       writeValue(
         state,
         characteristic,
         checkedValue(characteristic.control, value),
       );
       state.handChanges.push({
-        at: new Date().toISOString(),
+        at,
         // Requests the hub had received by then: later ones have a larger seq.
         after_seq: requests.length,
         aId,
@@ -1925,9 +1943,10 @@ const HANDLERS = {
   "server.ping": () => ({}),
 
   "room.list": (state) => ({ rooms: state.rooms }),
+  // A missing room: -32603 with this text (2026-09-11-device-placement).
   "room.get": (state, { id }) =>
-    // A missing room is null here; the live form of that answer is unknown.
-    state.rooms.find((room) => room.id === id) ?? null,
+    state.rooms.find((room) => room.id === id) ??
+    missingRead(state, "Комната уже не существует"),
   "room.create": (state, { name }) => {
     if (typeof name !== "string" || name.trim().length === 0) {
       throw invalidParams("Room name is required");
@@ -1977,7 +1996,7 @@ const HANDLERS = {
   }),
   "accessory.get": (state, { id }) => {
     const accessory = state.accessories.find((item) => item.id === id);
-    if (!accessory) return null;
+    if (!accessory) return missingRead(state, `Accessory ${id}`);
     const { lastUpdate, ...reply } = withNotify(accessory);
     return lastUpdate === null ? reply : { ...reply, lastUpdate };
   },

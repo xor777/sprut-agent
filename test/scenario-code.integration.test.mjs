@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -59,7 +59,19 @@ async function setup(t, patch = (fixture) => fixture) {
     await hub.close();
     await rm(stateDirectory, { recursive: true, force: true });
   });
-  return { hub, client };
+  return { hub, client, stateDirectory };
+}
+
+async function filesUnder(directory) {
+  const entries = await readdir(directory, {
+    recursive: true,
+    withFileTypes: true,
+  });
+  const files = entries.filter((entry) => entry.isFile());
+  const texts = await Promise.all(
+    files.map((file) => readFile(path.join(file.parentPath, file.name))),
+  );
+  return texts.join("\n");
 }
 
 async function call(client, name, args) {
@@ -520,6 +532,168 @@ test("a GLOBAL whose code reads as [REDACTED] is not rewritten: the agent cannot
   assert.equal(refused.error.code, "hidden_code");
   assert.deepEqual(writesSince(hub, sentBefore), []);
   assert.equal(scenarioOf(hub, COLOR_SCENES).data, keyed);
+});
+
+// Made-up secrets in the forms a request to a service outside the home
+// carries them.
+const BOT_TOKEN = `7012345678:AAH${"f4kE_t0k-n".repeat(3)}xy`;
+const OAUTH_TOKEN = "y0_AgAAAABf4k3f4k3f4k3f4k3f4k3";
+const API_KEY = "f4k3a91cf4k3a91cf4k3a91c";
+const basic = (pair) => Buffer.from(pair).toString("base64");
+const SECRET_CODE = [
+  [
+    "a bot token in a constant",
+    BOT_TOKEN,
+    `const TG = "${BOT_TOKEN}";\nHttpClient.GET("https://api.telegram.org/bot" + TG + "/sendMessage").send();`,
+  ],
+  [
+    "a bot token as an argument",
+    BOT_TOKEN,
+    `global.notify('${BOT_TOKEN}', 12345, "Протечка");`,
+  ],
+  [
+    "a Basic value in a constant",
+    basic("admin:f4k3-pass"),
+    `const access = "Basic ${basic("admin:f4k3-pass")}";`,
+  ],
+  [
+    "a Basic value of a Russian password",
+    basic("админ:пароль"),
+    `request.header(NAME, "basic ${basic("админ:пароль")}");`,
+  ],
+  [
+    "an OAuth value in a constant",
+    OAUTH_TOKEN,
+    `const access = "OAuth ${OAUTH_TOKEN}";`,
+  ],
+  [
+    "a key of a header call",
+    API_KEY,
+    `HttpClient.GET(url).header("X-API-Key", "${API_KEY}").send();`,
+  ],
+  [
+    "a key of a header call over lines, in other quotes",
+    API_KEY,
+    `request.setRequestHeader(\n  'X-Auth-Token',\n  \`${API_KEY}\`,\n);`,
+  ],
+  [
+    "an authorization of a headers object",
+    API_KEY,
+    `headers.set("Authorization", "Token ${API_KEY}");`,
+  ],
+  [
+    "a pair in a list of headers",
+    API_KEY,
+    `const headers = [["Accept", "text/plain"], ["X-API-Key", "${API_KEY}"]];`,
+  ],
+  [
+    "a pair under a call of another name",
+    API_KEY,
+    `request.set("Api-Key", "${API_KEY}");`,
+  ],
+];
+
+test("a secret that scenario code sends to a service is hidden from every answer and from a saved point", async (t) => {
+  const { hub, client, stateDirectory } = await setup(t);
+  const stored = scenarioOf(hub, COLOR_SCENES);
+  const scene = scenarioOf(hub, OCEAN);
+  const sceneRef = `${homeRef}/scenario/${OCEAN}`;
+  for (const [form, secret, code] of SECRET_CODE) {
+    stored.data = code;
+    const read = await call(client, "get_entity", {
+      entity_ref: globalRef,
+      include: ["configuration"],
+    });
+    assert.equal(read.entity.configuration.value, "[REDACTED]", form);
+    const refused = await refusal(client, "prepare_native_change", {
+      operation: "logic_source_update",
+      target_ref: globalRef,
+      source: "global.COLOR_SCENE_LIGHTS = [15, 26];\n",
+      reason: "Добавить ночник",
+    });
+    assert.equal(refused.error.code, "hidden_code", form);
+
+    // The code of one step hides that step alone.
+    scene.data = JSON.stringify(sceneData(code));
+    const block = await call(client, "get_entity", {
+      entity_ref: sceneRef,
+      include: ["configuration"],
+    });
+    const [step] = codeSteps(block.entity.configuration.value.targets);
+    assert.equal(step.code, "[REDACTED]", form);
+    const [condition] =
+      block.entity.configuration.value.targets[0].if.conditions;
+    assert.equal(condition.aId, 39, form);
+
+    const point = await call(client, "configuration_point", {
+      entity_refs: [globalRef, sceneRef],
+      note: "Перед правкой",
+    });
+    const shown = await call(client, "configuration_point", {
+      point_ref: point.point_ref,
+    });
+    assert.equal(
+      [read, refused, block, point, shown].some((answer) =>
+        JSON.stringify(answer).includes(secret),
+      ),
+      false,
+      form,
+    );
+    assert.equal(
+      (await filesUnder(stateDirectory)).includes(secret),
+      false,
+      form,
+    );
+  }
+});
+
+// A match hides the whole code and keeps the agent from editing it, so what
+// only looks like a secret must not match.
+test("scenario code that names tokens and headers but holds none stays readable and editable", async (t) => {
+  const { hub, client } = await setup(t);
+  const stored = scenarioOf(hub, COLOR_SCENES);
+  for (const code of [
+    // Times, ids and long numbers beside colons.
+    'const evening = "18:30:00";\nconst until = "2026-12-31T23:59:59+03:00";',
+    'const lamp = "accessory:1234567:characteristic:14";\nconst mac = "00:15:8d:00:04:a1:b2:23";',
+    "const ids = { 1234567: 15, 12345678: 16 };",
+    'log.info("1234567890:заголовок и ещё много обычного текста после двоеточия");',
+    'const file = "1700000000:kitchen_window_sensor_history_of_the_last_month_v2";',
+    // An authorization whose secret is elsewhere.
+    'HttpClient.GET(url).header("Authorization", "Bearer " + global.access).send();',
+    'HttpClient.GET(url).header("Authorization", "OAuth " + global.access).send();',
+    'HttpClient.GET(url).header("Authorization", "Basic " + global.access).send();',
+    `HttpClient.GET(url).header("Authorization", \`Bearer \${global.access}\`).send();`,
+    'HttpClient.GET(url).header("X-API-Key", global.access).send();',
+    `HttpClient.GET(url).header("X-API-Key", \`\${global.access}\`).send();`,
+    'HttpClient.GET(url).header("X-API-Key", "").send();',
+    'headers.delete("Authorization", "X-API-Key");',
+    // Headers and names that carry no secret.
+    'HttpClient.POST(url).header("Content-Type", "application/json").header("Accept", "text/plain").send();',
+    'const names = ["Authorization", "Content-Type", "X-API-Key", "Accept"];',
+    'log.info("Token", "changed");\nlog.info("Password", "changed");',
+    // The words themselves.
+    'log.info("Basic lighting, basic settings and Basic automation");',
+    'log.info("OAuth 2.0, OAuth authentication and oauth-configuration");',
+    "// OAuth internationalization is described in the documentation",
+  ]) {
+    stored.data = code;
+    const read = await call(client, "get_entity", {
+      entity_ref: globalRef,
+      include: ["configuration"],
+    });
+    assert.equal(read.entity.configuration.value, code);
+    const edited = `${code}\nglobal.COLOR_SCENE_LIGHTS = [15, 26];`;
+    const prepared = await prepareGlobal(client, edited);
+    assert.equal(
+      prepared.structuredContent.status,
+      "prepared",
+      `${code}: ${prepared.content[0]?.text}`,
+    );
+    assert.deepEqual(prepared.structuredContent.code_diff.at(-1).added, [
+      "global.COLOR_SCENE_LIGHTS = [15, 26];",
+    ]);
+  }
 });
 
 // A scene of the owner's kind: the bedside button held runs one code action.
