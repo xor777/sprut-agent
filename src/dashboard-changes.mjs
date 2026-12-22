@@ -1784,6 +1784,8 @@ async function prepareDashboardWidgetMove(ctx, input) {
 
 export async function applyDashboardChange(ctx, change) {
   if (change.status === "restored") return ctx.publicStored(change);
+  const unfinished = await followStored(ctx, change);
+  if (unfinished) return lookWhileUndoing(ctx, change, unfinished);
   switch (change.kind) {
     case DASHBOARD_CREATE:
       return applyDashboardCreate(ctx, change);
@@ -2558,7 +2560,8 @@ async function applyDashboardWidgetMove(ctx, change) {
 // records back to applied.
 
 export async function getDashboardChange(ctx, change) {
-  Object.assign(change, followRecreated(change, await ctx.store.list()));
+  const unfinished = await followStored(ctx, change);
+  if (unfinished) return lookWhileUndoing(ctx, change, unfinished);
   switch (change.kind) {
     case DASHBOARD_CREATE:
       return getDashboardCreate(ctx, change);
@@ -3885,6 +3888,12 @@ function isUndoneDeletion({ kind, write_intent: intent }) {
 // dashboard of this change or with a shortcut there. It builds on what this
 // change did, so this one waits.
 function unfinishedUndoAfter(change, stored) {
+  if (
+    change.native_write_sent !== true ||
+    ["not_applied", "not_owned", "restored"].includes(change.status)
+  ) {
+    return undefined;
+  }
   const deletions = undoneDeletions(stored).filter(
     ({ home_ref: homeRef }) => homeRef === change.home_ref,
   );
@@ -3905,7 +3914,31 @@ function unfinishedUndoAfter(change, stored) {
   );
 }
 
-function waitForUndo(ctx, change, { id }) {
+// Brings a stored change to the ids its objects have now, and answers with the
+// unfinished undo it has to wait for, if there is one.
+async function followStored(ctx, change) {
+  const stored = await ctx.store.list();
+  Object.assign(change, followRecreated(change, stored));
+  return unfinishedUndoAfter(change, stored);
+}
+
+const finishUndoNext = ({ id }) => ({
+  tool: "restore_native_change",
+  arguments: { change_ref: `spruthub-change://native/${id}` },
+});
+
+// What this change made is not on the hub, or only partly, until that undo is
+// finished: comparing them now would settle it wrongly.
+function lookWhileUndoing(ctx, change, unfinished) {
+  return {
+    ...ctx.publicStored(change),
+    message:
+      "As stored, not compared with the hub: the undo of a later deletion is not finished, so what this change did may not be back yet. Finish it first, as next leads to.",
+    next: finishUndoNext(unfinished),
+  };
+}
+
+function waitForUndo(ctx, change, unfinished) {
   return {
     ...ctx.publicStored(change),
     restore_outcome: {
@@ -3914,10 +3947,7 @@ function waitForUndo(ctx, change, { id }) {
       message:
         "Nothing was sent: the undo of a later deletion is not finished and still needs what this change did. Finish it first, as next leads to, then restore this change again.",
     },
-    next: {
-      tool: "restore_native_change",
-      arguments: { change_ref: `spruthub-change://native/${id}` },
-    },
+    next: finishUndoNext(unfinished),
   };
 }
 
@@ -4078,9 +4108,7 @@ async function findLaterAppliedDashboardLayoutChange(ctx, change) {
 
 export async function restoreDashboardChange(ctx, change) {
   if (change.status === "restored") return ctx.publicStored(change);
-  const stored = await ctx.store.list();
-  const unfinished = unfinishedUndoAfter(change, stored);
-  Object.assign(change, followRecreated(change, stored));
+  const unfinished = await followStored(ctx, change);
   // Single shared pre-write gate across all 10 dashboard operations:
   // prepared, hub-refused not_applied, or pre-write conflict (native_write_sent=false)
   // must NEVER write to the hub or recreate/overwrite owner state.
