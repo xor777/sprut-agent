@@ -359,6 +359,7 @@ async function setup(t, { patch, faults, onRequest, timeoutMs } = {}) {
     ({ extensionKey }) => extensionKey === "Bridge:yandex",
   );
   alice.exported[String(ZIGBEE_BUSY_ACC)] = [13];
+  Object.assign(alice, { enabled: true, state: "LOADED" });
 
   if (patch) patch(fixture);
 

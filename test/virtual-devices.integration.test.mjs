@@ -125,6 +125,7 @@ function withVirtualDevices(fixture) {
     ({ extensionKey }) => extensionKey === "Bridge:yandex",
   );
   alice.exported[String(DESSERT)] = [13];
+  Object.assign(alice, { enabled: true, state: "LOADED" });
   return fixture;
 }
 
