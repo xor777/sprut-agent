@@ -5189,6 +5189,70 @@ for (const { deleted, steps, stops } of UNFINISHED_UNDOS) {
   }
 }
 
+for (const { deleted, steps, stops } of UNFINISHED_UNDOS) {
+  for (const [method, nth] of stops) {
+    for (const look of ["get_native_change", "apply_native_change"]) {
+      test(`${look} of earlier edits while the undo of the deletion of ${deleted} is unfinished (${method} ${nth}) leaves them to be undone after it`, async (t) => {
+        const { hub, client, connect, hooks } = await setupWithHooks(t);
+        const refs = await filledDashboard(client);
+        await prepareAndApply(client, {
+          operation: "dashboard_widget_create",
+          target_ref: refs.now,
+          widget: { type: "clock", name: "Часы" },
+          reason: "Вторые часы",
+        });
+        const before = shownDashboards(hub);
+        const edits = await applyEvening(client, refs, steps);
+        const deletion = edits.at(-1);
+        onNth(hooks, method, nth, () => hub.loseNext(method));
+        await call(client, "restore_native_change", { change_ref: deletion });
+        const waits = {
+          tool: "restore_native_change",
+          arguments: { change_ref: deletion },
+        };
+        const earlier = [refs.created.change_ref, ...edits.slice(0, -1)];
+        const listed = async () =>
+          (
+            await call(client, "get_native_change", {
+              applied_only: true,
+              limit: 50,
+            })
+          ).changes
+            .filter(({ change_ref }) => earlier.includes(change_ref))
+            .map(({ recorded_status, restore_supported }) => [
+              recorded_status,
+              restore_supported,
+            ]);
+        const recorded = await listed();
+        for (const change_ref of earlier) {
+          const read = await call(client, look, { change_ref });
+          assert.equal(read.status, "applied", read.operation);
+          assert.deepEqual(read.next, waits, read.operation);
+          assert.ok(read.message);
+        }
+        assert.deepEqual(await listed(), recorded);
+        const reopened = await connect();
+        const finished = await call(reopened, waits.tool, {
+          change_ref: deletion,
+          ...(nth === 1 ? { resend_unconfirmed: true } : {}),
+        });
+        assert.equal(finished.status, "restored");
+        const undone = await call(reopened, "restore_native_change", {
+          change_refs: edits,
+        });
+        assert.equal(undone.status, "ok", JSON.stringify(undone.results));
+        assert.deepEqual(shownDashboards(hub), before);
+        // Settled, they are read as ever.
+        const read = await call(reopened, look, {
+          change_ref: refs.created.change_ref,
+        });
+        assert.equal(read.status, "applied");
+        assert.equal(read.next, undefined);
+      });
+    }
+  }
+}
+
 // «Меню» with a shortcut to «Гости» beside «Гости» and «Дача»; the evening
 // deletes «Гости» last, so its undo puts it back first, under a new id.
 const SHORTCUT_EVENINGS = {
@@ -5701,6 +5765,11 @@ test("earlier edits of a shortcut wait while its return is unanswered, and are u
       ["skipped", "waits_for_undo"],
     ],
   );
+  for (const look of ["get_native_change", "apply_native_change"]) {
+    const read = await call(client, look, { change_ref: change_refs[0] });
+    assert.equal(read.status, "applied");
+    assert.equal(read.next?.arguments.change_ref, deletion);
+  }
   assert.equal((await undoAll(client, change_refs)).status, "ok");
   assert.deepEqual(shownMenus(hub), [
     ["Гости", ["Главное"]],
