@@ -5860,6 +5860,23 @@ for (const edits of [
   });
 }
 
+test("a dashboard is not put back into a shortcut when the edit that led it there has been undone", async (t) => {
+  const { hub, client } = await setup(t);
+  const refs = await menuOfDashboards(client);
+  const before = shownMenus(hub);
+  const { prepared } = await prepareAndApply(client, {
+    operation: "dashboard_widget_update",
+    target_ref: refs.shortcut,
+    widget: shortcutTo(refs, ["guests", "cottage"]),
+    reason: "Меню",
+  });
+  const deletion = await prepareAndApplyDeletion(client, refs.cottage);
+  assert.equal((await undoOne(client, prepared.change_ref)).status, "restored");
+  const undone = await undoAll(client, [deletion]);
+  assert.equal(undone.status, "ok", JSON.stringify(undone.results));
+  assert.deepEqual(shownMenus(hub), before);
+});
+
 for (const order of ["newest first", "oldest first"]) {
   test(`a shortcut whose two dashboards were deleted leads to both again after they are undone one by one, ${order}`, async (t) => {
     const { hub, client } = await setup(t);
