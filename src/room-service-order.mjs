@@ -7,11 +7,16 @@
 //   and display after 1..N; sending { grid: { order: 0 } } restores order 0.
 import {
   configuredHomeRef,
-  isUncertainWriteError,
   parseRoomRef,
   parseServiceRef,
   serviceKey,
 } from "./change-refs.mjs";
+import {
+  forbidUnexpectedFields,
+  isPendingApplyIntent,
+  isPendingRestoreIntent,
+  writeChange,
+} from "./change-write.mjs";
 import {
   failedVerification,
   freshVerification,
@@ -36,22 +41,6 @@ const ALLOWED_PREPARE_FIELDS = new Set([
 
 export function isRoomServiceOrderKind(kind) {
   return kind === ROOM_SERVICE_ORDER;
-}
-
-function isPendingApplyIntent(change) {
-  return (
-    ["applying", "uncertain"].includes(change?.status) &&
-    nativeIntentDirection(change) === "apply" &&
-    change?.write_intent?.rejection === undefined
-  );
-}
-
-function isPendingRestoreIntent(change) {
-  return (
-    ["restoring", "uncertain"].includes(change?.status) &&
-    nativeIntentDirection(change) === "restore" &&
-    change?.write_intent?.rejection === undefined
-  );
 }
 
 export function roomServiceOrderHubStepsSent(change, direction) {
@@ -107,18 +96,6 @@ function roomNotFoundError() {
     "The selected SprutHub room was not found.",
     "home_overview",
   );
-}
-
-function forbidUnexpectedFields(input) {
-  for (const [field, value] of Object.entries(input)) {
-    if (!ALLOWED_PREPARE_FIELDS.has(field) && value !== undefined) {
-      throw new SprutHubError(
-        "invalid_native_change",
-        `${field} is not accepted by ${ROOM_SERVICE_ORDER}.`,
-        "prepare_native_change",
-      );
-    }
-  }
 }
 
 function toOrderSnapshot(tiles) {
@@ -219,7 +196,11 @@ async function findLaterRoomServiceOrderChange(ctx, change) {
 
 export async function prepareRoomServiceOrder(ctx, input) {
   const roomId = parseRoomRef(input.target_ref, ctx.hubSerial);
-  forbidUnexpectedFields(input);
+  forbidUnexpectedFields(
+    input,
+    Object.keys(input).filter((field) => !ALLOWED_PREPARE_FIELDS.has(field)),
+    ROOM_SERVICE_ORDER,
+  );
 
   if (
     !Array.isArray(input.member_service_refs) ||
@@ -446,18 +427,11 @@ export async function applyRoomServiceOrder(ctx, change) {
       last_verification: freshVerification("room_layout_changed_since"),
     });
   }
-  await ctx.persistNativeIntent(change, "applying", "apply");
-  try {
-    await ctx.client.reorderServices(toWireOrders(change.target_orders));
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "not_applied", error);
-    }
-    return reconcileRoomServiceOrder(ctx, change, "apply", true);
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  return reconcileRoomServiceOrder(ctx, change, "apply", false);
+  return writeChange(ctx, change, "apply", {
+    send: () => ctx.client.reorderServices(toWireOrders(change.target_orders)),
+    settle: (lostReply) =>
+      reconcileRoomServiceOrder(ctx, change, "apply", lostReply !== null),
+  });
 }
 
 // ---- Get & Reconcile -------------------------------------------------------
@@ -617,20 +591,13 @@ export async function restoreRoomServiceOrder(ctx, change) {
       last_verification: freshVerification("manual_change"),
     });
   }
-  // persistNativeIntent replaces write_intent cleanly, clearing any stale rejection.
   change.restore_first_change_id = undefined;
-  await ctx.persistNativeIntent(change, "restoring", "restore");
-  try {
-    await ctx.client.reorderServices(toWireOrders(change.baseline_orders));
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "applied", error);
-    }
-    return reconcileRoomServiceOrder(ctx, change, "restore", true);
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  return reconcileRoomServiceOrder(ctx, change, "restore", false);
+  return writeChange(ctx, change, "restore", {
+    send: () =>
+      ctx.client.reorderServices(toWireOrders(change.baseline_orders)),
+    settle: (lostReply) =>
+      reconcileRoomServiceOrder(ctx, change, "restore", lostReply !== null),
+  });
 }
 
 // ---- Presentation, History & Summary Helpers -------------------------------

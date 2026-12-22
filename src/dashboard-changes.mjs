@@ -23,6 +23,13 @@ import {
   writeRejection,
 } from "./change-refs.mjs";
 import {
+  changeApplicationTime,
+  deleteCreated,
+  forbidUnexpectedFields,
+  isAppliedAfter,
+  writeChange,
+} from "./change-write.mjs";
+import {
   failedVerification,
   freshVerification,
   nativeIntentDirection,
@@ -547,19 +554,9 @@ function sameDashboardStructure(left, right) {
 
 // ---- Validation helpers ----------------------------------------------------
 
-function forbidUnexpectedFields(input, fields, operation) {
-  for (const field of fields) {
-    if (input[field] !== undefined) {
-      const hint =
-        field === "name" &&
-        (operation === DASHBOARD_WIDGET_CREATE ||
-          operation === DASHBOARD_WIDGET_UPDATE)
-          ? "Put the widget title in widget.name, not top-level name."
-          : `${field} is not accepted by ${operation}.`;
-      throw new SprutHubError("invalid_native_change", hint);
-    }
-  }
-}
+const WIDGET_NAME_HINT = {
+  name: "Put the widget title in widget.name, not top-level name.",
+};
 
 function validateRequiredName(value, operation) {
   if (typeof value !== "string" || value.trim().length === 0) {
@@ -1448,6 +1445,7 @@ async function prepareDashboardWidgetCreate(ctx, input) {
     input,
     ["name", "column_names", "column_ref", "position"],
     DASHBOARD_WIDGET_CREATE,
+    WIDGET_NAME_HINT,
   );
   const { widget: requestedWidget, warnings } = await validateAndBuildWidget(
     ctx.client,
@@ -1498,6 +1496,7 @@ async function prepareDashboardWidgetUpdate(ctx, input) {
     input,
     ["name", "column_names", "column_ref", "position"],
     DASHBOARD_WIDGET_UPDATE,
+    WIDGET_NAME_HINT,
   );
   const existing = await ctx.client.getDashboardWidget(dashboardId, widgetId);
   if (!existing) throw notFoundError("dashboard widget");
@@ -1836,6 +1835,89 @@ async function recordUnknownDashboardCreate(ctx, change, baselineIds, name) {
   });
 }
 
+// A dashboard is filled part by part: the requested columns of a creation, the
+// columns and widgets an undo of a deletion puts back. What a stop in the
+// middle is called in each.
+const REQUESTED_COLUMNS = {
+  incomplete: { creation_complete: false },
+  refusedReason: "partial_column_creation_refused",
+  refusedResult: "partial_dashboard_created",
+  unknownReason: "dashboard_column_creation_outcome_unknown",
+  partialResult: "partial_dashboard_observed",
+};
+const RECREATED_PARTS = {
+  incomplete: { recreation_complete: false },
+  refusedReason: "partial_recreation_refused",
+  refusedResult: "partial_recreation_refused",
+  unknownReason: "recreation_step_outcome_unknown",
+  partialResult: "partial_recreation_observed",
+};
+
+async function observedDashboard(ctx, dashboardId) {
+  const live = await ctx.client.getDashboard(dashboardId);
+  return live && dashboardSnapshot(live);
+}
+
+async function observedColumn(ctx, dashboardId, columnId) {
+  const live = await ctx.client.getDashboardColumn(dashboardId, columnId);
+  return live && columnSnapshot(live);
+}
+
+// Creates one part: { created } or, once its answer is unknown, { settled }.
+async function sendCreateStep(
+  ctx,
+  change,
+  step,
+  {
+    send,
+    observe,
+    incomplete,
+    refusedReason,
+    refusedResult,
+    unknownReason,
+    partialResult,
+  },
+) {
+  step.status = "sent";
+  await ctx.store.save(change);
+  let created;
+  try {
+    created = await send();
+  } catch (error) {
+    const refused = !isUncertainWriteError(error);
+    if (refused) step.status = "refused";
+    const observed = await observe().catch(() => null);
+    const partial = {
+      ...incomplete,
+      ...(observed ? { observed_snapshot: observed } : {}),
+    };
+    if (refused) {
+      const rejection = writeRejection(error);
+      await ctx.finishNative(change, "conflict", undefined, {
+        ...partial,
+        ...(rejection && change.write_intent
+          ? { write_intent: { ...change.write_intent, rejection } }
+          : {}),
+        conflict_reason: refusedReason,
+        last_verification: freshVerification(refusedResult),
+      });
+      throw attachPartialRefusalDetails(change, error, rejection);
+    }
+    return {
+      settled: await ctx.finishNative(change, "uncertain", undefined, {
+        ...partial,
+        conflict_reason: unknownReason,
+        last_verification: observed
+          ? freshVerification(partialResult)
+          : failedVerification(error),
+      }),
+    };
+  }
+  step.status = "created";
+  step.created_id = created.id;
+  return { created };
+}
+
 async function applyDashboardCreate(ctx, change) {
   if (change.created_dashboard_id !== undefined) {
     return getDashboardCreate(ctx, change);
@@ -1848,21 +1930,21 @@ async function applyDashboardCreate(ctx, change) {
       change.requested_name,
     );
   }
-  await ctx.persistNativeIntent(change, "applying", "apply");
-  let created;
-  try {
-    created = await ctx.client.createDashboard({ name: change.requested_name });
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "not_applied", error);
-    }
-    return recordUnknownDashboardCreate(
-      ctx,
-      change,
-      change.baseline_dashboard_ids,
-      change.requested_name,
-    );
-  }
+  return writeChange(ctx, change, "apply", {
+    send: () => ctx.client.createDashboard({ name: change.requested_name }),
+    settle: (lostReply, created) =>
+      lostReply !== null
+        ? recordUnknownDashboardCreate(
+            ctx,
+            change,
+            change.baseline_dashboard_ids,
+            change.requested_name,
+          )
+        : createRequestedColumns(ctx, change, created),
+  });
+}
+
+async function createRequestedColumns(ctx, change, created) {
   change.created_dashboard_id = created.id;
   change.created_dashboard_ref = dashboardRef(ctx.hubSerial, created.id);
   change.applied_dashboard_name = created.name;
@@ -1874,8 +1956,6 @@ async function applyDashboardCreate(ctx, change) {
   }
   change.creation_owned = true;
   change.creation_complete = false;
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
   change.created_columns = [];
   change.column_steps = change.requested_column_names.map((name) => ({
     name,
@@ -1886,46 +1966,23 @@ async function applyDashboardCreate(ctx, change) {
   await ctx.store.save(change);
 
   for (const step of change.column_steps) {
-    step.status = "sent";
     step.sent = true;
-    await ctx.store.save(change);
-    let column;
-    try {
-      column = await ctx.client.createDashboardColumn({
-        dashboardId: created.id,
-        name: step.name,
-      });
-    } catch (error) {
-      if (!isUncertainWriteError(error)) {
-        step.status = "refused";
-        const rejection = writeRejection(error);
-        const live = await ctx.client
-          .getDashboard(created.id)
-          .catch(() => null);
-        await ctx.finishNative(change, "conflict", undefined, {
-          creation_complete: false,
-          ...(live ? { observed_snapshot: dashboardSnapshot(live) } : {}),
-          ...(rejection && change.write_intent
-            ? { write_intent: { ...change.write_intent, rejection } }
-            : {}),
-          conflict_reason: "partial_column_creation_refused",
-          last_verification: freshVerification("partial_dashboard_created"),
-        });
-        throw attachPartialRefusalDetails(change, error, rejection);
-      }
-      const live = await ctx.client.getDashboard(created.id).catch(() => null);
-      return ctx.finishNative(change, "uncertain", undefined, {
-        creation_complete: false,
-        ...(live ? { observed_snapshot: dashboardSnapshot(live) } : {}),
-        conflict_reason: "dashboard_column_creation_outcome_unknown",
-        last_verification: live
-          ? freshVerification("partial_dashboard_observed")
-          : failedVerification(error),
-      });
-    }
-    step.status = "created";
+    const { created: column, settled } = await sendCreateStep(
+      ctx,
+      change,
+      step,
+      {
+        ...REQUESTED_COLUMNS,
+        observe: () => observedDashboard(ctx, created.id),
+        send: () =>
+          ctx.client.createDashboardColumn({
+            dashboardId: created.id,
+            name: step.name,
+          }),
+      },
+    );
+    if (settled) return settled;
     step.acknowledged = true;
-    step.created_id = column.id;
     change.created_columns.push({
       ref: dashboardColumnRef(ctx.hubSerial, created.id, column.id),
       id: column.id,
@@ -1975,20 +2032,14 @@ async function applyDashboardUpdate(ctx, change) {
       last_verification: freshVerification("dashboard_changed_since"),
     });
   }
-  await ctx.persistNativeIntent(change, "applying", "apply");
-  try {
-    await ctx.client.updateDashboard(change.dashboard_id, {
-      name: change.requested_name,
-    });
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "not_applied", error);
-    }
-    return reconcileDashboardUpdate(ctx, change, "apply", true);
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  return reconcileDashboardUpdate(ctx, change, "apply", false);
+  return writeChange(ctx, change, "apply", {
+    send: () =>
+      ctx.client.updateDashboard(change.dashboard_id, {
+        name: change.requested_name,
+      }),
+    settle: (lostReply) =>
+      reconcileDashboardUpdate(ctx, change, "apply", lostReply !== null),
+  });
 }
 
 async function applyDashboardDelete(ctx, change) {
@@ -2010,18 +2061,11 @@ async function applyDashboardDelete(ctx, change) {
       last_verification: freshVerification("dashboard_changed_since"),
     });
   }
-  await ctx.persistNativeIntent(change, "applying", "apply");
-  try {
-    await ctx.client.deleteDashboard(change.dashboard_id);
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "not_applied", error);
-    }
-    return reconcileDashboardDeleteApply(ctx, change, true);
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  return reconcileDashboardDeleteApply(ctx, change, false);
+  return writeChange(ctx, change, "apply", {
+    send: () => ctx.client.deleteDashboard(change.dashboard_id),
+    settle: (lostReply) =>
+      reconcileDashboardDeleteApply(ctx, change, lostReply !== null),
+  });
 }
 
 async function recordUnknownColumnCreate(ctx, change, baselineIds, name) {
@@ -2075,24 +2119,25 @@ async function applyDashboardColumnCreate(ctx, change) {
       last_verification: freshVerification("dashboard_missing"),
     });
   }
-  await ctx.persistNativeIntent(change, "applying", "apply");
-  let created;
-  try {
-    created = await ctx.client.createDashboardColumn({
-      dashboardId: change.dashboard_id,
-      ...(change.has_requested_name ? { name: change.requested_name } : {}),
-    });
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "not_applied", error);
-    }
-    return recordUnknownColumnCreate(
-      ctx,
-      change,
-      change.baseline_column_ids,
-      change.requested_name,
-    );
-  }
+  return writeChange(ctx, change, "apply", {
+    send: () =>
+      ctx.client.createDashboardColumn({
+        dashboardId: change.dashboard_id,
+        ...(change.has_requested_name ? { name: change.requested_name } : {}),
+      }),
+    settle: (lostReply, created) =>
+      lostReply !== null
+        ? recordUnknownColumnCreate(
+            ctx,
+            change,
+            change.baseline_column_ids,
+            change.requested_name,
+          )
+        : finishColumnCreate(ctx, change, created),
+  });
+}
+
+async function finishColumnCreate(ctx, change, created) {
   change.created_column_id = created.id;
   change.created_column_ref = dashboardColumnRef(
     ctx.hubSerial,
@@ -2106,8 +2151,6 @@ async function applyDashboardColumnCreate(ctx, change) {
     };
   }
   change.creation_owned = true;
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
   change.applied_snapshot = columnSnapshot(created);
   await ctx.store.save(change);
   return getDashboardColumnCreate(ctx, change);
@@ -2134,22 +2177,14 @@ async function applyDashboardColumnUpdate(ctx, change) {
       last_verification: freshVerification("column_changed_since"),
     });
   }
-  await ctx.persistNativeIntent(change, "applying", "apply");
-  try {
-    await ctx.client.updateDashboardColumn(
-      change.dashboard_id,
-      change.column_id,
-      { name: change.requested_name },
-    );
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "not_applied", error);
-    }
-    return reconcileDashboardColumnUpdate(ctx, change, "apply", true);
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  return reconcileDashboardColumnUpdate(ctx, change, "apply", false);
+  return writeChange(ctx, change, "apply", {
+    send: () =>
+      ctx.client.updateDashboardColumn(change.dashboard_id, change.column_id, {
+        name: change.requested_name,
+      }),
+    settle: (lostReply) =>
+      reconcileDashboardColumnUpdate(ctx, change, "apply", lostReply !== null),
+  });
 }
 
 async function applyDashboardColumnDelete(ctx, change) {
@@ -2172,21 +2207,12 @@ async function applyDashboardColumnDelete(ctx, change) {
       last_verification: freshVerification("column_changed_since"),
     });
   }
-  await ctx.persistNativeIntent(change, "applying", "apply");
-  try {
-    await ctx.client.deleteDashboardColumn(
-      change.dashboard_id,
-      change.column_id,
-    );
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "not_applied", error);
-    }
-    return reconcileDashboardColumnDeleteApply(ctx, change, true);
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  return reconcileDashboardColumnDeleteApply(ctx, change, false);
+  return writeChange(ctx, change, "apply", {
+    send: () =>
+      ctx.client.deleteDashboardColumn(change.dashboard_id, change.column_id),
+    settle: (lostReply) =>
+      reconcileDashboardColumnDeleteApply(ctx, change, lostReply !== null),
+  });
 }
 
 async function recordUnknownWidgetCreate(ctx, change, baselineIds, requested) {
@@ -2261,29 +2287,30 @@ async function applyDashboardWidgetCreate(ctx, change) {
       last_verification: freshVerification("referenced_entity_missing"),
     });
   }
-  await ctx.persistNativeIntent(change, "applying", "apply");
-  let created;
-  try {
-    created = await ctx.client.createDashboardWidget({
-      dashboardId: change.dashboard_id,
-      columnId: change.column_id,
-      ...(change.requested_widget.name !== undefined
-        ? { name: change.requested_widget.name }
-        : {}),
-      kindKey: change.requested_widget.type,
-      payload: change.requested_widget.payload,
-    });
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "not_applied", error);
-    }
-    return recordUnknownWidgetCreate(
-      ctx,
-      change,
-      change.baseline_widget_ids,
-      change.requested_widget,
-    );
-  }
+  return writeChange(ctx, change, "apply", {
+    send: () =>
+      ctx.client.createDashboardWidget({
+        dashboardId: change.dashboard_id,
+        columnId: change.column_id,
+        ...(change.requested_widget.name !== undefined
+          ? { name: change.requested_widget.name }
+          : {}),
+        kindKey: change.requested_widget.type,
+        payload: change.requested_widget.payload,
+      }),
+    settle: (lostReply, created) =>
+      lostReply !== null
+        ? recordUnknownWidgetCreate(
+            ctx,
+            change,
+            change.baseline_widget_ids,
+            change.requested_widget,
+          )
+        : finishWidgetCreate(ctx, change, created),
+  });
+}
+
+async function finishWidgetCreate(ctx, change, created) {
   change.created_widget_id = created.id;
   change.created_widget_ref = dashboardWidgetRef(
     ctx.hubSerial,
@@ -2301,8 +2328,6 @@ async function applyDashboardWidgetCreate(ctx, change) {
     };
   }
   change.creation_owned = true;
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
   change.applied_snapshot = widgetSnapshot(created);
   await ctx.store.save(change);
   return getDashboardWidgetCreate(ctx, change);
@@ -2340,26 +2365,16 @@ async function applyDashboardWidgetUpdate(ctx, change) {
       last_verification: freshVerification("referenced_entity_missing"),
     });
   }
-  await ctx.persistNativeIntent(change, "applying", "apply");
-  try {
-    await ctx.client.updateDashboardWidget(
-      change.dashboard_id,
-      change.widget_id,
-      {
+  return writeChange(ctx, change, "apply", {
+    send: () =>
+      ctx.client.updateDashboardWidget(change.dashboard_id, change.widget_id, {
         name: change.requested_widget.name,
         kindKey: change.requested_widget.type,
         payload: change.requested_widget.payload,
-      },
-    );
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "not_applied", error);
-    }
-    return reconcileDashboardWidgetUpdate(ctx, change, "apply", true);
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  return reconcileDashboardWidgetUpdate(ctx, change, "apply", false);
+      }),
+    settle: (lostReply) =>
+      reconcileDashboardWidgetUpdate(ctx, change, "apply", lostReply !== null),
+  });
 }
 
 async function applyDashboardWidgetDelete(ctx, change) {
@@ -2382,21 +2397,12 @@ async function applyDashboardWidgetDelete(ctx, change) {
       last_verification: freshVerification("widget_changed_since"),
     });
   }
-  await ctx.persistNativeIntent(change, "applying", "apply");
-  try {
-    await ctx.client.deleteDashboardWidget(
-      change.dashboard_id,
-      change.widget_id,
-    );
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "not_applied", error);
-    }
-    return reconcileDashboardWidgetDeleteApply(ctx, change, true);
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  return reconcileDashboardWidgetDeleteApply(ctx, change, false);
+  return writeChange(ctx, change, "apply", {
+    send: () =>
+      ctx.client.deleteDashboardWidget(change.dashboard_id, change.widget_id),
+    settle: (lostReply) =>
+      reconcileDashboardWidgetDeleteApply(ctx, change, lostReply !== null),
+  });
 }
 
 async function applyDashboardWidgetMove(ctx, change) {
@@ -2433,18 +2439,11 @@ async function applyDashboardWidgetMove(ctx, change) {
       last_verification: freshVerification("dashboard_layout_changed_since"),
     });
   }
-  await ctx.persistNativeIntent(change, "applying", "apply");
-  try {
-    await ctx.client.reorderDashboardWidgets(change.target_orders);
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "not_applied", error);
-    }
-    return reconcileDashboardWidgetMove(ctx, change, "apply", true);
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  return reconcileDashboardWidgetMove(ctx, change, "apply", false);
+  return writeChange(ctx, change, "apply", {
+    send: () => ctx.client.reorderDashboardWidgets(change.target_orders),
+    settle: (lostReply) =>
+      reconcileDashboardWidgetMove(ctx, change, "apply", lostReply !== null),
+  });
 }
 
 // ---- Get & Reconcile -------------------------------------------------------
@@ -3518,23 +3517,6 @@ async function getDashboardWidgetMove(ctx, change) {
 
 // ---- Restore (Undo) --------------------------------------------------------
 
-function changeApplicationTime(change) {
-  return (
-    change.history?.find(({ status }) => status === "applying")?.at ??
-    change.created_at
-  );
-}
-
-function isAppliedAfter(other, base) {
-  const otherTime = changeApplicationTime(other);
-  const baseTime = changeApplicationTime(base);
-  if (otherTime !== baseTime) return otherTime > baseTime;
-  if (other.created_at !== base.created_at) {
-    return other.created_at > base.created_at;
-  }
-  return other.id > base.id;
-}
-
 async function findLaterAppliedChange(ctx, change, kinds) {
   const stored = await ctx.store.list();
   const kindSet = new Set(kinds);
@@ -3731,41 +3713,13 @@ async function restoreDashboardCreate(ctx, change) {
       ),
     });
   }
-  const priorStatus =
-    change.creation_complete === true ? "applied" : change.status;
-  await ctx.persistNativeIntent(change, "restoring", "restore");
-  try {
-    await ctx.client.deleteDashboard(change.created_dashboard_id);
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, priorStatus, error);
-    }
-    const after = await ctx.client
-      .getDashboard(change.created_dashboard_id)
-      .catch(() => undefined);
-    if (after === null) {
-      return ctx.finishNative(change, "restored", undefined, {
-        recovered_after_uncertain_write: true,
-        last_verification: freshVerification("created_dashboard_absent"),
-      });
-    }
-    return ctx.finishNative(change, "uncertain", undefined, {
-      last_verification:
-        after === undefined
-          ? failedVerification(error)
-          : freshVerification("created_dashboard_still_present"),
-    });
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  const after = await ctx.client.getDashboard(change.created_dashboard_id);
-  if (after === null) {
-    return ctx.finishNative(change, "restored", undefined, {
-      last_verification: freshVerification("created_dashboard_absent"),
-    });
-  }
-  return ctx.finishNative(change, "uncertain", undefined, {
-    last_verification: freshVerification("created_dashboard_still_present"),
+  return deleteCreated(ctx, change, {
+    send: () => ctx.client.deleteDashboard(change.created_dashboard_id),
+    read: () => ctx.client.getDashboard(change.created_dashboard_id),
+    absent: "created_dashboard_absent",
+    stillPresent: "created_dashboard_still_present",
+    refusedStatus:
+      change.creation_complete === true ? "applied" : change.status,
   });
 }
 
@@ -3811,20 +3765,14 @@ async function restoreDashboardUpdate(ctx, change) {
       ),
     });
   }
-  await ctx.persistNativeIntent(change, "restoring", "restore");
-  try {
-    await ctx.client.updateDashboard(change.dashboard_id, {
-      name: change.baseline_snapshot.name,
-    });
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "applied", error);
-    }
-    return reconcileDashboardUpdate(ctx, change, "restore", true);
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  return reconcileDashboardUpdate(ctx, change, "restore", false);
+  return writeChange(ctx, change, "restore", {
+    send: () =>
+      ctx.client.updateDashboard(change.dashboard_id, {
+        name: change.baseline_snapshot.name,
+      }),
+    settle: (lostReply) =>
+      reconcileDashboardUpdate(ctx, change, "restore", lostReply !== null),
+  });
 }
 
 function buildDashboardRecreationPlan(snapshot) {
@@ -3833,19 +3781,12 @@ function buildDashboardRecreationPlan(snapshot) {
     name: column.name,
     order: column.order,
     status: "pending",
-    widgets: column.widgets.map((widget, widgetIndex) => ({
-      index: widgetIndex,
-      name: widget.name,
-      order: widget.order,
-      type: widget.type,
-      payload: widget.payload,
-      status: "pending",
-    })),
+    widgets: widgetRecreationSteps(column.widgets),
   }));
 }
 
-function buildColumnRecreationWidgets(snapshot) {
-  return snapshot.widgets.map((widget, widgetIndex) => ({
+function widgetRecreationSteps(widgets) {
+  return widgets.map((widget, widgetIndex) => ({
     index: widgetIndex,
     name: widget.name,
     order: widget.order,
@@ -3855,225 +3796,192 @@ function buildColumnRecreationWidgets(snapshot) {
   }));
 }
 
-function planHasSentStep(plan) {
-  return (plan ?? []).some(
-    (column) =>
-      column.status === "sent" ||
-      (column.widgets ?? []).some((widget) => widget.status === "sent"),
-  );
+// A part whose earlier create lost its answer is never sent again blindly.
+async function recreationStopped(ctx, change, observe, missing) {
+  let observed;
+  try {
+    observed = await observe();
+  } catch (error) {
+    return ctx.finishNative(change, "uncertain", undefined, {
+      ...RECREATED_PARTS.incomplete,
+      conflict_reason: RECREATED_PARTS.unknownReason,
+      last_verification: failedVerification(error),
+    });
+  }
+  if (observed === null) {
+    return ctx.finishNative(change, "conflict", undefined, {
+      ...RECREATED_PARTS.incomplete,
+      conflict_reason: missing,
+      last_verification: freshVerification(missing),
+    });
+  }
+  return ctx.finishNative(change, "uncertain", undefined, {
+    ...RECREATED_PARTS.incomplete,
+    observed_snapshot: observed,
+    conflict_reason: RECREATED_PARTS.unknownReason,
+    last_verification: freshVerification(RECREATED_PARTS.partialResult),
+  });
+}
+
+async function finishRecreation(ctx, change, observe, missing, observedResult) {
+  const observed = await observe();
+  if (observed === null) {
+    return ctx.finishNative(change, "conflict", undefined, {
+      recreation_complete: false,
+      conflict_reason: missing,
+      last_verification: freshVerification(missing),
+    });
+  }
+  return ctx.finishNative(change, "restored", undefined, {
+    recreation_complete: true,
+    recreated_snapshot: observed,
+    last_verification: freshVerification(observedResult),
+  });
+}
+
+// What the widgets still to be put back may refer to; read once for all.
+async function readWidgetTargets(ctx, steps) {
+  const pending = steps.filter(({ status }) => status === "pending");
+  return {
+    catalog: pending.some(widgetNeedsHomeCatalog)
+      ? await resolveHomeCatalog(ctx.client, ctx.hubSerial, { refresh: true })
+      : null,
+    dashboardIds: pending.some(widgetNeedsDashboardList)
+      ? new Set((await ctx.client.listDashboards()).map(({ id }) => id))
+      : null,
+  };
+}
+
+// Puts the pending widgets of one column back; answers only when stopped.
+async function recreateWidgets(ctx, change, steps, targets, column, observe) {
+  for (const step of steps) {
+    if (step.status !== "pending") continue;
+    const missingRefs = findMissingWidgetRefs(
+      targets.catalog,
+      change.home_ref,
+      step,
+      targets.dashboardIds,
+    );
+    if (missingRefs.length > 0) {
+      step.status = "skipped";
+      step.missing_refs = missingRefs;
+      change.skipped_widgets.push({
+        column_name: column.name,
+        widget_name: step.name,
+        type: step.type,
+        reason: "referenced_entity_missing",
+        missing_refs: missingRefs,
+      });
+      await ctx.store.save(change);
+      continue;
+    }
+    const { created, settled } = await sendCreateStep(ctx, change, step, {
+      ...RECREATED_PARTS,
+      observe,
+      send: () =>
+        ctx.client.createDashboardWidget({
+          dashboardId: column.dashboardId,
+          columnId: column.id,
+          ...(step.name !== "" ? { name: step.name } : {}),
+          order: step.order,
+          kindKey: step.type,
+          payload: step.payload,
+        }),
+    });
+    if (settled) return settled;
+    step.created_ref = dashboardWidgetRef(
+      ctx.hubSerial,
+      column.dashboardId,
+      created.id,
+    );
+    change.recreated_widgets.push({
+      ref: step.created_ref,
+      id: created.id,
+      column_ref: column.ref,
+      name: created.name,
+      type: created.type,
+    });
+    await ctx.store.save(change);
+  }
+  return undefined;
 }
 
 async function runDashboardDeleteRecreation(ctx, change) {
   const plan = change.recreation_plan ?? [];
   const dashboardId = change.recreated_dashboard_id;
+  const observe = () => observedDashboard(ctx, dashboardId);
+  const steps = plan.flatMap((column) => [column, ...column.widgets]);
 
-  // Never blindly resend a column/widget create whose prior attempt lost reply.
-  if (planHasSentStep(plan)) {
-    let live;
-    try {
-      live = await ctx.client.getDashboard(dashboardId);
-    } catch (error) {
-      return ctx.finishNative(change, "uncertain", undefined, {
-        recreation_complete: false,
-        conflict_reason: "recreation_step_outcome_unknown",
-        last_verification: failedVerification(error),
-      });
-    }
-    if (live === null) {
-      return ctx.finishNative(change, "conflict", undefined, {
-        recreation_complete: false,
-        conflict_reason: "recreated_dashboard_missing",
-        last_verification: freshVerification("recreated_dashboard_missing"),
-      });
-    }
-    return ctx.finishNative(change, "uncertain", undefined, {
-      recreation_complete: false,
-      observed_snapshot: dashboardSnapshot(live),
-      conflict_reason: "recreation_step_outcome_unknown",
-      last_verification: freshVerification("partial_recreation_observed"),
-    });
+  if (steps.some(({ status }) => status === "sent")) {
+    return recreationStopped(
+      ctx,
+      change,
+      observe,
+      "recreated_dashboard_missing",
+    );
   }
-
   // On explicit retry after a hub refusal, re-enable refused steps to pending.
-  for (const columnStep of plan) {
-    if (columnStep.status === "refused") columnStep.status = "pending";
-    for (const widgetStep of columnStep.widgets) {
-      if (widgetStep.status === "refused") widgetStep.status = "pending";
-    }
+  for (const step of steps) {
+    if (step.status === "refused") step.status = "pending";
   }
 
-  const needsCatalog = plan.some((columnStep) =>
-    columnStep.widgets.some(
-      (widgetStep) =>
-        widgetStep.status === "pending" && widgetNeedsHomeCatalog(widgetStep),
-    ),
+  const targets = await readWidgetTargets(
+    ctx,
+    plan.flatMap(({ widgets }) => widgets),
   );
-  const needsDashboards = plan.some((columnStep) =>
-    columnStep.widgets.some(
-      (widgetStep) =>
-        widgetStep.status === "pending" && widgetNeedsDashboardList(widgetStep),
-    ),
-  );
-  const catalog = needsCatalog
-    ? await resolveHomeCatalog(ctx.client, ctx.hubSerial, { refresh: true })
-    : null;
-  const dashboardIds = needsDashboards
-    ? new Set((await ctx.client.listDashboards()).map(({ id }) => id))
-    : null;
-
   for (const columnStep of plan) {
     if (columnStep.status === "pending") {
-      columnStep.status = "sent";
-      await ctx.store.save(change);
-      let createdCol;
-      try {
-        createdCol = await ctx.client.createDashboardColumn({
-          dashboardId,
-          ...(columnStep.name !== "" ? { name: columnStep.name } : {}),
-          order: columnStep.order,
-        });
-      } catch (error) {
-        if (!isUncertainWriteError(error)) {
-          columnStep.status = "refused";
-          const rejection = writeRejection(error);
-          const live = await ctx.client
-            .getDashboard(dashboardId)
-            .catch(() => null);
-          await ctx.finishNative(change, "conflict", undefined, {
-            recreation_complete: false,
-            ...(live ? { observed_snapshot: dashboardSnapshot(live) } : {}),
-            ...(rejection && change.write_intent
-              ? { write_intent: { ...change.write_intent, rejection } }
-              : {}),
-            conflict_reason: "partial_recreation_refused",
-            last_verification: freshVerification("partial_recreation_refused"),
-          });
-          throw attachPartialRefusalDetails(change, error, rejection);
-        }
-        const live = await ctx.client
-          .getDashboard(dashboardId)
-          .catch(() => null);
-        return ctx.finishNative(change, "uncertain", undefined, {
-          recreation_complete: false,
-          ...(live ? { observed_snapshot: dashboardSnapshot(live) } : {}),
-          conflict_reason: "recreation_step_outcome_unknown",
-          last_verification: live
-            ? freshVerification("partial_recreation_observed")
-            : failedVerification(error),
-        });
-      }
-      const colRef = dashboardColumnRef(
+      const { created, settled } = await sendCreateStep(
+        ctx,
+        change,
+        columnStep,
+        {
+          ...RECREATED_PARTS,
+          observe,
+          send: () =>
+            ctx.client.createDashboardColumn({
+              dashboardId,
+              ...(columnStep.name !== "" ? { name: columnStep.name } : {}),
+              order: columnStep.order,
+            }),
+        },
+      );
+      if (settled) return settled;
+      columnStep.created_ref = dashboardColumnRef(
         ctx.hubSerial,
         dashboardId,
-        createdCol.id,
+        created.id,
       );
-      columnStep.status = "created";
-      columnStep.created_id = createdCol.id;
-      columnStep.created_ref = colRef;
       change.recreated_columns.push({
-        ref: colRef,
-        id: createdCol.id,
-        name: createdCol.name,
+        ref: columnStep.created_ref,
+        id: created.id,
+        name: created.name,
       });
       await ctx.store.save(change);
     }
-
     if (columnStep.status !== "created") continue;
-    for (const widgetStep of columnStep.widgets) {
-      if (widgetStep.status !== "pending") continue;
-      const missingRefs = findMissingWidgetRefs(
-        catalog,
-        change.home_ref,
-        widgetStep,
-        dashboardIds,
-      );
-      if (missingRefs.length > 0) {
-        widgetStep.status = "skipped";
-        widgetStep.missing_refs = missingRefs;
-        change.skipped_widgets.push({
-          column_name: columnStep.name,
-          widget_name: widgetStep.name,
-          type: widgetStep.type,
-          reason: "referenced_entity_missing",
-          missing_refs: missingRefs,
-        });
-        await ctx.store.save(change);
-        continue;
-      }
-      widgetStep.status = "sent";
-      await ctx.store.save(change);
-      let createdWidget;
-      try {
-        createdWidget = await ctx.client.createDashboardWidget({
-          dashboardId,
-          columnId: columnStep.created_id,
-          ...(widgetStep.name !== "" ? { name: widgetStep.name } : {}),
-          order: widgetStep.order,
-          kindKey: widgetStep.type,
-          payload: widgetStep.payload,
-        });
-      } catch (error) {
-        if (!isUncertainWriteError(error)) {
-          widgetStep.status = "refused";
-          const rejection = writeRejection(error);
-          const live = await ctx.client
-            .getDashboard(dashboardId)
-            .catch(() => null);
-          await ctx.finishNative(change, "conflict", undefined, {
-            recreation_complete: false,
-            ...(live ? { observed_snapshot: dashboardSnapshot(live) } : {}),
-            ...(rejection && change.write_intent
-              ? { write_intent: { ...change.write_intent, rejection } }
-              : {}),
-            conflict_reason: "partial_recreation_refused",
-            last_verification: freshVerification("partial_recreation_refused"),
-          });
-          throw attachPartialRefusalDetails(change, error, rejection);
-        }
-        const live = await ctx.client
-          .getDashboard(dashboardId)
-          .catch(() => null);
-        return ctx.finishNative(change, "uncertain", undefined, {
-          recreation_complete: false,
-          ...(live ? { observed_snapshot: dashboardSnapshot(live) } : {}),
-          conflict_reason: "recreation_step_outcome_unknown",
-          last_verification: live
-            ? freshVerification("partial_recreation_observed")
-            : failedVerification(error),
-        });
-      }
-      const widgetRef = dashboardWidgetRef(
-        ctx.hubSerial,
+    const stopped = await recreateWidgets(
+      ctx,
+      change,
+      columnStep.widgets,
+      targets,
+      {
         dashboardId,
-        createdWidget.id,
-      );
-      widgetStep.status = "created";
-      widgetStep.created_id = createdWidget.id;
-      widgetStep.created_ref = widgetRef;
-      change.recreated_widgets.push({
-        ref: widgetRef,
-        id: createdWidget.id,
-        column_ref: columnStep.created_ref,
-        name: createdWidget.name,
-        type: createdWidget.type,
-      });
-      await ctx.store.save(change);
-    }
+        id: columnStep.created_id,
+        ref: columnStep.created_ref,
+        name: columnStep.name,
+      },
+      observe,
+    );
+    if (stopped) return stopped;
   }
-
-  const live = await ctx.client.getDashboard(dashboardId);
-  if (live === null) {
-    return ctx.finishNative(change, "conflict", undefined, {
-      recreation_complete: false,
-      conflict_reason: "recreated_dashboard_missing",
-      last_verification: freshVerification("recreated_dashboard_missing"),
-    });
-  }
-  return ctx.finishNative(change, "restored", undefined, {
-    recreation_complete: true,
-    recreated_snapshot: dashboardSnapshot(live),
-    last_verification: freshVerification("recreated_dashboard_observed"),
-  });
+  return finishRecreation(
+    ctx,
+    change,
+    observe,
+    "recreated_dashboard_missing",
+    "recreated_dashboard_observed",
+  );
 }
 
 async function restoreDashboardDelete(ctx, change) {
@@ -4117,35 +4025,32 @@ async function restoreDashboardDelete(ctx, change) {
   const beforeList = await ctx.client.listDashboards();
   change.restore_baseline_dashboard_ids = beforeList.map(({ id }) => id);
   const snapshot = change.baseline_snapshot;
-  await ctx.persistNativeIntent(change, "restoring", "restore");
-  let created;
-  try {
-    created = await ctx.client.createDashboard({
-      name: snapshot.name,
-      order: snapshot.order,
-    });
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "applied", error);
-    }
-    return recordUnknownDashboardCreate(
-      ctx,
-      change,
-      change.restore_baseline_dashboard_ids,
-      snapshot.name,
-    );
-  }
-  change.recreated_dashboard_id = created.id;
-  change.recreated_dashboard_ref = dashboardRef(ctx.hubSerial, created.id);
-  change.recreation_complete = false;
-  change.recreation_plan = buildDashboardRecreationPlan(snapshot);
-  change.recreated_columns = [];
-  change.recreated_widgets = [];
-  change.skipped_widgets = [];
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  await ctx.store.save(change);
-  return runDashboardDeleteRecreation(ctx, change);
+  return writeChange(ctx, change, "restore", {
+    send: () =>
+      ctx.client.createDashboard({
+        name: snapshot.name,
+        order: snapshot.order,
+      }),
+    settle: async (lostReply, created) => {
+      if (lostReply !== null) {
+        return recordUnknownDashboardCreate(
+          ctx,
+          change,
+          change.restore_baseline_dashboard_ids,
+          snapshot.name,
+        );
+      }
+      change.recreated_dashboard_id = created.id;
+      change.recreated_dashboard_ref = dashboardRef(ctx.hubSerial, created.id);
+      change.recreation_complete = false;
+      change.recreation_plan = buildDashboardRecreationPlan(snapshot);
+      change.recreated_columns = [];
+      change.recreated_widgets = [];
+      change.skipped_widgets = [];
+      await ctx.store.save(change);
+      return runDashboardDeleteRecreation(ctx, change);
+    },
+  });
 }
 
 async function restoreDashboardColumnCreate(ctx, change) {
@@ -4201,45 +4106,19 @@ async function restoreDashboardColumnCreate(ctx, change) {
       ),
     });
   }
-  await ctx.persistNativeIntent(change, "restoring", "restore");
-  try {
-    await ctx.client.deleteDashboardColumn(
-      change.dashboard_id,
-      change.created_column_id,
-    );
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "applied", error);
-    }
-    const after = await ctx.client
-      .getDashboardColumn(change.dashboard_id, change.created_column_id)
-      .catch(() => undefined);
-    if (after === null) {
-      return ctx.finishNative(change, "restored", undefined, {
-        recovered_after_uncertain_write: true,
-        last_verification: freshVerification("created_column_absent"),
-      });
-    }
-    return ctx.finishNative(change, "uncertain", undefined, {
-      last_verification:
-        after === undefined
-          ? failedVerification(error)
-          : freshVerification("created_column_still_present"),
-    });
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  const after = await ctx.client.getDashboardColumn(
-    change.dashboard_id,
-    change.created_column_id,
-  );
-  if (after === null) {
-    return ctx.finishNative(change, "restored", undefined, {
-      last_verification: freshVerification("created_column_absent"),
-    });
-  }
-  return ctx.finishNative(change, "uncertain", undefined, {
-    last_verification: freshVerification("created_column_still_present"),
+  return deleteCreated(ctx, change, {
+    send: () =>
+      ctx.client.deleteDashboardColumn(
+        change.dashboard_id,
+        change.created_column_id,
+      ),
+    read: () =>
+      ctx.client.getDashboardColumn(
+        change.dashboard_id,
+        change.created_column_id,
+      ),
+    absent: "created_column_absent",
+    stillPresent: "created_column_still_present",
   });
 }
 
@@ -4290,167 +4169,56 @@ async function restoreDashboardColumnUpdate(ctx, change) {
       ),
     });
   }
-  await ctx.persistNativeIntent(change, "restoring", "restore");
-  try {
-    await ctx.client.updateDashboardColumn(
-      change.dashboard_id,
-      change.column_id,
-      { name: change.baseline_snapshot.name },
-    );
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "applied", error);
-    }
-    return reconcileDashboardColumnUpdate(ctx, change, "restore", true);
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  return reconcileDashboardColumnUpdate(ctx, change, "restore", false);
+  return writeChange(ctx, change, "restore", {
+    send: () =>
+      ctx.client.updateDashboardColumn(change.dashboard_id, change.column_id, {
+        name: change.baseline_snapshot.name,
+      }),
+    settle: (lostReply) =>
+      reconcileDashboardColumnUpdate(
+        ctx,
+        change,
+        "restore",
+        lostReply !== null,
+      ),
+  });
 }
 
 async function runColumnDeleteRecreation(ctx, change) {
-  const widgetSteps = change.recreation_widgets ?? [];
-  const dashboardId = change.dashboard_id;
-  const columnId = change.recreated_column_id;
-  const colRef = change.recreated_column_ref;
+  const steps = change.recreation_widgets ?? [];
+  const column = {
+    dashboardId: change.dashboard_id,
+    id: change.recreated_column_id,
+    ref: change.recreated_column_ref,
+    name: change.baseline_snapshot.name,
+  };
+  const observe = () => observedColumn(ctx, column.dashboardId, column.id);
 
-  if (widgetSteps.some((step) => step.status === "sent")) {
-    let live;
-    try {
-      live = await ctx.client.getDashboardColumn(dashboardId, columnId);
-    } catch (error) {
-      return ctx.finishNative(change, "uncertain", undefined, {
-        recreation_complete: false,
-        conflict_reason: "recreation_step_outcome_unknown",
-        last_verification: failedVerification(error),
-      });
-    }
-    if (live === null) {
-      return ctx.finishNative(change, "conflict", undefined, {
-        recreation_complete: false,
-        conflict_reason: "recreated_column_missing",
-        last_verification: freshVerification("recreated_column_missing"),
-      });
-    }
-    return ctx.finishNative(change, "uncertain", undefined, {
-      recreation_complete: false,
-      observed_snapshot: columnSnapshot(live),
-      conflict_reason: "recreation_step_outcome_unknown",
-      last_verification: freshVerification("partial_recreation_observed"),
-    });
+  if (steps.some(({ status }) => status === "sent")) {
+    return recreationStopped(ctx, change, observe, "recreated_column_missing");
   }
-
-  for (const step of widgetSteps) {
+  for (const step of steps) {
     if (step.status === "refused") step.status = "pending";
   }
 
-  const needsCatalog = widgetSteps.some(
-    (step) => step.status === "pending" && widgetNeedsHomeCatalog(step),
+  const stopped = await recreateWidgets(
+    ctx,
+    change,
+    steps,
+    await readWidgetTargets(ctx, steps),
+    column,
+    observe,
   );
-  const needsDashboards = widgetSteps.some(
-    (step) => step.status === "pending" && widgetNeedsDashboardList(step),
+  return (
+    stopped ??
+    finishRecreation(
+      ctx,
+      change,
+      observe,
+      "recreated_column_missing",
+      "recreated_column_observed",
+    )
   );
-  const catalog = needsCatalog
-    ? await resolveHomeCatalog(ctx.client, ctx.hubSerial, { refresh: true })
-    : null;
-  const dashboardIds = needsDashboards
-    ? new Set((await ctx.client.listDashboards()).map(({ id }) => id))
-    : null;
-
-  for (const widgetStep of widgetSteps) {
-    if (widgetStep.status !== "pending") continue;
-    const missingRefs = findMissingWidgetRefs(
-      catalog,
-      change.home_ref,
-      widgetStep,
-      dashboardIds,
-    );
-    if (missingRefs.length > 0) {
-      widgetStep.status = "skipped";
-      widgetStep.missing_refs = missingRefs;
-      change.skipped_widgets.push({
-        column_name: change.baseline_snapshot.name,
-        widget_name: widgetStep.name,
-        type: widgetStep.type,
-        reason: "referenced_entity_missing",
-        missing_refs: missingRefs,
-      });
-      await ctx.store.save(change);
-      continue;
-    }
-    widgetStep.status = "sent";
-    await ctx.store.save(change);
-    let createdWidget;
-    try {
-      createdWidget = await ctx.client.createDashboardWidget({
-        dashboardId,
-        columnId,
-        ...(widgetStep.name !== "" ? { name: widgetStep.name } : {}),
-        order: widgetStep.order,
-        kindKey: widgetStep.type,
-        payload: widgetStep.payload,
-      });
-    } catch (error) {
-      if (!isUncertainWriteError(error)) {
-        widgetStep.status = "refused";
-        const rejection = writeRejection(error);
-        const live = await ctx.client
-          .getDashboardColumn(dashboardId, columnId)
-          .catch(() => null);
-        await ctx.finishNative(change, "conflict", undefined, {
-          recreation_complete: false,
-          ...(live ? { observed_snapshot: columnSnapshot(live) } : {}),
-          ...(rejection && change.write_intent
-            ? { write_intent: { ...change.write_intent, rejection } }
-            : {}),
-          conflict_reason: "partial_recreation_refused",
-          last_verification: freshVerification("partial_recreation_refused"),
-        });
-        throw attachPartialRefusalDetails(change, error, rejection);
-      }
-      const live = await ctx.client
-        .getDashboardColumn(dashboardId, columnId)
-        .catch(() => null);
-      return ctx.finishNative(change, "uncertain", undefined, {
-        recreation_complete: false,
-        ...(live ? { observed_snapshot: columnSnapshot(live) } : {}),
-        conflict_reason: "recreation_step_outcome_unknown",
-        last_verification: live
-          ? freshVerification("partial_recreation_observed")
-          : failedVerification(error),
-      });
-    }
-    const widgetRef = dashboardWidgetRef(
-      ctx.hubSerial,
-      dashboardId,
-      createdWidget.id,
-    );
-    widgetStep.status = "created";
-    widgetStep.created_id = createdWidget.id;
-    widgetStep.created_ref = widgetRef;
-    change.recreated_widgets.push({
-      ref: widgetRef,
-      id: createdWidget.id,
-      column_ref: colRef,
-      name: createdWidget.name,
-      type: createdWidget.type,
-    });
-    await ctx.store.save(change);
-  }
-
-  const live = await ctx.client.getDashboardColumn(dashboardId, columnId);
-  if (live === null) {
-    return ctx.finishNative(change, "conflict", undefined, {
-      recreation_complete: false,
-      conflict_reason: "recreated_column_missing",
-      last_verification: freshVerification("recreated_column_missing"),
-    });
-  }
-  return ctx.finishNative(change, "restored", undefined, {
-    recreation_complete: true,
-    recreated_snapshot: columnSnapshot(live),
-    last_verification: freshVerification("recreated_column_observed"),
-  });
 }
 
 async function restoreDashboardColumnDelete(ctx, change) {
@@ -4500,40 +4268,36 @@ async function restoreDashboardColumnDelete(ctx, change) {
   }
   change.restore_baseline_column_ids = dashboard.columns.map(({ id }) => id);
   const snapshot = change.baseline_snapshot;
-  await ctx.persistNativeIntent(change, "restoring", "restore");
-  let createdCol;
-  try {
-    createdCol = await ctx.client.createDashboardColumn({
-      dashboardId: change.dashboard_id,
-      ...(snapshot.name !== "" ? { name: snapshot.name } : {}),
-      order: snapshot.order,
-    });
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "applied", error);
-    }
-    return recordUnknownColumnCreate(
-      ctx,
-      change,
-      change.restore_baseline_column_ids,
-      snapshot.name,
-    );
-  }
-  const colRef = dashboardColumnRef(
-    ctx.hubSerial,
-    change.dashboard_id,
-    createdCol.id,
-  );
-  change.recreated_column_id = createdCol.id;
-  change.recreated_column_ref = colRef;
-  change.recreation_complete = false;
-  change.recreation_widgets = buildColumnRecreationWidgets(snapshot);
-  change.recreated_widgets = [];
-  change.skipped_widgets = [];
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  await ctx.store.save(change);
-  return runColumnDeleteRecreation(ctx, change);
+  return writeChange(ctx, change, "restore", {
+    send: () =>
+      ctx.client.createDashboardColumn({
+        dashboardId: change.dashboard_id,
+        ...(snapshot.name !== "" ? { name: snapshot.name } : {}),
+        order: snapshot.order,
+      }),
+    settle: async (lostReply, created) => {
+      if (lostReply !== null) {
+        return recordUnknownColumnCreate(
+          ctx,
+          change,
+          change.restore_baseline_column_ids,
+          snapshot.name,
+        );
+      }
+      change.recreated_column_id = created.id;
+      change.recreated_column_ref = dashboardColumnRef(
+        ctx.hubSerial,
+        change.dashboard_id,
+        created.id,
+      );
+      change.recreation_complete = false;
+      change.recreation_widgets = widgetRecreationSteps(snapshot.widgets);
+      change.recreated_widgets = [];
+      change.skipped_widgets = [];
+      await ctx.store.save(change);
+      return runColumnDeleteRecreation(ctx, change);
+    },
+  });
 }
 
 async function restoreDashboardWidgetCreate(ctx, change) {
@@ -4586,45 +4350,19 @@ async function restoreDashboardWidgetCreate(ctx, change) {
       ),
     });
   }
-  await ctx.persistNativeIntent(change, "restoring", "restore");
-  try {
-    await ctx.client.deleteDashboardWidget(
-      change.dashboard_id,
-      change.created_widget_id,
-    );
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "applied", error);
-    }
-    const after = await ctx.client
-      .getDashboardWidget(change.dashboard_id, change.created_widget_id)
-      .catch(() => undefined);
-    if (after === null) {
-      return ctx.finishNative(change, "restored", undefined, {
-        recovered_after_uncertain_write: true,
-        last_verification: freshVerification("created_widget_absent"),
-      });
-    }
-    return ctx.finishNative(change, "uncertain", undefined, {
-      last_verification:
-        after === undefined
-          ? failedVerification(error)
-          : freshVerification("created_widget_still_present"),
-    });
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  const after = await ctx.client.getDashboardWidget(
-    change.dashboard_id,
-    change.created_widget_id,
-  );
-  if (after === null) {
-    return ctx.finishNative(change, "restored", undefined, {
-      last_verification: freshVerification("created_widget_absent"),
-    });
-  }
-  return ctx.finishNative(change, "uncertain", undefined, {
-    last_verification: freshVerification("created_widget_still_present"),
+  return deleteCreated(ctx, change, {
+    send: () =>
+      ctx.client.deleteDashboardWidget(
+        change.dashboard_id,
+        change.created_widget_id,
+      ),
+    read: () =>
+      ctx.client.getDashboardWidget(
+        change.dashboard_id,
+        change.created_widget_id,
+      ),
+    absent: "created_widget_absent",
+    stillPresent: "created_widget_still_present",
   });
 }
 
@@ -4691,26 +4429,21 @@ async function restoreDashboardWidgetUpdate(ctx, change) {
       last_verification: freshVerification("referenced_entity_missing"),
     });
   }
-  await ctx.persistNativeIntent(change, "restoring", "restore");
-  try {
-    await ctx.client.updateDashboardWidget(
-      change.dashboard_id,
-      change.widget_id,
-      {
+  return writeChange(ctx, change, "restore", {
+    send: () =>
+      ctx.client.updateDashboardWidget(change.dashboard_id, change.widget_id, {
         name: change.baseline_snapshot.name,
         kindKey: change.baseline_snapshot.type,
         payload: change.baseline_snapshot.payload,
-      },
-    );
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "applied", error);
-    }
-    return reconcileDashboardWidgetUpdate(ctx, change, "restore", true);
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  return reconcileDashboardWidgetUpdate(ctx, change, "restore", false);
+      }),
+    settle: (lostReply) =>
+      reconcileDashboardWidgetUpdate(
+        ctx,
+        change,
+        "restore",
+        lostReply !== null,
+      ),
+  });
 }
 
 async function restoreDashboardWidgetDelete(ctx, change) {
@@ -4767,38 +4500,37 @@ async function restoreDashboardWidgetDelete(ctx, change) {
     });
   }
   change.restore_baseline_widget_ids = column.widgets.map(({ id }) => id);
-  await ctx.persistNativeIntent(change, "restoring", "restore");
-  let created;
-  try {
-    created = await ctx.client.createDashboardWidget({
-      dashboardId: change.dashboard_id,
-      columnId: change.baseline_snapshot.column_id,
-      ...(change.baseline_snapshot.name !== ""
-        ? { name: change.baseline_snapshot.name }
-        : {}),
-      order: change.baseline_snapshot.order,
-      kindKey: change.baseline_snapshot.type,
-      payload: change.baseline_snapshot.payload,
-    });
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "applied", error);
-    }
-    return recordUnknownWidgetCreate(
-      ctx,
-      change,
-      change.restore_baseline_widget_ids,
-      change.baseline_snapshot,
-    );
-  }
+  return writeChange(ctx, change, "restore", {
+    send: () =>
+      ctx.client.createDashboardWidget({
+        dashboardId: change.dashboard_id,
+        columnId: change.baseline_snapshot.column_id,
+        ...(change.baseline_snapshot.name !== ""
+          ? { name: change.baseline_snapshot.name }
+          : {}),
+        order: change.baseline_snapshot.order,
+        kindKey: change.baseline_snapshot.type,
+        payload: change.baseline_snapshot.payload,
+      }),
+    settle: (lostReply, created) =>
+      lostReply !== null
+        ? recordUnknownWidgetCreate(
+            ctx,
+            change,
+            change.restore_baseline_widget_ids,
+            change.baseline_snapshot,
+          )
+        : finishWidgetRecreation(ctx, change, created),
+  });
+}
+
+async function finishWidgetRecreation(ctx, change, created) {
   change.recreated_widget_id = created.id;
   change.recreated_widget_ref = dashboardWidgetRef(
     ctx.hubSerial,
     change.dashboard_id,
     created.id,
   );
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
   await ctx.store.save(change);
   const live = await ctx.client.getDashboardWidget(
     change.dashboard_id,
@@ -4887,18 +4619,11 @@ async function restoreDashboardWidgetMove(ctx, change) {
         order,
       })),
   );
-  await ctx.persistNativeIntent(change, "restoring", "restore");
-  try {
-    await ctx.client.reorderDashboardWidgets(restoreOrders);
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "applied", error);
-    }
-    return reconcileDashboardWidgetMove(ctx, change, "restore", true);
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  return reconcileDashboardWidgetMove(ctx, change, "restore", false);
+  return writeChange(ctx, change, "restore", {
+    send: () => ctx.client.reorderDashboardWidgets(restoreOrders),
+    settle: (lostReply) =>
+      reconcileDashboardWidgetMove(ctx, change, "restore", lostReply !== null),
+  });
 }
 
 // ---- Presentation, History & Summary Helpers -------------------------------

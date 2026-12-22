@@ -11,13 +11,21 @@ import {
   catalogRef,
   configuredHomeRef,
   isRecord,
-  isUncertainWriteError,
   isValidCatalogFile,
   parseCatalogRef,
   parseConfiguredHomeRef,
   refuseRedactionMark,
   stableJson,
 } from "./change-refs.mjs";
+import {
+  changeApplicationTime,
+  deleteCreated,
+  forbidUnexpectedFields,
+  isAppliedAfter,
+  isPendingApplyIntent,
+  isPendingRestoreIntent,
+  writeChange,
+} from "./change-write.mjs";
 import {
   failedVerification,
   freshVerification,
@@ -64,22 +72,6 @@ const COMMON_UNEXPECTED_FIELDS = [
 
 export function isCatalogChangeKind(kind) {
   return CATALOG_OPERATION_SET.has(kind);
-}
-
-function isPendingApplyIntent(change) {
-  return (
-    ["applying", "uncertain"].includes(change?.status) &&
-    nativeIntentDirection(change) === "apply" &&
-    change?.write_intent?.rejection === undefined
-  );
-}
-
-function isPendingRestoreIntent(change) {
-  return (
-    ["restoring", "uncertain"].includes(change?.status) &&
-    nativeIntentDirection(change) === "restore" &&
-    change?.write_intent?.rejection === undefined
-  );
 }
 
 export function catalogHubStepsSent(change, direction) {
@@ -381,18 +373,6 @@ async function verifyReferencedTemplatesExist(
         },
       },
     );
-  }
-}
-
-function forbidUnexpectedFields(input, fields, operation) {
-  for (const field of fields) {
-    if (input[field] !== undefined) {
-      throw new SprutHubError(
-        "invalid_native_change",
-        `${field} is not accepted by ${operation}.`,
-        "prepare_native_change",
-      );
-    }
   }
 }
 
@@ -828,27 +808,25 @@ async function applyCatalogTemplateCreate(ctx, change) {
   if (change.native_write_sent === true && change.status !== "not_applied") {
     return getCatalogTemplateCreate(ctx, change);
   }
-  await ctx.persistNativeIntent(change, "applying", "apply");
-  let created;
-  try {
-    created = await ctx.client.createCatalogTemplate({
-      controller: change.controller,
-      template: change.requested_template,
-    });
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "not_applied", error);
-    }
-    return recordUnknownCatalogCreate(
-      ctx,
-      change,
-      change.baseline_files,
-      "catalog_create_outcome_unknown",
-    );
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
+  return writeChange(ctx, change, "apply", {
+    send: () =>
+      ctx.client.createCatalogTemplate({
+        controller: change.controller,
+        template: change.requested_template,
+      }),
+    settle: (lostReply, created) =>
+      lostReply !== null
+        ? recordUnknownCatalogCreate(
+            ctx,
+            change,
+            change.baseline_files,
+            "catalog_create_outcome_unknown",
+          )
+        : finishCatalogTemplateCreate(ctx, change, created),
+  });
+}
 
+async function finishCatalogTemplateCreate(ctx, change, created) {
   const hubError = hubTemplateError(created);
   if (hubError !== null) {
     return cleanupRejectedCreatedTemplate(ctx, change, created, hubError);
@@ -995,32 +973,26 @@ async function applyCatalogTemplateUpdate(ctx, change) {
     });
   }
 
-  await ctx.persistNativeIntent(change, "applying", "apply");
-  let updated;
-  try {
-    updated = await ctx.client.updateCatalogTemplate({
-      store: "INTERNAL",
-      controller: change.target.controller,
-      file: change.target.file,
-      template: change.requested_template,
-    });
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "not_applied", error);
-    }
-    return reconcileCatalogTemplateUpdate(ctx, change, "apply", true, {
-      allowRollback: true,
-    });
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-
-  const hubError = hubTemplateError(updated);
-  if (hubError !== null) {
-    return rollbackRejectedUpdatedTemplate(ctx, change, updated, hubError);
-  }
-  return reconcileCatalogTemplateUpdate(ctx, change, "apply", false, {
-    allowRollback: true,
+  return writeChange(ctx, change, "apply", {
+    send: () =>
+      ctx.client.updateCatalogTemplate({
+        store: "INTERNAL",
+        controller: change.target.controller,
+        file: change.target.file,
+        template: change.requested_template,
+      }),
+    settle: (lostReply, updated) => {
+      const hubError = lostReply === null ? hubTemplateError(updated) : null;
+      return hubError !== null
+        ? rollbackRejectedUpdatedTemplate(ctx, change, updated, hubError)
+        : reconcileCatalogTemplateUpdate(
+            ctx,
+            change,
+            "apply",
+            lostReply !== null,
+            { allowRollback: true },
+          );
+    },
   });
 }
 
@@ -1057,18 +1029,11 @@ async function applyCatalogTemplateDelete(ctx, change) {
     });
   }
 
-  await ctx.persistNativeIntent(change, "applying", "apply");
-  try {
-    await ctx.client.deleteCatalogTemplate(change.target);
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "not_applied", error);
-    }
-    return reconcileCatalogTemplateDeleteApply(ctx, change, true);
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  return reconcileCatalogTemplateDeleteApply(ctx, change, false);
+  return writeChange(ctx, change, "apply", {
+    send: () => ctx.client.deleteCatalogTemplate(change.target),
+    settle: (lostReply) =>
+      reconcileCatalogTemplateDeleteApply(ctx, change, lostReply !== null),
+  });
 }
 
 // ---- Reconciliation & get_native_change ------------------------------------
@@ -1509,23 +1474,6 @@ async function getCatalogTemplateDelete(ctx, change) {
 
 // ---- Later-owned-change guard ----------------------------------------------
 
-function changeApplicationTime(change) {
-  return (
-    change.history?.find(({ status }) => status === "applying")?.at ??
-    change.created_at
-  );
-}
-
-function isAppliedAfter(other, base) {
-  const otherTime = changeApplicationTime(other);
-  const baseTime = changeApplicationTime(base);
-  if (otherTime !== baseTime) return otherTime > baseTime;
-  if (other.created_at !== base.created_at) {
-    return other.created_at > base.created_at;
-  }
-  return other.id > base.id;
-}
-
 async function findLaterAppliedCatalogChange(ctx, change, targetRef, kinds) {
   const stored = await ctx.store.list();
   const kindSet = new Set(kinds);
@@ -1674,49 +1622,14 @@ async function restoreCatalogTemplateCreate(ctx, change) {
       ),
     });
   }
-  await ctx.persistNativeIntent(change, "restoring", "restore");
-  try {
-    await ctx.client.deleteCatalogTemplate(target);
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(
-        change,
-        "applied",
-        error,
-        undefined,
-        change.applied_snapshot
-          ? {}
-          : { applied_snapshot: catalogSnapshot(live) },
-      );
-    }
-    const after = await ctx.client
-      .getCatalogTemplate(target)
-      .catch(() => undefined);
-    if (after === null) {
-      return ctx.finishNative(change, "restored", undefined, {
-        recovered_after_uncertain_write: true,
-        last_verification: freshVerification("created_catalog_template_absent"),
-      });
-    }
-    return ctx.finishNative(change, "uncertain", undefined, {
-      last_verification:
-        after === undefined
-          ? failedVerification(error)
-          : freshVerification("created_catalog_template_still_present"),
-    });
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  const after = await ctx.client.getCatalogTemplate(target);
-  if (after === null) {
-    return ctx.finishNative(change, "restored", undefined, {
-      last_verification: freshVerification("created_catalog_template_absent"),
-    });
-  }
-  return ctx.finishNative(change, "uncertain", undefined, {
-    last_verification: freshVerification(
-      "created_catalog_template_still_present",
-    ),
+  return deleteCreated(ctx, change, {
+    send: () => ctx.client.deleteCatalogTemplate(target),
+    read: () => ctx.client.getCatalogTemplate(target),
+    absent: "created_catalog_template_absent",
+    stillPresent: "created_catalog_template_still_present",
+    refusedFields: change.applied_snapshot
+      ? {}
+      : { applied_snapshot: catalogSnapshot(live) },
   });
 }
 
@@ -1813,32 +1726,30 @@ async function restoreCatalogTemplateUpdate(ctx, change) {
       ),
     });
   }
-  await ctx.persistNativeIntent(change, "restoring", "restore");
-  let updated;
-  try {
-    updated = await ctx.client.updateCatalogTemplate({
-      store: "INTERNAL",
-      controller: change.target.controller,
-      file: change.target.file,
-      template: change.baseline_snapshot.template,
-    });
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "applied", error);
-    }
-    return reconcileCatalogTemplateUpdate(ctx, change, "restore", true);
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-  const hubError = hubTemplateError(updated);
-  if (hubError !== null && change.baseline_snapshot.active === true) {
-    return ctx.finishNative(change, "uncertain", undefined, {
-      hub_template_error: hubError,
-      observed_sha256: templateFingerprint(updated.template),
-      last_verification: freshVerification("restore_template_inactive"),
-    });
-  }
-  return reconcileCatalogTemplateUpdate(ctx, change, "restore", false);
+  return writeChange(ctx, change, "restore", {
+    send: () =>
+      ctx.client.updateCatalogTemplate({
+        store: "INTERNAL",
+        controller: change.target.controller,
+        file: change.target.file,
+        template: change.baseline_snapshot.template,
+      }),
+    settle: (lostReply, updated) => {
+      const hubError = lostReply === null ? hubTemplateError(updated) : null;
+      return hubError !== null && change.baseline_snapshot.active === true
+        ? ctx.finishNative(change, "uncertain", undefined, {
+            hub_template_error: hubError,
+            observed_sha256: templateFingerprint(updated.template),
+            last_verification: freshVerification("restore_template_inactive"),
+          })
+        : reconcileCatalogTemplateUpdate(
+            ctx,
+            change,
+            "restore",
+            lostReply !== null,
+          );
+    },
+  });
 }
 
 async function restoreCatalogTemplateDelete(ctx, change) {
@@ -1873,28 +1784,25 @@ async function restoreCatalogTemplateDelete(ctx, change) {
     filter: { stores: ["INTERNAL"], controllers: [change.target.controller] },
   });
   change.restore_baseline_files = existingInternal.map(({ file }) => file);
-  await ctx.persistNativeIntent(change, "restoring", "restore");
+  return writeChange(ctx, change, "restore", {
+    send: () =>
+      ctx.client.createCatalogTemplate({
+        controller: change.target.controller,
+        template: change.baseline_snapshot.template,
+      }),
+    settle: (lostReply, created) =>
+      lostReply !== null
+        ? recordUnknownCatalogCreate(
+            ctx,
+            change,
+            change.restore_baseline_files,
+            "catalog_restore_outcome_unknown",
+          )
+        : finishCatalogTemplateRecreation(ctx, change, created),
+  });
+}
 
-  let created;
-  try {
-    created = await ctx.client.createCatalogTemplate({
-      controller: change.target.controller,
-      template: change.baseline_snapshot.template,
-    });
-  } catch (error) {
-    if (!isUncertainWriteError(error)) {
-      throw await ctx.finishRefusedWrite(change, "applied", error);
-    }
-    return recordUnknownCatalogCreate(
-      ctx,
-      change,
-      change.restore_baseline_files,
-      "catalog_restore_outcome_unknown",
-    );
-  }
-  change.native_acknowledged = true;
-  change.write_intent.acknowledged = true;
-
+async function finishCatalogTemplateRecreation(ctx, change, created) {
   const hubError =
     change.baseline_snapshot.active === true ? hubTemplateError(created) : null;
   if (hubError !== null) {
