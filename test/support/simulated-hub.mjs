@@ -292,7 +292,7 @@ export const METHOD_EVIDENCE = {
   ],
   "dashboard.delete": [
     OBSERVED,
-    "2026-11-26-dashboards: {id} cascades columns/widgets and returns empty ACK {}",
+    "2026-11-26-dashboards: {id} cascades columns/widgets, drops the dashboard from the shortcuts of the others (2026-12-22) and returns empty ACK {}",
   ],
   "dashboardColumn.list": [
     OBSERVED,
@@ -2856,6 +2856,13 @@ const HANDLERS = {
     const at = state.dashboards.findIndex((d) => d.id === input?.id);
     if (at < 0) throw notFound(`Dashboard ${input?.id}`);
     const [removed] = state.dashboards.splice(at, 1);
+    for (const { shortcut } of state.dashboards.flatMap(({ columns }) =>
+      columns.flatMap(({ widgets }) => widgets),
+    )) {
+      if (shortcut) {
+        shortcut.items = shortcut.items.filter(({ id }) => id !== removed.id);
+      }
+    }
     const removedWidgets = removed.columns.flatMap((c) =>
       c.widgets.map(projectDashboardWidget),
     );
