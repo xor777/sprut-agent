@@ -1,5 +1,10 @@
+import { setDefaultAutoSelectFamilyAttemptTimeout } from "node:net";
 import { DEFAULT_TELEGRAM_API_BASE, redactTelegramSecrets } from "./config.mjs";
 import { splitTelegramHtmlChunks } from "./format-html.mjs";
+
+// Node gives up on an address in 250 ms, and Telegram is about 190 ms away from
+// a distant server: one lost packet, sent again after a second, failed the call.
+setDefaultAutoSelectFamilyAttemptTimeout(2_500);
 
 export const MAX_TELEGRAM_MESSAGE_LENGTH = 4096;
 export const MAX_TELEGRAM_PHOTO_BYTES = 5 * 1024 * 1024;
