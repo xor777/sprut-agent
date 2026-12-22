@@ -2,6 +2,7 @@
 // creates one in a room, virtual_device_delete deletes one. What the hub
 // does with them was observed on the owner's hub, 3.0.0
 // (research/protocol/2026-10-23-virtual-devices.md).
+import { nothingNew } from "./change-refs.mjs";
 import { CODE_DEPENDENCY_NOTE } from "./code-device-refs.mjs";
 import { nameWithinLimit } from "./native-values.mjs";
 import { SprutHubError } from "./spruthub-client.mjs";
@@ -468,19 +469,19 @@ function notRestored(dependencies) {
   ];
 }
 
-// Whether everything that refers to the device now was already named at
+// Whether every way something refers to the device now was already named at
 // prepare, which the owner confirmed.
 export function dependenciesWithin(current, prepared) {
-  const keys = (dependencies) =>
-    new Set([
-      ...dependencies.scenarios.map(({ ref }) => `scenario ${ref}`),
-      ...dependencies.links.flatMap(({ characteristic, with: others }) =>
-        others.map(({ ref }) => `link ${characteristic} ${ref}`),
-      ),
-      ...dependencies.bridges.map(({ ref }) => `bridge ${ref}`),
-      ...dependencies.logics.map(({ name }) => `logic ${name}`),
-      ...(dependencies.code ?? []).map(({ ref }) => `code ${ref}`),
-    ]);
-  const known = keys(prepared);
-  return [...keys(current)].every((key) => known.has(key));
+  const ways = (dependencies) => [
+    ...dependencies.scenarios.map(({ ref }) => `scenario ${ref}`),
+    ...dependencies.links.flatMap(({ characteristic, with: others }) =>
+      others.map(({ ref }) => `link ${characteristic} ${ref}`),
+    ),
+    ...dependencies.bridges.map(({ ref }) => `bridge ${ref}`),
+    ...dependencies.logics.map(({ name }) => `logic ${name}`),
+    ...(dependencies.code ?? []).flatMap(({ ref, found_by: kinds = [] }) =>
+      kinds.map((kind) => `code ${kind} ${ref}`),
+    ),
+  ];
+  return nothingNew(ways(current), ways(prepared));
 }

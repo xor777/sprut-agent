@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { blockScenarioTargets, canonicalBlock } from "./block-model.mjs";
-import { isRecord } from "./change-refs.mjs";
+import { isRecord, nothingNew } from "./change-refs.mjs";
 import { mapWithConcurrency } from "./device-commands.mjs";
 import { parseScript, walk } from "./parse-script.mjs";
 import { SprutHubError } from "./spruthub-client.mjs";
@@ -179,23 +179,24 @@ export async function scenarioDeleteDependencies(client, homeRef, snapshot) {
   return dependencies;
 }
 
-// Whether everything that depends on the scenario now was named to the owner
-// at prepare; one that is gone since is no news.
+// Whether every way something depends on the scenario now was named to the
+// owner at prepare; one that is gone or moved since is no news.
 export function scenarioDependenciesWithin(current, prepared) {
-  const keys = (dependencies) =>
-    new Set([
-      ...(dependencies.scenario_targets ?? []).map(
-        ({ scenario_ref: ref }) => `target ${ref}`,
-      ),
-      ...(dependencies.code_users ?? []).map(
-        ({ scenario_ref: ref }) => `code ${ref}`,
-      ),
-      ...(dependencies.logic_assignments ?? []).map(
-        ({ service_ref: ref }) => `assignment ${ref}`,
-      ),
-    ]);
-  const known = keys(prepared);
-  return [...keys(current)].every((key) => known.has(key));
+  const ways = (dependencies) => [
+    ...(dependencies.scenario_targets ?? []).map(
+      ({ scenario_ref: ref, mode }) => `target ${mode} ${ref}`,
+    ),
+    ...(dependencies.code_users ?? []).flatMap(({ scenario_ref: ref, uses }) =>
+      uses.map((name) => `code ${name} ${ref}`),
+    ),
+    ...(dependencies.logic_assignments ?? []).flatMap(
+      ({ service_ref: ref, active }) => [
+        `assignment ${ref}`,
+        ...(active ? [`active assignment ${ref}`] : []),
+      ],
+    ),
+  ];
+  return nothingNew(ways(current), ways(prepared));
 }
 
 // BLOCK scenario targets pointing at a scenario number, in any mode.

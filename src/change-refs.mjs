@@ -709,6 +709,17 @@ export function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+// Whether a list holds nothing the known one does not: what is gone since is
+// no news, one more of the same is.
+export function nothingNew(current, known) {
+  const left = [...known];
+  return current.every((entry) => {
+    const at = left.indexOf(entry);
+    if (at >= 0) left.splice(at, 1);
+    return at >= 0;
+  });
+}
+
 export function nativeTargetKey({ aId, sId, cId }) {
   return `${aId}:${sId}:${cId}`;
 }
