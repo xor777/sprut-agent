@@ -506,6 +506,39 @@ test("devices added, moved and removed in the SprutHub app follow the hub's even
   assert.deepEqual(removed.native, []);
 });
 
+// The hub's code for a device it no longer has is also its code for an
+// internal error; only «Not found» says that the device is gone.
+test("one internal error of the hub on a device read does not take the device out of the answers", async (t) => {
+  const { hub, call } = await setup(t, await loadHomeFixture("apartment"));
+  const overview = await call("home_overview", {});
+  await restEvent(hub);
+  const changed = {
+    accessory: { event: "EVENT_UPDATE", accessories: [{ id: 16 }] },
+  };
+
+  hub.emit(changed);
+  await settle();
+  hub.refuseNext("accessory.get", { code: -32603, message: "Internal error" });
+  const lamp = await call("find_devices", { query: "торшер" });
+  assert(
+    lamp.native.some(({ error }) => error?.message === "Internal error"),
+    "the device was read and refused",
+  );
+  assert.equal(lamp.body.total, 1, JSON.stringify(lamp.body));
+  assert.equal(onValue(listed(lamp.body)[0].service), true);
+  const again = await call("home_overview", {});
+  assert.deepEqual(again.body.rooms, overview.body.rooms);
+
+  // The device removed on the hub leaves the answers with that read alone.
+  await restEvent(hub);
+  hub.state.accessories = hub.state.accessories.filter(({ id }) => id !== 16);
+  hub.emit(changed);
+  await settle();
+  const removed = await call("find_devices", { query: "торшер" });
+  assert.deepEqual(methods(removed.native), ["accessory.get"]);
+  assert.equal(removed.body.total, 0);
+});
+
 test("a room renamed in the SprutHub app is renamed by its event", async (t) => {
   const { hub, call, home } = await setup(
     t,
@@ -965,6 +998,42 @@ test("events of a second home on the same connection do not change the first hom
     query: "торшер",
   });
   assert.equal(onValue(listed(otherLamp.body)[0].service), false);
+});
+
+// Both apartments have the leak sensor's logic under the same ids.
+test("a logic and its options are read from the home its ref names, not from the selected one", async (t) => {
+  const secondHome = await loadHomeFixture("apartment");
+  secondHome.hub.serial = "sim-apartment-02";
+  const { hub, second, call } = await setup(
+    t,
+    await loadHomeFixture("apartment"),
+    { secondHome },
+  );
+  const assigned = ({ state }) => state.logics.find(({ aId }) => aId === 23);
+  assigned(second).active = false;
+  const service = await call("get_entity", {
+    entity_ref: `spruthub://hub/${second.serial}/accessory/23/service/13`,
+  });
+  const [listedLogic] = service.body.entity.assigned_logics;
+  assert.equal(listedLogic.active, false);
+
+  const logic = await call("get_entity", {
+    entity_ref: listedLogic.ref,
+    include: ["options"],
+  });
+  assert.equal(logic.body.entity.ref, listedLogic.ref);
+  assert.equal(logic.body.entity.active, false);
+  assert(Array.isArray(logic.body.entity.options));
+  assert.deepEqual(
+    methods(logic.native).filter((method) => method.startsWith("logic.")),
+    [],
+    "nothing of the logic is asked of the selected home",
+  );
+
+  // Removed from the selected home only, the other home's stays readable.
+  hub.state.logics = hub.state.logics.filter(({ aId }) => aId !== 23);
+  const still = await call("get_entity", { entity_ref: listedLogic.ref });
+  assert.equal(still.body.entity.active, false);
 });
 
 // A read the hub answered before a configuration write of this process

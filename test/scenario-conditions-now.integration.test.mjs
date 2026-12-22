@@ -433,52 +433,59 @@ test("an interval condition says whether the hub's clock is inside it now", asyn
   assertReadOnly(hub, baseline);
 });
 
-test("a condition on a device that cannot be read now holds neither way", async (t) => {
-  const { hub, client, baseline } = await setup(t, (hub) => {
-    addScenario(hub, {
-      index: "48",
-      name: "Проветривание кабинета",
-      type: "BLOCK",
-      data: rule([
-        // The bedroom climate sensor: its read is refused below.
-        condition(25, 13, 14, "CurrentTemperature", ">", "20"),
-        // The study window sensor is offline in the fixture.
-        condition(34, 13, 14, "ContactSensorState", "=", "1"),
-        // No accessory 99 in the home.
-        condition(99, 13, 14, "On", "=", "true"),
-      ]),
+// The hub's code for a device it no longer has (-32603 «Not found») is also
+// its code for an internal error, which says nothing about the device.
+for (const refused of [
+  { code: -32000, message: "Busy" },
+  { code: -32603, message: "Internal error" },
+]) {
+  test(`a condition on a device that cannot be read now holds neither way: ${refused.message}`, async (t) => {
+    const { hub, client, baseline } = await setup(t, (hub) => {
+      addScenario(hub, {
+        index: "48",
+        name: "Проветривание кабинета",
+        type: "BLOCK",
+        data: rule([
+          // The bedroom climate sensor: its read is refused below.
+          condition(25, 13, 14, "CurrentTemperature", ">", "20"),
+          // The study window sensor is offline in the fixture.
+          condition(34, 13, 14, "ContactSensorState", "=", "1"),
+          // No accessory 99 in the home.
+          condition(99, 13, 14, "On", "=", "true"),
+        ]),
+      });
     });
+    await overview(client, hub);
+    hub.refuseNext("accessory.get", refused);
+    const { value, requests } = await requestsOf(hub, () =>
+      read(client, { entity_ref: `${homeRef}/scenario/48` }),
+    );
+    const [climate, window, missing] =
+      value.entity.summary.steps[0].condition.all;
+    assert.deepEqual(accessoryReads(requests), [25, 34, 99]);
+    assert.deepEqual(
+      { current: climate.current, holds_now: climate.holds_now },
+      { current: { status: "read_failed" }, holds_now: null },
+    );
+    assert.deepEqual(
+      { current: window.current, holds_now: window.holds_now },
+      {
+        current: { value: 0, value_name: "Закрыто", device_available: false },
+        holds_now: null,
+      },
+    );
+    assert.deepEqual(
+      { current: missing.current, holds_now: missing.holds_now },
+      { current: { status: "not_found" }, holds_now: null },
+    );
+    // Of the three devices only the offline window sensor gave a value.
+    const { observed_at: observedAt, ...counts } =
+      value.entity.summary.current_values;
+    assert.equal(typeof observedAt, "string");
+    assert.deepEqual(counts, { devices_read: 1 });
+    assertReadOnly(hub, baseline);
   });
-  await overview(client, hub);
-  hub.refuseNext("accessory.get", { code: -32000, message: "Busy" });
-  const { value, requests } = await requestsOf(hub, () =>
-    read(client, { entity_ref: `${homeRef}/scenario/48` }),
-  );
-  const [climate, window, missing] =
-    value.entity.summary.steps[0].condition.all;
-  assert.deepEqual(accessoryReads(requests), [25, 34, 99]);
-  assert.deepEqual(
-    { current: climate.current, holds_now: climate.holds_now },
-    { current: { status: "read_failed" }, holds_now: null },
-  );
-  assert.deepEqual(
-    { current: window.current, holds_now: window.holds_now },
-    {
-      current: { value: 0, value_name: "Закрыто", device_available: false },
-      holds_now: null,
-    },
-  );
-  assert.deepEqual(
-    { current: missing.current, holds_now: missing.holds_now },
-    { current: { status: "not_found" }, holds_now: null },
-  );
-  // Of the three devices only the offline window sensor gave a value.
-  const { observed_at: observedAt, ...counts } =
-    value.entity.summary.current_values;
-  assert.equal(typeof observedAt, "string");
-  assert.deepEqual(counts, { devices_read: 1 });
-  assertReadOnly(hub, baseline);
-});
+}
 
 test("a scenario with conditions on more devices than are read at once says which were not read", async (t) => {
   const devices = Array.from({ length: 20 }, (_, index) => 11 + index);
