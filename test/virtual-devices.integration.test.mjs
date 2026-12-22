@@ -794,7 +794,7 @@ function assignLeakLogic(state, sId) {
 }
 
 for (const [way, ways] of Object.entries(ONE_MORE_WAY)) {
-  test(`${way} after prepare stops the deletion of a virtual device`, async (t) => {
+  test(`${way} after prepare stops the deletion of a virtual device, however often that change is applied`, async (t) => {
     const { hub, client } = await setup(t, { patch: ways.patch });
     ways.prepare(hub);
     const prepared = await call(client, "prepare_native_change", {
@@ -810,7 +810,27 @@ for (const [way, ways] of Object.entries(ONE_MORE_WAY)) {
     assert.equal(held.status, "conflict");
     assert.equal(held.conflict_reason, "dependencies_changed");
     assert.deepEqual(ways.named(held.dependencies), ways.expected);
+
+    // The answer holds what is there now, and still nobody agreed to it.
+    const { change_ref } = prepared;
+    for (const tool of ["apply_native_change", "get_native_change"]) {
+      const again = await call(client, tool, { change_ref });
+      assert.equal(again.status, "conflict", tool);
+      assert.deepEqual(again.next, held.next, tool);
+    }
+    await call(client, "restore_native_change", { change_ref });
+    await call(client, "apply_native_change", { change_ref });
     assert.deepEqual(writes(hub, "accessory.delete"), []);
+
+    assert.ok(held.message);
+    const anew = await call(client, held.next.tool, held.next.arguments);
+    assert.equal(anew.status, "prepared");
+    assert.equal(typeof anew.tell_owner, "string");
+    const deleted = await call(client, "apply_native_change", {
+      change_ref: anew.change_ref,
+    });
+    assert.equal(deleted.status, "applied");
+    assert.equal(writes(hub, "accessory.delete").length, 1);
   });
 }
 

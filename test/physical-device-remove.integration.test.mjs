@@ -808,6 +808,20 @@ test("pre-write drift guard catches new dependencies, linked-accessory drift, an
     drift1.device_remove.dependencies.scenarios.map(({ name }) => name),
     ["Новое правило розетки"],
   );
+  // That change never removes the device: the answer leads to a new one.
+  const repeated = await callOk(client, "apply_native_change", {
+    change_ref: prep1.change_ref,
+  });
+  assert.equal(repeated.status, "conflict");
+  assert.deepEqual(hub.writes(), []);
+  assert.ok(repeated.message);
+  const anew = await callOk(
+    client,
+    repeated.next.tool,
+    repeated.next.arguments,
+  );
+  assert.equal(anew.status, "prepared");
+  assert.equal(typeof anew.tell_owner, "string");
 
   // Remove that scenario so we can test linked_accessories_unconfirmed flip false -> true.
   hub.state.scenarios = hub.state.scenarios.filter(

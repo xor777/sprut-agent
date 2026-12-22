@@ -605,11 +605,21 @@ for (const [way, { index, before, more, named, expected }] of Object.entries(
     assert.equal(held.status, "conflict");
     assert.equal(held.conflict_reason, "dependencies_changed");
     assert.deepEqual(named(held.dependencies), expected);
+    const repeated = await call(client, "apply_native_change", {
+      change_ref: prepared.change_ref,
+    });
+    assert.equal(repeated.status, "conflict");
     assert.ok(scenarioOf(hub, index));
     assert.deepEqual(writes(hub), []);
 
     // Told of both, the owner takes the second one back: that is no news.
-    const again = await prepareDelete(client, index);
+    assert.ok(repeated.message);
+    const again = await call(
+      client,
+      repeated.next.tool,
+      repeated.next.arguments,
+    );
+    assert.equal(again.status, "prepared");
     hub.state.scenarios = untouched;
     before?.(hub);
     const deleted = await call(client, "apply_native_change", {
