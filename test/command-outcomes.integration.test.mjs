@@ -339,6 +339,105 @@ test("undo repeated after the hub refused a lamp puts every lamp back", async (t
   assert.deepEqual(lampsOn(hub), [false, true, false]);
 });
 
+// The hub answers the first request of this method about the device with a
+// refusal, or loses it, once armed.
+async function setupWithFault(t, state, method, aId, { lost = false } = {}) {
+  const fault = { armed: false };
+  const context = await setup(t, chandelier(state), {
+    onRequest: ({ method: asked, params }) => {
+      if (!fault.armed || asked !== method) return;
+      if (!JSON.stringify(params).includes(`:${aId}`)) return;
+      fault.armed = false;
+      if (lost) context.hub.loseNext(method);
+      else context.hub.refuseNext(method, { code: -32603, message: "busy" });
+    },
+  });
+  return { ...context, fault };
+}
+
+test("«включи люстру, кроме второй» asked again after a lost write does not light the second", async (t) => {
+  const { hub, client, fault } = await setupWithFault(
+    t,
+    { group: true, on: [41] },
+    "characteristic.update",
+    43,
+    { lost: true },
+  );
+  const commands = [
+    [GROUP_ON, true],
+    [lampOn(42), false],
+  ];
+  fault.armed = true;
+  await send(client, commands);
+  assert.deepEqual(lampsOn(hub), [true, false, false]);
+
+  const again = await send(client, commands);
+  const { next } = again.results[0];
+  await call(client, next.tool, next.arguments);
+  hub.settle();
+  assert.deepEqual(lampsOn(hub), [true, false, true]);
+});
+
+test("undo puts back the lamps known to have been off and names the one not read before the command", async (t) => {
+  const { hub, client, fault } = await setupWithFault(
+    t,
+    { group: true, on: [41] },
+    "accessory.get",
+    43,
+  );
+  fault.armed = true;
+  const sent = await send(client, [[GROUP_ON, true]]);
+  assert.equal(fault.armed, false);
+  assert.deepEqual(lampsOn(hub), [true, true, true]);
+
+  const restored = await undo(client, sent);
+  hub.settle();
+  assert.deepEqual(lampsOn(hub), [true, false, true]);
+  assert.equal(restored.status, "incomplete", JSON.stringify(restored));
+  assert.match(JSON.stringify(restored), /Лампа люстры 3/);
+});
+
+test("undo reaches a lamp it could not read, though the others are back already", async (t) => {
+  const { hub, client, fault } = await setupWithFault(
+    t,
+    { group: true, on: [41] },
+    "accessory.get",
+    43,
+  );
+  const sent = await send(client, [[GROUP_ON, true]]);
+  setLamp(hub, 42, false);
+  fault.armed = true;
+  await undo(client, sent);
+  assert.equal(fault.armed, false);
+  hub.settle();
+  assert.equal((await undo(client, sent)).status, "ok");
+  assert.deepEqual(lampsOn(hub), [true, false, false]);
+});
+
+test("a command prepared while the hub did not tell its group is still judged by the lamps", async (t) => {
+  const { hub, client, fault } = await setupWithFault(
+    t,
+    { group: true, on: [41] },
+    "accessory.get",
+    GROUP.aId,
+  );
+  fault.armed = true;
+  const { change_ref } = await call(client, "prepare_native_change", {
+    operation: "characteristic_value",
+    target_ref: GROUP_ON,
+    value: true,
+    reason: "Просьба владельца",
+  });
+  assert.equal(fault.armed, false);
+  const applied = await call(client, "apply_native_change", { change_ref });
+  hub.settle();
+  assert.deepEqual(lampsOn(hub), [true, true, true]);
+  assert.equal(applied.status, "applied", JSON.stringify(applied));
+  await call(client, "restore_native_change", { change_ref });
+  hub.settle();
+  assert.deepEqual(lampsOn(hub), [true, false, false]);
+});
+
 test("a command recorded before groups kept their lamps is checked and undone by the group's value", async (t) => {
   const { hub, client, stateDirectory } = await setup(
     t,
@@ -467,6 +566,7 @@ test("a group of groups reaches the lamps inside, and an inner group may be left
   assert.deepEqual(lampsOn(hub, all), [true, true, true, true]);
   assert.equal(lit.results[0].lamp_group.confirmed, 4);
   assert.equal((await undo(client, lit)).status, "ok");
+  hub.settle();
   assert.deepEqual(lampsOn(hub, all), [true, false, false, false]);
 
   const apart = await send(client, [
