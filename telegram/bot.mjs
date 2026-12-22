@@ -19,11 +19,10 @@ import {
 } from "./telegram-api.mjs";
 
 const START_GREETING =
-  "Привет! Я здесь и готов помочь по дому — пиши, что посмотреть, переключить или настроить.\n\nКоманды: /new — начать новый разговор, /status — состояние бота.";
-const NEW_SESSION_REPLY =
-  "Начинаем с чистого листа. Прошлый контекст сбросил — пиши новый запрос.";
+  "Привет. Я Полосатый Кот, присматриваю за домом. Пиши как есть: включить, проверить, настроить.\n\n/new начнёт разговор заново, /status покажет, как я работаю.";
+const NEW_SESSION_REPLY = "Забыл, о чём говорили. Давай сначала.";
 const PAIR_CONFIRMATION =
-  "Готово, доступ привязан. Теперь можешь запускать бота в обычном режиме и писать сюда по делам дома.";
+  "Запомнил тебя. Теперь запусти бота как обычно и пиши сюда.";
 const MAX_PROGRESS_STATUS_CHARS = 400;
 const PERMANENT_PROGRESS_EDIT_ERROR_RE =
   /message to edit not found|message can't be edited|message_id_invalid/i;
@@ -400,14 +399,14 @@ export class TelegramBotRunner {
       if (!chosenPhoto) {
         await this.#safeSendMessage(
           chatId,
-          "Фото больше 5 МБ — пришли, пожалуйста, картинку поменьше.",
+          "Фото больше 5 МБ не открою, пришли поменьше.",
         );
         return;
       }
     } else if (text.length === 0) {
       await this.#safeSendMessage(
         chatId,
-        "Пока понимаю только текст и фото — напиши текстом или пришли картинку.",
+        "Понимаю только текст и фото. Напиши словами.",
       );
       return;
     }
@@ -447,8 +446,7 @@ export class TelegramBotRunner {
       if (this.#stopped) return;
       await this.#safeSendMessage(
         chatId,
-        reply ||
-          "Готово, но ответ пришёл пустым — уточни, если нужно подробнее.",
+        reply || "Ответ получился пустым. Спроси, что вышло, я проверю.",
       );
     } catch (error) {
       stopTyping();
@@ -711,12 +709,12 @@ export class TelegramBotRunner {
 
   #formatUserError(error) {
     if (error instanceof CodexTurnTimeoutError) {
-      return "Запрос занял слишком много времени, я его остановил. Если это было действие по дому, оно могло успеть выполниться — проверь состояние или спроси снова.";
+      return "Долго возился и бросил. Если просил что-то сделать, оно могло и сработать. Спроси, я проверю.";
     }
     if (error instanceof TelegramApiError && error.code === "photo_too_large") {
-      return "Фото больше 5 МБ — пришли, пожалуйста, картинку поменьше.";
+      return "Фото больше 5 МБ не открою, пришли поменьше.";
     }
-    return "Не получилось обработать запрос — попробуй ещё раз чуть позже.";
+    return "Что-то у меня сломалось, не ответил. Попробуй ещё раз чуть позже.";
   }
 
   async #safeSendMessage(chatId, text) {
