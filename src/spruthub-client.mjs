@@ -2098,6 +2098,11 @@ export class SprutHubClient {
     return dashboards;
   }
 
+  // Every dashboard with its columns and widgets, as getDashboard answers one.
+  async getDashboards() {
+    return (await this.listDashboards()).map(normalizeNativeDashboard);
+  }
+
   async getDashboard(
     id,
     { serial = this.serial, deadline = Date.now() + this.timeoutMs } = {},

@@ -11,6 +11,7 @@ import {
   restoreIntentTime,
   summaryValue,
 } from "./change-restore.mjs";
+import { applicationTime, changeAppliedAt } from "./change-write.mjs";
 import {
   dashboardAffectedRefs,
   dashboardRestoreSupported,
@@ -55,23 +56,6 @@ const APPLIED_HISTORY_STATUSES = new Set([
   "applying",
   "restoring",
 ]);
-
-// When a change was first applied: its first apply intent, else (a draft)
-// when it was recorded.
-export function applicationTime(change) {
-  return changeAppliedAt(change) ?? change.created_at;
-}
-
-export function compareApplication(left, right) {
-  return (
-    applicationTime(left).localeCompare(applicationTime(right)) ||
-    (left.group_id !== undefined && left.group_id === right.group_id
-      ? left.group_index - right.group_index
-      : 0) ||
-    left.created_at.localeCompare(right.created_at) ||
-    left.id.localeCompare(right.id)
-  );
-}
 
 // Whether a stored history record can currently be passed to
 // restore_native_change, matching publicNativeChange's per-kind ownership,
@@ -384,10 +368,6 @@ export function changeSummary(change) {
       arguments: { change_ref: reference },
     },
   };
-}
-
-export function changeAppliedAt(change) {
-  return change.history?.find(({ status }) => status === "applying")?.at;
 }
 
 export function compareChangeSummaries(left, right) {

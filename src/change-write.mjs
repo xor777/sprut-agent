@@ -325,28 +325,34 @@ function isPendingIntent(change, direction, sentStatus) {
   );
 }
 
-// When a change took effect: a write sent again took effect the last time.
-function changeApplicationTime(change) {
-  return (
-    change.history?.findLast(({ status }) => status === "applying")?.at ??
-    change.created_at
-  );
+// When a change took effect: a write is sent again only when the one before it
+// had no effect, so the last one counts.
+export function changeAppliedAt(change) {
+  return change.history?.findLast(({ status }) => status === "applying")?.at;
 }
 
-function compareAppliedOrder(left, right) {
+// The same, else (a draft) when it was recorded.
+export function applicationTime(change) {
+  return changeAppliedAt(change) ?? change.created_at;
+}
+
+export function compareApplication(left, right) {
   return (
-    changeApplicationTime(left).localeCompare(changeApplicationTime(right)) ||
+    applicationTime(left).localeCompare(applicationTime(right)) ||
+    (left.group_id !== undefined && left.group_id === right.group_id
+      ? left.group_index - right.group_index
+      : 0) ||
     left.created_at.localeCompare(right.created_at) ||
     left.id.localeCompare(right.id)
   );
 }
 
 export function isAppliedAfter(other, base) {
-  return compareAppliedOrder(other, base) > 0;
+  return compareApplication(other, base) > 0;
 }
 
 export function latestApplied(changes) {
-  return changes.toSorted(compareAppliedOrder).at(-1) ?? null;
+  return changes.toSorted(compareApplication).at(-1) ?? null;
 }
 
 export function forbidUnexpectedFields(input, fields, operation, hints = {}) {

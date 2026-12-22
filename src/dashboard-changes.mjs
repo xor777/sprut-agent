@@ -273,7 +273,7 @@ export function dashboardContract(operation) {
         confirmation:
           "if widget_count > 0, prepare returns tell_owner with no next call until owner confirms.",
         restore:
-          "recreates dashboard, columns and widgets under a new dashboard ID, skipping widgets whose devices or shortcut dashboards no longer exist (reported in skipped_widgets).",
+          "recreates dashboard, columns and widgets under a new dashboard ID, skipping widgets whose devices or shortcut dashboards no longer exist (reported in skipped_widgets), and puts it back into the shortcuts of other dashboards that the hub took it out of, except those changed since (reported in skipped_shortcuts).",
         restore_supported: true,
       };
     case DASHBOARD_COLUMN_CREATE:
@@ -1785,6 +1785,8 @@ async function prepareDashboardWidgetMove(ctx, input) {
 
 export async function applyDashboardChange(ctx, change) {
   if (change.status === "restored") return ctx.publicStored(change);
+  const unfinished = await followStored(ctx, change);
+  if (unfinished) return lookWhileUndoing(ctx, change, unfinished);
   switch (change.kind) {
     case DASHBOARD_CREATE:
       return applyDashboardCreate(ctx, change);
@@ -2149,12 +2151,37 @@ async function applyDashboardDelete(ctx, change) {
   }
   // What undo puts back: the places as they are right before the delete.
   change.baseline_snapshot = snapshot;
+  change.removed_shortcuts = await shortcutsTo(ctx, change.dashboard_id);
   return writeChange(ctx, change, "apply", {
     send: () => ctx.client.deleteDashboard(change.dashboard_id),
     settle: (lostReply) =>
       reconcileDashboardDeleteApply(ctx, change, lostReply !== null),
   });
 }
+
+// The shortcuts of the other dashboards that lead to this one: the hub takes it
+// out of them when it is deleted and leaves the rest of the list.
+async function shortcutsTo(ctx, dashboardId) {
+  const dashboards = await ctx.client.getDashboards();
+  return dashboards
+    .filter(({ id }) => id !== dashboardId)
+    .flatMap((dashboard) =>
+      widgetsOf(dashboardSnapshot(dashboard))
+        .filter(
+          (widget) =>
+            widget.type === "shortcut" &&
+            shortcutIds(widget).includes(dashboardId),
+        )
+        .map((widget) => ({ ...widget, dashboard_name: dashboard.name })),
+    );
+}
+
+const shortcutIds = ({ payload }) => (payload?.items ?? []).map(({ id }) => id);
+
+const withShortcutIds = (widget, ids) => ({
+  ...widget,
+  payload: { ...widget.payload, items: ids.map((id) => ({ id })) },
+});
 
 function columnCandidate(ctx, dashboardId, { id, name }) {
   return {
@@ -2534,7 +2561,8 @@ async function applyDashboardWidgetMove(ctx, change) {
 // records back to applied.
 
 export async function getDashboardChange(ctx, change) {
-  Object.assign(change, followRecreated(change, await ctx.store.list()));
+  const unfinished = await followStored(ctx, change);
+  if (unfinished) return lookWhileUndoing(ctx, change, unfinished);
   switch (change.kind) {
     case DASHBOARD_CREATE:
       return getDashboardCreate(ctx, change);
@@ -3245,7 +3273,7 @@ async function reconcileDashboardWidgetUpdate(
       last_verification: freshVerification("widget_missing"),
     });
   }
-  const liveSnap = followedWidget(change, live);
+  const liveSnap = widgetSnapshot(live);
   const expected =
     direction === "apply" ? change.requested_widget : change.baseline_snapshot;
   const previous =
@@ -3338,7 +3366,7 @@ async function getDashboardWidgetUpdate(ctx, change) {
       last_verification: freshVerification("widget_missing"),
     });
   }
-  const liveSnap = followedWidget(change, live);
+  const liveSnap = widgetSnapshot(live);
   return publicDashboardChange(change, {
     verification: freshVerification(
       change.applied_snapshot &&
@@ -3571,33 +3599,38 @@ const DELETION_KINDS = new Set([
   DASHBOARD_WIDGET_DELETE,
 ]);
 
-// An undone deletion puts its dashboard, column or widgets back under new ids.
+// Where the parts of a deleted dashboard, column or widget are once it is back.
 // The undo of an earlier change follows them there. Deletions are taken in the
 // order they were undone: each knows the ids that held when it was, and keeps
 // them, as the others are followed by them. A shortcut leads to a dashboard
-// from any other one, so what it leads to is followed in every change.
-function followRecreated(change, stored) {
+// from any other one, so what it leads to is followed in every change, and the
+// shortcuts a deletion took a dashboard out of are followed to where they are.
+function followRecreated(change, { deletions, dashboards }) {
   if (change.native_write_sent !== true) return change;
-  const deletions = undoneDeletions(stored).filter(
-    ({ home_ref: homeRef }) => homeRef === change.home_ref,
-  );
-  let followed = change;
-  for (const deletion of isUndoneDeletion(change) ? [] : deletions) {
+  const followed = isUndoneDeletion(change)
+    ? { ...change }
+    : withFollowedIds(change, change, deletions);
+  if (change.removed_shortcuts) {
+    followed.removed_shortcuts = change.removed_shortcuts.map((shortcut) =>
+      withFollowedIds(shortcut, change, deletions, "widget"),
+    );
+  }
+  return withShortcutsTo(followed, dashboards);
+}
+
+// A change, or a part of it, with the ids that what it names has now.
+function withFollowedIds(part, change, deletions, listed) {
+  let followed = part;
+  for (const deletion of deletions) {
     if (
       deletion.dashboard_id ===
         (followed.dashboard_id ?? followed.created_dashboard_id) &&
       isAppliedAfter(deletion, change)
     ) {
-      followed = withNewIds(followed, recreatedIds(deletion));
+      followed = withNewIds(followed, recreatedIds(deletion), listed);
     }
   }
-  const dashboards = recreatedDashboards(deletions);
-  return Object.keys(dashboards).length === 0
-    ? followed
-    : {
-        ...withShortcutsTo(followed, dashboards),
-        followed_dashboards: dashboards,
-      };
+  return followed;
 }
 
 // The id each deleted dashboard has now, however often it was recreated.
@@ -3614,16 +3647,16 @@ function recreatedDashboards(deletions) {
 }
 
 function withShortcutsTo(value, dashboards) {
+  if (Object.keys(dashboards).length === 0) return value;
   if (Array.isArray(value)) {
     return value.map((entry) => withShortcutsTo(entry, dashboards));
   }
   if (!isRecord(value)) return value;
   if (value.type === "shortcut") {
-    const items = (value.payload?.items ?? []).map((item) => ({
-      ...item,
-      id: dashboards[item.id] ?? item.id,
-    }));
-    return { ...value, payload: { ...value.payload, items } };
+    return withShortcutIds(
+      value,
+      shortcutIds(value).map((id) => dashboards[id] ?? id),
+    );
   }
   return Object.fromEntries(
     Object.entries(value).map(([field, held]) => [
@@ -3633,108 +3666,175 @@ function withShortcutsTo(value, dashboards) {
   );
 }
 
-// A live widget as the change it is compared with was followed: a shortcut
-// the owner did not touch may still name the deleted dashboard by its old id.
-function followedWidget(change, live) {
-  return withShortcutsTo(
-    widgetSnapshot(live),
-    change.followed_dashboards ?? {},
-  );
+// ---- Shortcuts to a deleted dashboard ----------------------------------------
+
+const HUB_REFUSED = "hub_refused";
+
+// Puts the dashboard back into the shortcuts its deletion took it out of, one
+// by one and only where the hub left the list; answers only when stopped. The
+// same edit however often it arrives, so a lost one is read and sent again.
+async function returnShortcuts(ctx, change) {
+  for (const shortcut of change.removed_shortcuts ?? []) {
+    if (shortcut.settled_at !== undefined) continue;
+    const stopped = await returnShortcut(ctx, change, shortcut);
+    if (stopped) return stopped;
+  }
+  return undefined;
+}
+
+async function returnShortcut(ctx, change, shortcut) {
+  const settle = async (reason) => {
+    if (reason) shortcut.reason = reason;
+    shortcut.settled_at = new Date().toISOString();
+    await ctx.store.save(change);
+  };
+  const { dashboard_id: dashboardId, id, payload } = shortcut;
+  const whole = shortcutIds(shortcut);
+  const left = whole.filter((to) => to !== change.recreated_dashboard_id);
+  const read = async () => {
+    const live = await ctx.client.getDashboardWidget(dashboardId, id);
+    if (live === null) return { reason: "widget_missing" };
+    const leadsTo = (ids) =>
+      live.type === "shortcut" && isDeepStrictEqual(shortcutIds(live), ids);
+    if (leadsTo(whole)) return {};
+    return leadsTo(left) ? { live } : { reason: "changed_since" };
+  };
+
+  const { live, reason } = await read();
+  if (!live) return settle(reason);
+  let lostReply = null;
+  try {
+    await ctx.client.updateDashboardWidget(dashboardId, id, {
+      kindKey: "shortcut",
+      payload,
+    });
+  } catch (error) {
+    if (!isUncertainWriteError(error)) return settle(HUB_REFUSED);
+    lostReply = error;
+  }
+  let after;
+  try {
+    after = await read();
+  } catch (error) {
+    return ctx.finishNative(change, "uncertain", undefined, {
+      ...RECREATED_PARTS.incomplete,
+      conflict_reason: RECREATED_PARTS.unknownReason,
+      last_verification: failedVerification(lostReply ?? error),
+    });
+  }
+  if (!after.live) return settle(after.reason);
+  if (lostReply === null) return settle(HUB_REFUSED);
+  return finishWithoutEffect(ctx, change, "shortcut_not_back_yet", {
+    ...RECREATED_PARTS.incomplete,
+    conflict_reason: RECREATED_PARTS.unknownReason,
+  });
 }
 
 function isUndoneDeletion({ kind, write_intent: intent }) {
   return DELETION_KINDS.has(kind) && intent?.direction === "restore";
 }
 
-// The changes to undo, with a deleted dashboard moved before what comes back
-// with a shortcut to it, as a shortcut cannot be created to nothing. Of two
-// that lead to each other the first one comes back without its shortcut.
-export function shortcutTargetsFirst(changes) {
-  const deletions = new Map(
-    changes
-      .filter(({ kind }) => kind === DASHBOARD_DELETE)
-      .map((change) => [change.dashboard_id, change]),
+const isInEffect = ({ native_write_sent: sent, status }) =>
+  sent === true && !["not_applied", "not_owned", "restored"].includes(status);
+
+// The undo of a later deletion that has not put everything back yet, on a
+// dashboard of this change or with a shortcut there. It builds on what this
+// change did, so this one waits.
+function unfinishedUndoAfter(change, { deletions, dashboards: now }) {
+  if (!isInEffect(change)) return undefined;
+  const dashboardsOf = ({ removed_shortcuts: shortcuts = [], ...own }) =>
+    [own.dashboard_id ?? own.created_dashboard_id]
+      .concat(shortcuts.map(({ dashboard_id: id }) => id))
+      .map((id) => now[id] ?? id);
+  const touched = new Set(dashboardsOf(change));
+  return deletions.find(
+    (deletion) =>
+      isAppliedAfter(deletion, change) &&
+      (isPendingRestoreIntent(deletion) ||
+        [RECREATED_PARTS.refusedReason, PART_TWICE].includes(
+          deletion.conflict_reason,
+        )) &&
+      dashboardsOf(deletion).some((id) => touched.has(id)),
   );
-  const visited = new Set();
-  const ordered = [];
-  const visit = (change) => {
-    if (visited.has(change)) return;
-    visited.add(change);
-    for (const id of shortcutsBefore(change)) {
-      if (deletions.has(id)) visit(deletions.get(id));
-    }
-    ordered.push(change);
+}
+
+// The deletion that took its dashboard out of the shortcut this change made or
+// edited: a later edit of that shortcut, so it is undone first.
+async function findShortcutRemoval(ctx, change) {
+  const widgetId =
+    change.kind === DASHBOARD_WIDGET_CREATE
+      ? change.created_widget_id
+      : change.widget_id;
+  const later = (await listFollowed(ctx, change)).filter(
+    (other) =>
+      other.kind === DASHBOARD_DELETE &&
+      isInEffect(other) &&
+      isAppliedAfter(other, change) &&
+      other.removed_shortcuts?.some(
+        ({ dashboard_id: dashboardId, id }) =>
+          dashboardId === change.dashboard_id && id === widgetId,
+      ),
+  );
+  return latestApplied(later);
+}
+
+// Brings a stored change to the ids its objects have now, and answers with the
+// unfinished undo it has to wait for, if there is one.
+async function followStored(ctx, change) {
+  const undone = undoneDeletions(await ctx.store.list(), change);
+  Object.assign(change, followRecreated(change, undone));
+  return unfinishedUndoAfter(change, undone);
+}
+
+const finishUndoNext = ({ id }) => ({
+  tool: "restore_native_change",
+  arguments: { change_ref: `spruthub-change://native/${id}` },
+});
+
+// What this change made is not on the hub, or only partly, until that undo is
+// finished: comparing them now would settle it wrongly.
+function lookWhileUndoing(ctx, change, unfinished) {
+  return {
+    ...ctx.publicStored(change),
+    message:
+      "As stored, not compared with the hub: the undo of a later deletion is not finished, so what this change did may not be back yet. Finish it first, as next leads to.",
+    next: finishUndoNext(unfinished),
   };
-  changes.forEach(visit);
-  return ordered;
 }
 
-// The dashboards that shortcuts led to in what the undo of a change puts back.
-function shortcutsBefore({ kind, baseline_snapshot: before }) {
-  if (!isDashboardChangeKind(kind) || !before) return [];
-  const widgets = before.columns
-    ? widgetsOf(before)
-    : (before.widgets ?? [before]);
-  return widgets
-    .filter(({ type }) => type === "shortcut")
-    .flatMap(({ payload }) => (payload?.items ?? []).map(({ id }) => id));
-}
-
-// The undo of a later deletion on the dashboard of this change that has not put
-// everything back yet. It builds on what this change did, so this one waits.
-function unfinishedUndoAfter(change, stored) {
-  let dashboardId = change.dashboard_id ?? change.created_dashboard_id;
-  for (const deletion of undoneDeletions(stored)) {
-    if (
-      deletion.home_ref !== change.home_ref ||
-      deletion.dashboard_id !== dashboardId ||
-      !isAppliedAfter(deletion, change)
-    ) {
-      continue;
-    }
-    if (
-      isPendingRestoreIntent(deletion) ||
-      [RECREATED_PARTS.refusedReason, PART_TWICE].includes(
-        deletion.conflict_reason,
-      )
-    ) {
-      return deletion;
-    }
-    dashboardId = deletion.recreated_dashboard_id ?? dashboardId;
-  }
-  return undefined;
-}
-
-function waitForUndo(ctx, change, { id }) {
+function waitForUndo(ctx, change, unfinished) {
   return {
     ...ctx.publicStored(change),
     restore_outcome: {
       status: "skipped",
       reason: "waits_for_undo",
       message:
-        "Nothing was sent: the undo of a later deletion on this dashboard is not finished and still needs what this change did. Finish it first, as next leads to, then restore this change again.",
+        "Nothing was sent: the undo of a later deletion is not finished and still needs what this change did. Finish it first, as next leads to, then restore this change again.",
     },
-    next: {
-      tool: "restore_native_change",
-      arguments: { change_ref: `spruthub-change://native/${id}` },
-    },
+    next: finishUndoNext(unfinished),
   };
 }
 
-function undoneDeletions(stored) {
-  return stored
-    .filter(isUndoneDeletion)
+// The undone deletions of the home, and the ids its dashboards have since.
+function undoneDeletions(stored, { home_ref: homeRef }) {
+  const deletions = stored
+    .filter((change) => change.home_ref === homeRef && isUndoneDeletion(change))
     .toSorted((left, right) =>
       left.write_intent.at.localeCompare(right.write_intent.at),
     );
+  return { deletions, dashboards: recreatedDashboards(deletions) };
 }
 
-async function listFollowed(ctx) {
+// The dashboard changes of the home of this one, under the ids they have now.
+async function listFollowed(ctx, change) {
   const stored = await ctx.store.list();
-  const undone = undoneDeletions(stored);
+  const undone = undoneDeletions(stored, change);
   return stored
-    .filter(({ kind }) => isDashboardChangeKind(kind))
-    .map((change) => followRecreated(change, undone));
+    .filter(
+      ({ kind, home_ref: homeRef }) =>
+        homeRef === change.home_ref && isDashboardChangeKind(kind),
+    )
+    .map((other) => followRecreated(other, undone));
 }
 
 // The new ids of what the undo of a deletion has put back so far, by old id.
@@ -3811,13 +3911,12 @@ function withNewRef(ref, ids) {
 }
 
 async function findLaterAppliedChange(ctx, change, kinds) {
-  const stored = await listFollowed(ctx);
+  const stored = await listFollowed(ctx, change);
   const kindSet = new Set(kinds);
   return latestApplied(
     stored.filter(
       (other) =>
         other.id !== change.id &&
-        other.home_ref === change.home_ref &&
         other.target_ref === change.target_ref &&
         kindSet.has(other.kind) &&
         other.status === "applied" &&
@@ -3827,7 +3926,7 @@ async function findLaterAppliedChange(ctx, change, kinds) {
 }
 
 async function findLaterAppliedDashboardLayoutChange(ctx, change) {
-  const stored = await listFollowed(ctx);
+  const stored = await listFollowed(ctx, change);
   const affectedColumnIds = new Set(
     (change.baseline_columns ?? []).map(({ column_id }) => column_id),
   );
@@ -3840,7 +3939,6 @@ async function findLaterAppliedDashboardLayoutChange(ctx, change) {
     stored.filter((other) => {
       if (
         other.id === change.id ||
-        other.home_ref !== change.home_ref ||
         other.dashboard_id !== change.dashboard_id ||
         other.status !== "applied" ||
         !isAppliedAfter(other, change)
@@ -3877,9 +3975,7 @@ async function findLaterAppliedDashboardLayoutChange(ctx, change) {
 
 export async function restoreDashboardChange(ctx, change) {
   if (change.status === "restored") return ctx.publicStored(change);
-  const stored = await ctx.store.list();
-  const unfinished = unfinishedUndoAfter(change, stored);
-  Object.assign(change, followRecreated(change, stored));
+  const unfinished = await followStored(ctx, change);
   // Single shared pre-write gate across all 10 dashboard operations:
   // prepared, hub-refused not_applied, or pre-write conflict (native_write_sent=false)
   // must NEVER write to the hub or recreate/overwrite owner state.
@@ -3895,6 +3991,20 @@ export async function restoreDashboardChange(ctx, change) {
     });
   }
   if (unfinished) return waitForUndo(ctx, change, unfinished);
+  if (
+    [DASHBOARD_WIDGET_CREATE, DASHBOARD_WIDGET_UPDATE].includes(change.kind)
+  ) {
+    const removal = await findShortcutRemoval(ctx, change);
+    // Not saved: this change is as it was, and is undone after that one.
+    if (removal) {
+      return {
+        ...ctx.publicStored(change),
+        status: "conflict",
+        conflict_reason: "later_owned_change",
+        restore_first_change_ref: `spruthub-change://native/${removal.id}`,
+      };
+    }
+  }
   // Unconfirmed apply gate: reconcile apply first before any restore write.
   const ownedPartialDashboard =
     change.kind === DASHBOARD_CREATE &&
@@ -4337,6 +4447,8 @@ async function runDashboardDeleteRecreation(ctx, change) {
       (await recreateWidgets(ctx, change, targets, columnOf(columnStep)));
     if (stopped) return stopped;
   }
+  const stopped = await returnShortcuts(ctx, change);
+  if (stopped) return stopped;
   return finishRecreation(ctx, change, parts, {
     observe,
     missing: "recreated_dashboard_missing",
@@ -4380,26 +4492,33 @@ async function restoreDashboardDelete(ctx, change) {
   }
   const beforeList = await ctx.client.listDashboards();
   change.restore_baseline_dashboard_ids = beforeList.map(({ id }) => id);
-  const snapshot = change.baseline_snapshot;
+  const { name, order } = change.baseline_snapshot;
   return writeChange(ctx, change, "restore", {
-    send: () =>
-      ctx.client.createDashboard({
-        name: snapshot.name,
-        order: snapshot.order,
-      }),
+    send: () => ctx.client.createDashboard({ name, order }),
     settle: async (lostReply, created) => {
       if (lostReply !== null) {
         return recordUnknownDashboardCreate(
           ctx,
           change,
           change.restore_baseline_dashboard_ids,
-          snapshot.name,
+          name,
         );
       }
       change.recreated_dashboard_id = created.id;
       change.recreated_dashboard_ref = dashboardRef(ctx.hubSerial, created.id);
       change.recreation_complete = false;
-      change.recreation_plan = buildDashboardRecreationPlan(snapshot);
+      // Its shortcuts to itself, and those of the others, lead to the new id.
+      const { baseline_snapshot, removed_shortcuts } = change;
+      Object.assign(
+        change,
+        withShortcutsTo(
+          { baseline_snapshot, removed_shortcuts },
+          { [change.dashboard_id]: created.id },
+        ),
+      );
+      change.recreation_plan = buildDashboardRecreationPlan(
+        change.baseline_snapshot,
+      );
       change.recreated_columns = [];
       change.recreated_widgets = [];
       change.skipped_widgets = [];
@@ -4687,7 +4806,7 @@ async function restoreDashboardWidgetCreate(ctx, change) {
       last_verification: freshVerification("created_widget_missing"),
     });
   }
-  const liveSnap = followedWidget(change, live);
+  const liveSnap = widgetSnapshot(live);
   if (
     liveSnap.column_id !== change.column_id ||
     !sameWidgetContent(liveSnap, change.applied_snapshot)
@@ -4743,7 +4862,7 @@ async function restoreDashboardWidgetUpdate(ctx, change) {
       last_verification: freshVerification("widget_missing"),
     });
   }
-  const liveSnap = followedWidget(change, live);
+  const liveSnap = widgetSnapshot(live);
   const pendingRestore = isPendingRestoreIntent(change);
   if (
     sameWidgetContent(liveSnap, change.baseline_snapshot) ||
@@ -5023,6 +5142,37 @@ function widgetDiffView(homeRef, widget) {
   return base;
 }
 
+// What an undone deletion could not put back, for the owner to hear of.
+function notBack(change) {
+  const shortcuts = skippedShortcuts(change);
+  const parts = [
+    change.skipped_widgets?.length > 0 &&
+      "Not everything came back: what the widgets in skipped_widgets show or lead to was not on the hub. Tell the owner; once it is there, add them with dashboard_widget_create.",
+    shortcuts.length > 0 &&
+      "The dashboard is back, but the shortcuts to it in skipped_shortcuts, on other dashboards, are not: each was changed (changed_since) or removed (widget_missing) after the deletion, or the hub refused it (hub_refused). Nothing of the owner's was written over. Tell the owner which; if they want it, lead one that is there to the dashboard with dashboard_widget_update, and make a removed one anew with dashboard_widget_create.",
+    change.kind === DASHBOARD_DELETE &&
+      change.removed_shortcuts === undefined &&
+      "Shortcuts to this dashboard on other dashboards, if there were any, are not back: this deletion was saved before they were remembered. Tell the owner.",
+  ].filter(Boolean);
+  return {
+    ...(shortcuts.length > 0 ? { skipped_shortcuts: shortcuts } : {}),
+    ...(change.status === "restored" && parts.length > 0
+      ? { message: parts.join(" ") }
+      : {}),
+  };
+}
+
+function skippedShortcuts(change) {
+  return (change.removed_shortcuts ?? [])
+    .filter(({ reason }) => reason !== undefined)
+    .map((shortcut) => ({
+      dashboard_name: redactSensitiveText(shortcut.dashboard_name ?? ""),
+      widget_name: redactSensitiveText(shortcut.name),
+      widget_ref: `${change.home_ref}/dashboard/${shortcut.dashboard_id}/widget/${shortcut.id}`,
+      reason: shortcut.reason,
+    }));
+}
+
 // The dashboard or column of this change is there and still misses parts.
 function isPartlyFilled(change) {
   return (
@@ -5067,12 +5217,7 @@ export function publicDashboardChange(change, options = {}) {
       : unsettledWriteNext(change, verification, {
           goesOn: isPartlyFilled(change),
         })),
-    ...(change.status === "restored" && change.skipped_widgets?.length > 0
-      ? {
-          message:
-            "Not everything came back: what the widgets in skipped_widgets show or lead to was not on the hub. Tell the owner; once it is there, add them with dashboard_widget_create.",
-        }
-      : {}),
+    ...notBack(change),
     ...(change.recovered_after_uncertain_write
       ? { recovered_after_uncertain_write: true }
       : {}),
@@ -5187,6 +5332,7 @@ export function publicDashboardChange(change, options = {}) {
           change.recreation_complete !== true),
       limitations: [
         "Deleting a dashboard cascades all columns and widgets; undo recreates them under a new dashboard ID and skips widgets whose referenced devices or shortcut dashboards no longer exist.",
+        "The hub also takes the dashboard out of the shortcut widgets of other dashboards; undo puts it back only into those not changed since and names the rest in skipped_shortcuts.",
       ],
     };
   }

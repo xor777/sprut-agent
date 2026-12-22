@@ -49,7 +49,6 @@ import {
 } from "./change-contracts.mjs";
 import {
   changeSummary,
-  compareApplication,
   compareChangeSummaries,
   encodeHistoryCursor,
   historyFiltersEcho,
@@ -106,7 +105,7 @@ import {
   restoreIntentTime,
   restoreItem,
 } from "./change-restore.mjs";
-import { isPendingApplyIntent } from "./change-write.mjs";
+import { compareApplication, isPendingApplyIntent } from "./change-write.mjs";
 import {
   applyDashboardChange,
   dashboardContract,
@@ -115,7 +114,6 @@ import {
   isDashboardChangeKind,
   prepareDashboardChange,
   restoreDashboardChange,
-  shortcutTargetsFirst,
 } from "./dashboard-changes.mjs";
 import {
   characteristicRefOf,
@@ -3735,10 +3733,8 @@ export class AutomationService {
   async restoreChanges(references) {
     const parsed = references.map(parseRestoreRef);
     return this.#exclusiveWrite(async () => {
-      const ordered = shortcutTargetsFirst(
-        (await this.#restoreEntries(parsed)).sort((left, right) =>
-          compareApplication(right, left),
-        ),
+      const ordered = (await this.#restoreEntries(parsed)).sort((left, right) =>
+        compareApplication(right, left),
       );
       const results = [];
       for (const change of ordered) {

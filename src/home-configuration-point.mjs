@@ -2,12 +2,11 @@ import { isDeepStrictEqual } from "node:util";
 import { AutomationStore } from "./automation-store.mjs";
 import { canonicalBlock, withHiddenHttpUrls } from "./block-model.mjs";
 import {
-  applicationTime,
-  changeAppliedAt,
   isAppliedHistoryChange,
   nativeAffectedRefs,
 } from "./change-history.mjs";
 import { restoreIntentTime } from "./change-restore.mjs";
+import { applicationTime, changeAppliedAt } from "./change-write.mjs";
 import { mapWithConcurrency } from "./device-commands.mjs";
 import {
   changeOperation,
