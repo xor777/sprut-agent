@@ -1974,12 +1974,9 @@ const HANDLERS = {
     state.rooms.find((room) => room.id === id) ??
     missingRead(state, "Комната уже не существует"),
   "room.create": (state, { name }) => {
-    if (typeof name !== "string" || name.trim().length === 0) {
-      throw invalidParams("Room name is required");
-    }
     const room = {
       id: nextId(state.rooms.map(({ id }) => id)),
-      name: storedRoomName(name),
+      name: storedName(name, "Room name is required"),
       order: state.rooms.length + 1,
       visible: true,
     };
@@ -1998,10 +1995,10 @@ const HANDLERS = {
   "room.update": (state, input) => {
     const room = requireRoom(state, input.id);
     if (Object.hasOwn(input, "name")) {
-      if (typeof input.name !== "string" || input.name.trim().length === 0) {
-        throw invalidParams("Room name must be a non-empty string");
-      }
-      room.name = storedRoomName(input.name);
+      room.name = storedName(
+        input.name,
+        "Room name must be a non-empty string",
+      );
     }
     if (Object.hasOwn(input, "visible")) {
       if (typeof input.visible !== "boolean") {
@@ -2037,9 +2034,7 @@ const HANDLERS = {
     if (!Array.isArray(services) || services.length === 0) {
       throw invalidParams("Param not found: 'services'");
     }
-    if (typeof name !== "string" || name.trim().length === 0) {
-      throw invalidParams("Param is empty: 'name'");
-    }
+    const stored = storedName(name, "Param is empty: 'name'");
     const catalogs = services.map((serviceInput) => {
       const catalog = SERVICE_TYPES.find(
         ({ type }) => type === serviceInput?.type,
@@ -2052,12 +2047,8 @@ const HANDLERS = {
       if (catalog.system) {
         throw invalidParams(`Invalid param: '${catalog.type}'`);
       }
-      if (
-        Object.hasOwn(serviceInput, "name") &&
-        (typeof serviceInput.name !== "string" ||
-          serviceInput.name.trim().length === 0)
-      ) {
-        throw invalidParams("Param is empty: 'name'");
+      if (Object.hasOwn(serviceInput, "name")) {
+        storedName(serviceInput.name, "Param is empty: 'name'");
       }
       return catalog;
     });
@@ -2068,11 +2059,10 @@ const HANDLERS = {
       state.accessories.map((accessory) => accessory.id),
       100,
     );
-    const stored = cutName(name);
     let sId = VIRTUAL_SERVICE_ID;
     const created = services.map((serviceInput, index) => {
       const catalog = catalogs[index];
-      const serviceName = cutName(serviceInput.name ?? name);
+      const serviceName = storedName(serviceInput.name ?? name);
       const optional = catalog.optional
         .map(({ type }) => type)
         .filter((type) => type !== "Name");
@@ -2159,16 +2149,16 @@ const HANDLERS = {
     const changed = { id: accessory.id };
     let nameCharacteristic;
     if (Object.hasOwn(input, "name")) {
-      if (typeof input.name !== "string" || input.name.length === 0) {
-        throw invalidParams("Accessory name must be a non-empty string");
-      }
-      accessory.name = input.name;
-      changed.name = input.name;
+      accessory.name = storedName(
+        input.name,
+        "Accessory name must be a non-empty string",
+      );
+      changed.name = accessory.name;
       nameCharacteristic = accessory.services
         .find(({ type }) => type === "AccessoryInformation")
         ?.characteristics.find(({ control }) => control.type === "Name");
       if (nameCharacteristic) {
-        nameCharacteristic.control.value = { stringValue: input.name };
+        nameCharacteristic.control.value = { stringValue: accessory.name };
       }
     }
     if (Object.hasOwn(input, "roomId")) {
@@ -2196,16 +2186,16 @@ const HANDLERS = {
     const changed = { aId: service.aId, sId: service.sId };
     let nameCharacteristic;
     if (Object.hasOwn(input, "name")) {
-      if (typeof input.name !== "string" || input.name.trim().length === 0) {
-        throw invalidParams("Service name must be a non-empty string");
-      }
-      service.name = input.name;
-      changed.name = input.name;
+      service.name = storedName(
+        input.name,
+        "Service name must be a non-empty string",
+      );
+      changed.name = service.name;
       nameCharacteristic = service.characteristics.find(
         ({ control }) => control.type === "Name",
       );
       if (nameCharacteristic) {
-        nameCharacteristic.control.value = { stringValue: input.name };
+        nameCharacteristic.control.value = { stringValue: service.name };
       }
     }
     if (Object.hasOwn(input, "visible")) {
@@ -2400,8 +2390,8 @@ const HANDLERS = {
   // target's OUT link, which stays as an empty entry under the same index.
   // A linkId the characteristic no longer has is acknowledged and changes
   // nothing (2026-10-14-light-group-relink, 6 and 10;
-  // 2026-10-13-wave4-contracts 2.9). hasLinks is not derived from links
-  // here, unlike on the hub (wave4 2.5, 2.7): it changes only as written.
+  // 2026-10-13-wave4-contracts 2.9). hasLinks stays as it was here,
+  // unlike on the hub (wave4 2.5, 2.7): only a new link or a write sets it.
   "link.remove": (state, input) => {
     requireCharacteristic(state, input);
     const key = characteristicKey(input);
@@ -5459,29 +5449,24 @@ function expandIncludes(expand, part) {
   );
 }
 
-// The owner's hub (3.0.0, 2026-09-24, live-conformance-3) kept the first 32
-// characters of a room name on room.create, Cyrillic and Latin alike
-// (characters, not bytes), and dropped emoji. room.update is assumed to keep
-// a name the same way; which other characters it drops was not seen.
-const ROOM_NAME_LIMIT = 32;
-
-function storedRoomName(name) {
-  return [...name]
-    .filter((character) => character.codePointAt(0) <= 0xffff)
-    .slice(0, ROOM_NAME_LIMIT)
-    .join("");
-}
-
-// accessory.create kept the first 32 characters of an accessory's and a
-// service's name, Latin and Cyrillic alike, and put an accessory sent with
-// a room the home lacks, or with none, in room 6 (owner hub, 3.0.0,
-// 2026-10-23-virtual-devices, 14 and 15). Why room 6 there was not
-// established.
-const ACCESSORY_NAME_LIMIT = 32;
+// The owner's hub (3.0.0) keeps the first 32 characters of a room's, an
+// accessory's and a service's name, Cyrillic and Latin alike (characters,
+// not bytes; 2026-09-24-live-conformance-3, 2026-10-23-virtual-devices 14),
+// and drops punctuation, № and emoji: «Свет (кухня), №1!» is kept as «Свет
+// кухня 1» (2026-12-22-live-outcomes). That it keeps - _ ' ` and joins the
+// spaces left, as in a dashboard's name, is assumed. A name with nothing left
+// was not tried; it is refused here as an empty one.
+// An accessory created with a room the home lacks, or with none, goes to room
+// 6 (2026-10-23-virtual-devices, 15). Why room 6 there was not established.
 const VIRTUAL_FALLBACK_ROOM_ID = 6;
 
-function cutName(name) {
-  return [...name].slice(0, ACCESSORY_NAME_LIMIT).join("");
+function storedName(name, refusal) {
+  const stored =
+    typeof name === "string"
+      ? storedDashboardName(name.replace(/[^\p{L}\p{N}\s\-_'`]/gu, ""))
+      : "";
+  if (stored === "") throw invalidParams(refusal);
+  return stored;
 }
 
 function requireRoom(state, id) {
@@ -6610,6 +6595,9 @@ function addVirtualLink(state, input, { copyValue }) {
     controller: "virtual",
     characteristics: [target],
   };
+  // Both sides then read hasLinks: true (2026-10-14-light-group-relink, 2).
+  source.hasLinks = true;
+  member.hasLinks = true;
   links.push(incoming);
   state.links.set(key, links);
   const outgoingKey = characteristicKey(target);

@@ -222,11 +222,13 @@ test("a replaced lamp: the new one joins on every characteristic, the offline on
   assert.equal(applied.status, "applied", JSON.stringify(applied));
   assert.deepEqual(groupLinks(hub), expectedLinks([41, 42, NEW_LAMP]));
   // The group is the same accessory and nothing else in the home changed:
-  // the links of the group, the joining and the leaving lamp, and the
-  // values the group took from the joining lamp (last-value feedback).
+  // the links of the group, the joining and the leaving lamp, the mark of
+  // links on the joining one, and the values the group took from it
+  // (last-value feedback).
   const unexpected = diffHomeSnapshots(before, hub.snapshot()).filter(
     ({ key }) =>
       !/^link\/(44|45|43)\.13\.\d+$/.test(key) &&
+      !/^characteristic\/45\.13\.\d+\/hasLinks$/.test(key) &&
       !/^characteristic\/44\.13\.\d+\/\w+$/.test(key),
   );
   assert.deepEqual(unexpected, []);

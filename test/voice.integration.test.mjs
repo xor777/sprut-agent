@@ -590,6 +590,41 @@ test("warm white on a group goes to its bulbs and takes them out of colour mode"
   );
 });
 
+test("a group that shows «on» over a bulb that is off is still lit whole, and an offline bulb is told", async (t) => {
+  let hub;
+  const { tool, listedId } = await setup(t, {
+    editHome: (home) => {
+      addSconceGroup(home);
+      const bulb = home.accessories.find(({ id }) => id === 61);
+      bulb.services[0].characteristics[0].value = false;
+    },
+    afterStart: async (started) => {
+      hub = started;
+      await linkSconceGroup(hub);
+    },
+  });
+  const group = await listedId("Группа бра");
+  const isOn = (aId) =>
+    hub.state.accessories
+      .find(({ id }) => id === aId)
+      .services.find(({ sId }) => sId === 13)
+      .characteristics.find(({ cId }) => cId === 14).control.value.boolValue;
+  assert.deepEqual([60, 61, 62].map(isOn), [true, false, true]);
+  const lightUp = () =>
+    tool("control_devices", {
+      commands: [{ device: group, set: { power: true } }],
+      reason: "включи бра",
+    });
+
+  assert.equal((await lightUp()).status, "done");
+  assert.deepEqual([60, 61, 62].map(isOn), [true, true, true]);
+
+  hub.state.accessories.find(({ id }) => id === 62).online = false;
+  const output = await lightUp();
+  assert.equal(output.status, "partly_done", JSON.stringify(output));
+  assert.match(output.results[0].reason, /Лампочка бра 2/);
+});
+
 test("a group reads as what its bulbs show", async (t) => {
   const { tool, listedId } = await setup(t, {
     editHome: addSconceGroup,
