@@ -2428,3 +2428,34 @@ for (const [write, operation] of [
     );
   });
 }
+
+test("Repair of a device off the network is pressed but does not read as done", async (t) => {
+  const { hub, client } = await setup(t);
+  const child = hub.state.extensions
+    .flatMap(({ children }) => children ?? [])
+    .find(({ id }) => ZIGBEE_CHILD_WINDOW.includes(`/${id}/`));
+  child.online = false;
+  const prepared = await callOk(client, "prepare_native_change", {
+    operation: "window_button",
+    target_ref: windowRef(ZIGBEE_CHILD_WINDOW),
+    option_key: "Repair",
+    reason: "Переспарить розетку",
+  });
+  const pressed = await callOk(client, "apply_native_change", {
+    change_ref: prepared.change_ref,
+  });
+  assert.equal(pressed.status, "failed");
+  assert.equal(pressed.native_acknowledged, true);
+  assert.match(pressed.message, /offline/);
+  assert.equal(pressed.next.tool, "get_native_change");
+
+  // Back on the network, the same change is read again, not sent again.
+  child.online = true;
+  const writes = hub.writes().length;
+  const later = await callOk(client, "get_native_change", {
+    change_ref: prepared.change_ref,
+  });
+  assert.equal(later.status, "applied");
+  assert.equal(later.message, undefined);
+  assert.equal(hub.writes().length, writes);
+});

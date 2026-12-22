@@ -1162,9 +1162,9 @@ test("unpaired Xiaomi discovery child vs main-space child with omitted Accessori
   );
 });
 
-test("post-ACK readback failure keeps status=applied, lost reply marks uncertain without resending, hub rejection marks not_applied, and MCP budgets hold", async (t) => {
+test("post-ACK readback failure leaves the outcome unknown until it is read, lost reply marks uncertain without resending, hub rejection marks not_applied, and MCP budgets hold", async (t) => {
   // Part A: Post-ACK readback failure (transport timeout on window.get + hub error on extensionChild.list)
-  // preserves status=applied with readback_error; later get_native_change refreshes cleanly.
+  // does not read as removed; later get_native_change reads what happened.
   let failReadback = false;
   const { hub, client } = await setup(t, {
     timeoutMs: 350,
@@ -1194,7 +1194,8 @@ test("post-ACK readback failure keeps status=applied, lost reply marks uncertain
   const appliedA = await callOk(client, "apply_native_change", {
     change_ref: prepA.change_ref,
   });
-  assert.equal(appliedA.status, "applied");
+  assert.equal(appliedA.status, "uncertain");
+  assert.equal(appliedA.next.tool, "get_native_change");
   assert.equal(appliedA.native_write_sent, true);
   assert.equal(appliedA.native_acknowledged, true);
   assert.ok(appliedA.readback_error?.window);
