@@ -5543,6 +5543,7 @@ for (const [what, { act, reason }] of Object.entries(SHORTCUT_BY_HAND)) {
     const change_ref = await prepareAndApplyDeletion(client, refs.guests);
     act(hub, refs);
     const kept = shownMenus(hub);
+    const edited = sentCount(hub, WIDGET_UPDATE);
     const undone = await undoOne(client, change_ref);
     assert.equal(undone.status, "restored");
     const again = [
@@ -5567,7 +5568,7 @@ for (const [what, { act, reason }] of Object.entries(SHORTCUT_BY_HAND)) {
         ["incomplete", "incomplete"],
       );
       assert.deepEqual(shown, kept);
-      assert.equal(sentCount(hub, WIDGET_UPDATE), 1);
+      assert.equal(sentCount(hub, WIDGET_UPDATE), edited);
     } else {
       assert.equal(undone.skipped_shortcuts, undefined);
       assert.equal(again[0].status, "ok");
@@ -5645,7 +5646,7 @@ for (const [stop, happen] of Object.entries(SHORTCUT_STOPS)) {
     assert.equal(sentCount(hub, "dashboard.create"), 4);
     assert.equal(
       sentCount(hub, WIDGET_UPDATE),
-      stop === "the answer is lost" ? 3 : 4,
+      ["the answer is lost", "the server is killed"].includes(stop) ? 3 : 4,
     );
   });
 }
@@ -5666,7 +5667,8 @@ test("a shortcut the owner edited while its return was unanswered is not written
     ]),
     [["Все", "changed_since"]],
   );
-  assert.deepEqual(shownMenus(hub)[1], [
+  const [, cottage, menu] = shownMenus(hub);
+  assert.deepEqual(menu, [
     "Меню",
     [
       "Главное",
@@ -5676,10 +5678,7 @@ test("a shortcut the owner edited while its return was unanswered is not written
       ["Сюда же", "Меню"],
     ],
   ]);
-  assert.deepEqual(shownMenus(hub)[0], [
-    "Дача",
-    ["Главное", ["К гостям", "Гости"]],
-  ]);
+  assert.deepEqual(cottage, ["Дача", ["Главное", ["К гостям", "Гости"]]]);
 });
 
 test("earlier edits of a shortcut wait while its return is unanswered, and are undone after it", async (t) => {

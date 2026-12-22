@@ -88,7 +88,7 @@ export function restoreItem(change, result, before) {
           status: "restored",
           sent: false,
           note: "already_restored",
-          ...skippedWidgets(result),
+          ...notBack(result),
         };
       }
       if (intentAt !== undefined) {
@@ -278,7 +278,12 @@ export function restoreChangesResult(homeRef, results) {
   return {
     status:
       summary.restored === summary.total &&
-      !results.some((result) => result.skipped_widgets)
+      !results.some(
+        (result) =>
+          result.skipped_widgets ||
+          result.skipped_shortcuts ||
+          result.shortcuts_unknown,
+      )
         ? "ok"
         : "incomplete",
     home_ref: homeRef,
@@ -388,12 +393,24 @@ function recreatedDashboard(result) {
     ...(result.recreated_widget_ref
       ? { recreated_widget_ref: result.recreated_widget_ref }
       : {}),
-    ...skippedWidgets(result),
+    ...notBack(result),
   };
 }
 
-function skippedWidgets({ skipped_widgets: skipped, message }) {
-  return skipped?.length > 0 ? { skipped_widgets: skipped, message } : {};
+// The parts of a deleted dashboard, and the shortcuts to it, that an undo did
+// not put back.
+function notBack({
+  skipped_widgets: widgets,
+  skipped_shortcuts: shortcuts,
+  shortcuts_unknown: unknown,
+  message,
+}) {
+  const parts = {
+    ...(widgets?.length > 0 ? { skipped_widgets: widgets } : {}),
+    ...(shortcuts ? { skipped_shortcuts: shortcuts } : {}),
+    ...(unknown ? { shortcuts_unknown: unknown } : {}),
+  };
+  return Object.keys(parts).length > 0 ? { ...parts, message } : {};
 }
 
 function recreatedCatalog(result) {

@@ -326,7 +326,7 @@ function isPendingIntent(change, direction, sentStatus) {
 }
 
 // When a change took effect: a write sent again took effect the last time.
-function changeApplicationTime(change) {
+export function changeApplicationTime(change) {
   return (
     change.history?.findLast(({ status }) => status === "applying")?.at ??
     change.created_at
