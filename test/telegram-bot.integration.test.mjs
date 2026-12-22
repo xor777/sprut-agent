@@ -3062,7 +3062,11 @@ test("lamps of a group that did not take the press are named, though the group s
   // Back online, there is nothing left to tell.
   bot.hub.state.accessories.find(({ id }) => id === 43).online = true;
   assert.equal(await bot.press(1001, bot.button(next)), undefined);
-  await waitFor(() => !bot.lines().some((line) => noLink.test(line)));
+  await waitFor(
+    () =>
+      bot.lines()[2] === `${now}|−|+` &&
+      !bot.lines().some((line) => noLink.test(line)),
+  );
 
   // Its lamps cannot be read at once: what the group shows is no answer.
   const lamp = bot.point(41, 14).control;
