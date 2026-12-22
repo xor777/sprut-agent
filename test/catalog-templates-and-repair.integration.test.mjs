@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -2309,3 +2309,116 @@ test("a created catalog template the owner edited before its check was read is a
   assert.equal(undone.status, "restored");
   assert.equal(entryOf(respelled), undefined);
 });
+
+const templateOf = (model) => JSON.stringify({ manufacturer: "Tuya", model });
+
+for (const [write, operation] of [
+  ["created", "catalog_template_create"],
+  ["updated", "catalog_template_update"],
+]) {
+  test(`a template ${write} by the agent and refused by the hub is the owner's once repaired before the check read it`, async (t) => {
+    const hooks = {};
+    const { hub, client } = await setup(t, {
+      onRequest: (request) => hooks.onRequest?.(request),
+    });
+    let target_ref = HOME_REF;
+    if (operation === "catalog_template_update") {
+      const { applied } = await prepareAndApply(client, {
+        operation: "catalog_template_create",
+        target_ref,
+        value: "zigbee",
+        source: templateOf("Рабочий"),
+        reason: "Рабочий шаблон",
+      });
+      target_ref = applied.created_catalog_ref;
+    }
+    const { change_ref } = await callOk(client, "prepare_native_change", {
+      operation,
+      target_ref,
+      ...(operation === "catalog_template_create" ? { value: "zigbee" } : {}),
+      source: templateOf("Сломанный"),
+      reason: "Шаблон, который хаб не примет",
+    });
+    // The hub takes it with an error and refuses to take it back; the owner
+    // repairs the file right before it is read to see that.
+    hub.state.catalogRejectNext.push({ error: "Неправильный шаблон" });
+    const takesBack =
+      operation === "catalog_template_create"
+        ? "catalog.delete"
+        : "catalog.update";
+    const byHand = templateOf("Починен владельцем");
+    const file = () =>
+      hub.state.catalogs.find(({ store }) => store === "INTERNAL");
+    let refused = false;
+    hooks.onRequest = ({ method }) => {
+      if (method === takesBack && file()?.active === false) {
+        hub.refuseNext(method, { code: -32603, message: "disk busy" });
+        refused = true;
+      } else if (method === "catalog.get" && refused) {
+        hooks.onRequest = undefined;
+        Object.assign(file(), {
+          template: byHand,
+          active: true,
+          error: undefined,
+        });
+      }
+    };
+    const applied = await callOk(client, "apply_native_change", { change_ref });
+    assert.equal(refused, true);
+    assert.equal(applied.status, "conflict");
+    assert.equal(applied.conflict_reason, "catalog_template_changed_since");
+    const undone = await callOk(client, "restore_native_change", {
+      change_refs: [change_ref],
+    });
+    assert.equal(undone.results[0].status, "skipped");
+    assert.equal(undone.results[0].reason, "catalog_template_changed_since");
+    assert.equal(file()?.template, byHand);
+  });
+
+  test(`a template ${write} by the agent that 0.9.2 took from the owner's edit is not undone over it`, async (t) => {
+    const { hub, client, stateDirectory } = await setup(t);
+    const { applied: created } = await prepareAndApply(client, {
+      operation: "catalog_template_create",
+      target_ref: HOME_REF,
+      value: "zigbee",
+      source: templateOf("Первый"),
+      reason: "Шаблон агента",
+    });
+    let { change_ref } = created;
+    if (operation === "catalog_template_update") {
+      ({ change_ref } = (
+        await prepareAndApply(client, {
+          operation,
+          target_ref: created.created_catalog_ref,
+          source: templateOf("Второй"),
+          reason: "Правка агента",
+        })
+      ).applied);
+    }
+    const [entry] = hub.state.catalogs.filter(
+      ({ store }) => store === "INTERNAL",
+    );
+    const byHand = templateOf("Правка владельца");
+    entry.template = byHand;
+    // 0.9.2 recorded what a later read showed as what the change had written.
+    const [name] = (await readdir(stateDirectory)).filter((file) =>
+      file.startsWith("automation-changes-"),
+    );
+    const journal = path.join(stateDirectory, name);
+    const state = JSON.parse(await readFile(journal, "utf8"));
+    state.changes[path.basename(change_ref)].applied_snapshot.template = byHand;
+    await writeFile(journal, JSON.stringify(state));
+
+    const undone = await callOk(client, "restore_native_change", {
+      change_ref,
+    });
+    assert.equal(undone.status, "conflict");
+    assert.equal(undone.conflict_reason, "catalog_template_changed_since");
+    const checked = await callOk(client, "get_native_change", { change_ref });
+    assert.equal(checked.status, "conflict");
+    assert.equal(
+      hub.state.catalogs.find(({ store }) => store === "INTERNAL")?.template,
+      byHand,
+    );
+  });
+}
