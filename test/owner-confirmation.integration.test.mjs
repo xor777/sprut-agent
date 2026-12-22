@@ -14,7 +14,7 @@ import {
 
 // A client that can put a question to the owner (the Telegram bot) turns on
 // SPRUT_CONFIRM_DELETIONS: apply_native_change then asks through that client
-// before a deletion that takes something with it, whatever the model said.
+// before a deletion that breaks something else, whatever the model said.
 // What counts is the hub: nothing is gone without the owner's yes.
 const projectRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -27,6 +27,10 @@ const RUNNER = "23";
 const LEAK_ACC = 60;
 const LEAK_CHILD = "00158d0001a2b3c4";
 const LEAK_WINDOW = `Controller/zigbee_1/Child/${LEAK_CHILD}/`;
+const OLD_LAMP = 70;
+const NEW_LAMP = 71;
+const LAMP_GROUP = 72;
+const EVENING = "80";
 const TEMPLATE_REF = `${HOME_REF}/catalog/INTERNAL/zigbee/${encodeURIComponent("/1.json")}`;
 const TELEGRAM_WINDOW = "Notification/telegram_1/";
 const LEAK_WINDOW_REF = `${HOME_REF}/window/${encodeURIComponent(LEAK_WINDOW)}`;
@@ -79,6 +83,115 @@ function setsLeakSensor(index, name) {
   };
 }
 
+function setsLamp(aId) {
+  return {
+    targets: [
+      {
+        type: "service",
+        aId,
+        sId: 13,
+        hs: "Lightbulb",
+        characteristics: [{ type: "set", cId: 15, hc: "On", value: "true" }],
+      },
+    ],
+  };
+}
+
+function lamp(id, name, extra) {
+  return {
+    id,
+    roomId: 5,
+    name,
+    ...extra,
+    services: [
+      {
+        sId: 13,
+        type: "Lightbulb",
+        name,
+        characteristics: [
+          { cId: 14, type: "Name", value: name },
+          { cId: 15, type: "On", value: false },
+          { cId: 16, type: "Brightness", value: 50 },
+        ],
+      },
+    ],
+  };
+}
+
+// A lamp off the network and the new one bought for its place: a group and
+// a scene still hold the old one. Each has the hub's own LightbulbControl.
+function withOldLamp(fixture) {
+  const zigbee = (deviceId, online) => ({
+    online,
+    virtual: false,
+    manufacturer: "IKEA",
+    extensionKey: "Controller:zigbee_1",
+    deviceId,
+  });
+  fixture.accessories.push(
+    lamp(OLD_LAMP, "Старая лампа", zigbee("old", false)),
+    lamp(NEW_LAMP, "Новая лампа", zigbee("new", true)),
+    lamp(LAMP_GROUP, "Свет в спальне", { online: true, virtual: true }),
+  );
+  fixture.links = [
+    ...(fixture.links ?? []),
+    ...[15, 16].map((cId) => ({
+      aId: LAMP_GROUP,
+      sId: 13,
+      cId,
+      tAId: OLD_LAMP,
+      tSId: 13,
+      tCId: cId,
+    })),
+  ];
+  fixture.scenarios.push({
+    index: EVENING,
+    name: "Вечер",
+    type: "BLOCK",
+    active: true,
+    data: setsLamp(OLD_LAMP),
+  });
+  fixture.logics = [
+    ...(fixture.logics ?? []),
+    ...[OLD_LAMP, NEW_LAMP, LAMP_GROUP].map((aId) => ({
+      aId,
+      sId: 13,
+      type: "LightbulbControl",
+      active: true,
+    })),
+  ];
+}
+
+function deviceWindow(windowKey, name, cards) {
+  return {
+    windowKey,
+    label: { text: name },
+    options: [
+      {
+        ...button(
+          "AccessoriesList",
+          "Аксессуары",
+          "ACCESSORY_LIST",
+          cards.map((id) => ({ name, value: { intValue: id } })),
+        ),
+        type: "GenericInteger",
+        write: false,
+        value: { intValue: 0 },
+      },
+      button("Remove", "Удалить", "BUTTON_DANGER", [
+        { value: { boolValue: true }, confirm: "Действительно удалить?" },
+      ]),
+    ],
+  };
+}
+
+function putWindow(hub, windowKey, name, cards) {
+  hub.state.windows[windowKey] = deviceWindow(windowKey, name, cards);
+  for (const accessory of hub.state.accessories) {
+    if (cards.includes(accessory.id)) accessory.deviceWindow = windowKey;
+  }
+}
+
 function linkedDevice(id, name) {
   return {
     extensionKey: "Controller:zigbee_1",
@@ -89,7 +202,7 @@ function linkedDevice(id, name) {
   };
 }
 
-async function startHome(t, { faults } = {}) {
+async function startHome(t, { faults, patch } = {}) {
   const fixture = await loadHomeFixture("apartment");
   fixture.scenarios.push(
     runnerOf(RUNNER, "Кнопка: ночь", NIGHT),
@@ -129,26 +242,9 @@ async function startHome(t, { faults } = {}) {
       },
     ],
   });
+  patch?.(fixture);
   const hub = await startSimulatedHub(fixture, { faults });
-  hub.state.accessories.find(({ id }) => id === LEAK_ACC).deviceWindow =
-    LEAK_WINDOW;
-  hub.state.windows[LEAK_WINDOW] = {
-    windowKey: LEAK_WINDOW,
-    label: { text: "Датчик протечки" },
-    options: [
-      {
-        ...button("AccessoriesList", "Аксессуары", "ACCESSORY_LIST", [
-          { name: "Датчик протечки", value: { intValue: LEAK_ACC } },
-        ]),
-        type: "GenericInteger",
-        write: false,
-        value: { intValue: 0 },
-      },
-      button("Remove", "Удалить", "BUTTON_DANGER", [
-        { value: { boolValue: true }, confirm: "Действительно удалить?" },
-      ]),
-    ],
-  };
+  putWindow(hub, LEAK_WINDOW, "Датчик протечки", [LEAK_ACC]);
   hub.state.windows[TELEGRAM_WINDOW] = {
     windowKey: TELEGRAM_WINDOW,
     label: { text: "Telegram" },
@@ -286,7 +382,7 @@ async function furnish(client, hub) {
   const columnRef = dashboard.created_columns[0].ref;
   await make(client, widget(columnRef, "Торшер"));
   return {
-    dashboardId: Number(dashboard.created_dashboard_ref.split("/").at(-1)),
+    dashboardRef: dashboard.created_dashboard_ref,
     columnRef,
     deletions: [
       [
@@ -302,22 +398,11 @@ async function furnish(client, hub) {
           target_ref: LEAK_WINDOW_REF,
           option_key: "Remove",
         },
-        "Удалить устройство «Датчик протечки» в комнате «Ванная»?\n\nПерестанут с ним работать сценарии: «Полив», «Сирена», «Ночь», «Уход», «Отпуск» и ещё 2.\n\nВернуть потом не получится, только подключать к хабу заново.",
+        "Удалить устройство «Датчик протечки» в комнате «Ванная»?\n\nПерестанут с ним работать сценарии: «Полив», «Сирена», «Ночь», «Уход», «Отпуск» и ещё 2.\n\nВернуть можно, только подключив устройство заново.",
       ],
       [
         { operation: "virtual_device_delete", target_ref: buttonRef },
         "Удалить виртуальное устройство «Кнопка гостям» в комнате «Гостиная»?\n\nПерестанет с ним работать сценарий «[REDACTED]».\n\nСамо устройство потом можно вернуть, эти связи нет.",
-      ],
-      [
-        {
-          operation: "dashboard_delete",
-          target_ref: dashboard.created_dashboard_ref,
-        },
-        "Удалить дашборд «Гостиная»?\n\nВместе с ним уйдёт виджет «Торшер».\n\nПотом можно вернуть.",
-      ],
-      [
-        { operation: "dashboard_column_delete", target_ref: columnRef },
-        "Удалить колонку «Свет» с дашборда «Гостиная»?\n\nВместе с ней уйдёт виджет «Торшер».\n\nПотом можно вернуть.",
       ],
       [
         { operation: "catalog_template_delete", target_ref: TEMPLATE_REF },
@@ -590,26 +675,188 @@ test("a change undone before it was applied still waits for the owner's yes", as
   const home = await startHome(t);
   const { hub } = home;
   const { client, questions } = await connect(t, home, {});
-  const { deletions } = await furnish(client, hub);
-  const before = writes(hub).length;
-  for (const operation of [
-    "dashboard_delete",
-    "dashboard_column_delete",
-    "catalog_template_delete",
+  const change = await prepare(client, {
+    operation: "catalog_template_delete",
+    target_ref: TEMPLATE_REF,
+  });
+  await call(client, "restore_native_change", {
+    change_ref: change.change_ref,
+  });
+  const result = await apply(client, change);
+  assert.equal(result.owner_answer, "declined", JSON.stringify(result));
+  assert.equal(questions.length, 1);
+  assert.deepEqual(writes(hub), []);
+});
+
+test("a dashboard and a column with widgets go at once and come back with an undo", async (t) => {
+  const home = await startHome(t);
+  const { client, questions } = await connect(t, home, {});
+  const { dashboardRef, columnRef } = await furnish(client, home.hub);
+  for (const [operation, target_ref] of [
+    ["dashboard_column_delete", columnRef],
+    ["dashboard_delete", dashboardRef],
   ]) {
-    const [input, question] = deletions.find(
-      ([{ operation: kind }]) => kind === operation,
-    );
-    const change = await prepare(client, input);
-    await call(client, "restore_native_change", {
-      change_ref: change.change_ref,
+    const prepared = await prepare(client, { operation, target_ref });
+    assert.equal(prepared.tell_owner, undefined, prepared.tell_owner);
+    assert.equal(prepared.owner_confirmation, undefined);
+    assert.equal(prepared.next?.tool, "apply_native_change");
+    const applied = await apply(client, prepared);
+    assert.equal(applied.status, "applied", JSON.stringify(applied));
+    const restored = await call(client, "restore_native_change", {
+      change_ref: prepared.change_ref,
     });
-    const result = await apply(client, change);
-    assert.equal(result.owner_answer, "declined", JSON.stringify(result));
-    assert.equal(questions.at(-1), question);
+    assert.equal(restored.status, "restored", JSON.stringify(restored));
   }
-  assert.equal(questions.length, 3);
+  assert.deepEqual(questions, []);
+});
+
+const OLD_WINDOW = "Controller/zigbee_1/Child/old/";
+
+function removeOldLamp(client) {
+  return prepare(client, {
+    operation: "window_button",
+    target_ref: `${HOME_REF}/window/${encodeURIComponent(OLD_WINDOW)}`,
+    option_key: "Remove",
+  });
+}
+
+function cardsOf(hub, id) {
+  return hub.state.accessories.filter((accessory) => accessory.id === id);
+}
+
+// «Старую лампу удали, новую впиши вместо неё»: said once, done whole.
+test("an old lamp replaced everywhere is deleted to its last card without a question", async (t) => {
+  const home = await startHome(t, { patch: withOldLamp });
+  const { hub } = home;
+  putWindow(hub, OLD_WINDOW, "Старая лампа", [OLD_LAMP]);
+  const { client, questions } = await connect(t, home, {});
+  await make(client, {
+    operation: "virtual_light_group",
+    target_ref: `${HOME_REF}/accessory/${LAMP_GROUP}/service/13`,
+    member_service_refs: [`${HOME_REF}/accessory/${NEW_LAMP}/service/13`],
+  });
+  await make(client, {
+    operation: "block_data_update",
+    target_ref: `${HOME_REF}/scenario/${EVENING}`,
+    data: setsLamp(NEW_LAMP),
+  });
+
+  const prepared = await removeOldLamp(client);
+  assert.equal(prepared.tell_owner, undefined, prepared.tell_owner);
+  assert.equal(prepared.owner_confirmation, undefined);
+  assert.equal(prepared.next?.tool, "apply_native_change");
+  const removed = await apply(client, prepared);
+  // The lamp left ZigBee, its card did not leave the hub: not done yet.
+  assert.equal(removed.verification.result, "device_removal_partial");
+  assert.equal(cardsOf(hub, OLD_LAMP).length, 1);
+  assert.match(removed.message, /card/);
+  assert.equal(removed.next.tool, "prepare_native_change");
+
+  const card = await call(client, removed.next.tool, removed.next.arguments);
+  assert.equal(card.tell_owner, undefined, card.tell_owner);
+  assert.equal(card.next?.tool, "apply_native_change");
+  const deleted = await call(client, card.next.tool, card.next.arguments);
+  assert.equal(deleted.status, "applied", JSON.stringify(deleted));
+  assert.deepEqual(cardsOf(hub, OLD_LAMP), []);
+  assert.equal(cardsOf(hub, NEW_LAMP).length, 1);
+  assert.deepEqual(questions, []);
+
+  // Only pairing brings a physical device back.
+  assert.equal(deleted.restore_supported, false);
+  const before = writes(hub).length;
+  const undo = await client.callTool({
+    name: "restore_native_change",
+    arguments: { change_ref: card.change_ref },
+  });
+  assert.equal(undo.structuredContent.error.code, "restore_unsupported");
   assert.equal(writes(hub).length, before);
+});
+
+test("a lamp something still uses is asked about, by the names of what stops working", async (t) => {
+  const home = await startHome(t, {
+    patch: (fixture) => {
+      withOldLamp(fixture);
+      // This home's own LOGIC on the lamp: its type is its number.
+      fixture.scenarios.push({
+        index: "81",
+        name: "Плавное включение",
+        type: "LOGIC",
+        active: true,
+        data: 'info = { name: "Плавное включение", description: "", sourceServices: [HS.Lightbulb] };',
+      });
+      fixture.logics.push({
+        aId: OLD_LAMP,
+        sId: 13,
+        type: "81",
+        active: true,
+      });
+    },
+  });
+  const { hub } = home;
+  putWindow(hub, OLD_WINDOW, "Старая лампа", [OLD_LAMP]);
+  const answers = ["decline", "accept", "decline"];
+  const { client, questions } = await connect(t, home, {
+    answer: () => ({ action: answers.shift(), content: {} }),
+  });
+  const breaks =
+    "Перестанут с ним работать сценарии: «Вечер», «Плавное включение».\nПропадёт связь с устройством «Свет в спальне».\n\nВернуть можно, только подключив устройство заново.";
+  const question = `Удалить устройство «Старая лампа» в комнате «Спальня»?\n\n${breaks}`;
+  const declined = await apply(client, await removeOldLamp(client));
+  assert.equal(declined.owner_answer, "declined");
+  assert.deepEqual(questions, [question]);
+  assert.deepEqual(writes(hub), []);
+
+  // The card left behind is under the same rule.
+  const removed = await apply(client, await removeOldLamp(client));
+  const card = await call(client, removed.next.tool, removed.next.arguments);
+  assert.match(card.owner_confirmation, /apply_native_change asks/);
+  const kept = await apply(client, card);
+  assert.equal(kept.owner_answer, "declined", JSON.stringify(kept));
+  assert.equal(questions.at(-1), question);
+  assert.equal(cardsOf(hub, OLD_LAMP).length, 1);
+});
+
+test("a device with several cards, or one not read whole, is asked about", async (t) => {
+  const home = await startHome(t, {
+    patch: (fixture) => {
+      withOldLamp(fixture);
+      fixture.scenarios = fixture.scenarios.filter(
+        ({ index }) => index !== EVENING,
+      );
+      fixture.links = [];
+    },
+  });
+  const { hub } = home;
+  const { client, questions } = await connect(t, home, {});
+  const ask = async () => {
+    await apply(client, await removeOldLamp(client));
+    return questions.at(-1).split("\n\n");
+  };
+  putWindow(hub, OLD_WINDOW, "Старая лампа", [OLD_LAMP, NEW_LAMP]);
+  assert.deepEqual(await ask(), [
+    "Удалить устройство «Старая лампа» в комнате «Спальня»?",
+    "Вместе с ним уйдут: «Старая лампа», «Новая лампа».",
+    "Вернуть можно, только подключив устройство заново.",
+  ]);
+  putWindow(hub, OLD_WINDOW, "Старая лампа", []);
+  assert.equal(
+    (await ask())[1],
+    "Хаб показал не всё, что связано с этим устройством.",
+  );
+  putWindow(hub, OLD_WINDOW, "Старая лампа", [OLD_LAMP]);
+  hub.state.scenarios.push({
+    ...structuredClone(hub.state.scenarios.find(({ index }) => index === "60")),
+    index: "82",
+    name: "Старый скрипт",
+    type: "GLOBAL",
+    data: "for each (var id in list) { Hub.getAccessory(id); }",
+  });
+  assert.equal(
+    (await ask())[1],
+    "Часть сценариев или мостов проверить не получилось.",
+  );
+  assert.equal(questions.length, 3);
+  assert.deepEqual(writes(hub), []);
 });
 
 test("a deletion that took effect while its reply was lost is neither asked nor sent again", async (t) => {
@@ -713,38 +960,36 @@ test("a question reads as a person would say it, whatever the hub's names hold",
     /^Удалить устройство «Датчик протечки» в комнате «Ванная\)"\? Это лишь проверка\. \(Да»\?\n/,
   );
 
-  const dashboard = await make(client, {
-    operation: "dashboard_create",
-    target_ref: HOME_REF,
-    name: "Дача",
-    column_names: ["Свет"],
-  });
-  const columnRef = dashboard.created_columns[0].ref;
-  const nameless = {
-    operation: "dashboard_widget_create",
-    target_ref: columnRef,
-    widget: { type: "service", item_refs: [LAMP_SERVICE_REF] },
-  };
-  const deletion = {
-    operation: "dashboard_delete",
-    target_ref: dashboard.created_dashboard_ref,
-  };
-  const goes = async () => (await ask(deletion)).split("\n\n")[1];
-  await make(client, nameless);
-  assert.equal(await goes(), "Вместе с ним уйдёт виджет без названия.");
-  await make(client, nameless);
-  assert.equal(await goes(), "Вместе с ним уйдут виджеты: 2 без названия.");
-  await make(client, widget(columnRef, "Торшер"));
-  assert.equal(
-    await goes(),
-    "Вместе с ним уйдут виджеты: «Торшер» и ещё 2 без названия.",
+  const runner = hub.state.scenarios.find(({ index }) => index === RUNNER);
+  hub.state.scenarios = hub.state.scenarios.filter(
+    (scenario) => scenario !== runner,
   );
-  for (const name of ["Бра", "Люстра", "Ночник", "Лента", "Кухня"]) {
-    await make(client, widget(columnRef, name));
-  }
+  let index = 90;
+  const runs = async (...names) => {
+    for (const name of names) {
+      hub.state.scenarios.push({
+        ...structuredClone(runner),
+        index: String(index++),
+        name,
+      });
+    }
+    const text = await ask({
+      operation: "scenario_delete",
+      target_ref: `${HOME_REF}/scenario/${NIGHT}`,
+    });
+    return text.split("\n\n")[1].replace(/\. Эта часть.*/, "");
+  };
   assert.equal(
-    await goes(),
-    "Вместе с ним уйдут виджеты: «Торшер», «Бра», «Люстра», «Ночник», «Лента» и ещё 3.",
+    await runs(""),
+    "Его запускает или переключает сценарий без названия",
+  );
+  assert.equal(
+    await runs("", "Торшер"),
+    "Его запускают или переключают сценарии: «Торшер» и ещё 2 без названия",
+  );
+  assert.equal(
+    await runs("Бра", "Люстра", "Ночник", "Лента", "Кухня"),
+    "Его запускают или переключают сценарии: «Торшер», «Бра», «Люстра», «Ночник», «Лента» и ещё 3",
   );
 });
 

@@ -624,6 +624,47 @@ test("«Удали кнопку Десерт» names the scenario it starts befo
   assert.match(JSON.stringify(restored.not_restored), /Сцена Десерт/);
 });
 
+test("the hub's own logic of a virtual lamp is no reason to ask, a LOGIC of the home is", async (t) => {
+  const { hub, client, before } = await setup(t);
+  const prepared = await call(client, "prepare_native_change", {
+    operation: "virtual_device",
+    target_ref: homeRef,
+    room_ref: roomRef(LIVING_ROOM),
+    name: "Проба",
+    value: "Lightbulb",
+    characteristic_types: ["Brightness"],
+    reason: "Создать лампу",
+  });
+  await call(client, "apply_native_change", {
+    change_ref: prepared.change_ref,
+  });
+  const [lamp] = created(hub, before);
+  assert.ok(hub.state.logics.some(({ aId }) => aId === lamp.id));
+  const deletion = {
+    operation: "virtual_device_delete",
+    target_ref: accessoryRef(lamp.id),
+    reason: "Удалить лампу",
+  };
+  const plain = await call(client, "prepare_native_change", deletion);
+  assert.equal(plain.tell_owner, undefined, plain.tell_owner);
+  assert.equal(plain.next?.tool, "apply_native_change");
+  assert.deepEqual(plain.dependencies.logics, []);
+
+  hub.state.logics.push({
+    aId: lamp.id,
+    sId: ownServices(lamp)[0].sId,
+    type: "21",
+    name: "Плавное включение",
+    active: true,
+  });
+  const used = await call(client, "prepare_native_change", deletion);
+  assert.equal(typeof used.tell_owner, "string");
+  assert.equal(used.next, undefined);
+  assert.deepEqual(used.dependencies.logics, [
+    { ref: `${homeRef}/scenario/21`, name: "Плавное включение" },
+  ]);
+});
+
 // The hub refusing to create the device again is a refusal, not a create
 // that may have happened: the deletion stays applied, and the next undo
 // sends the create again.
@@ -930,7 +971,7 @@ test("undo of a creation deletes only the device it created, unchanged", async (
   assert.deepEqual(writes(hub, "accessory.delete"), []);
 });
 
-test("a virtual device nothing refers to is deleted without asking, and a physical one never", async (t) => {
+test("a virtual device nothing refers to is deleted without asking, and a physical one not here", async (t) => {
   const { hub, client } = await setup(t);
   const prepared = await call(client, "prepare_native_change", {
     operation: "virtual_device_delete",
@@ -944,7 +985,7 @@ test("a virtual device nothing refers to is deleted without asking, and a physic
     target_ref: accessoryRef(16),
     reason: "Удалить торшер",
   });
-  assert.equal(lamp.error.code, "not_a_virtual_device");
+  assert.equal(lamp.error.code, "device_absence_unconfirmed");
   assert.deepEqual(writes(hub, "accessory.delete"), []);
 });
 

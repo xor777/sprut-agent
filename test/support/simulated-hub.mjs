@@ -118,7 +118,7 @@ export const METHOD_EVIDENCE = {
   "accessory.update": [OBSERVED, "2026-09-11-device-placement"],
   "accessory.delete": [
     OBSERVED,
-    "2026-09-11-virtual-light-group; links to and from the deleted accessory: 2026-10-23-virtual-devices",
+    "2026-09-11-virtual-light-group; links to and from the deleted accessory: 2026-10-23-virtual-devices; the card a ZigBee lamp left after Remove, gone at once (2026-12-22-device-card-delete), not one of a device its controller still has",
   ],
   "service.types": [OBSERVED, "2026-09-09-type-catalog"],
   "service.update": [
@@ -230,6 +230,11 @@ export const METHOD_EVIDENCE = {
   "window.update {bridge export}": [
     OBSERVED,
     "a temporary virtual accessory's services ticked and unticked in all four bridges, running or not: read back at once, the child in main while one is ticked (2026-10-14-bridge-export-write 4-8)",
+  ],
+  // A device's own window: the device leaves its controller, its card stays.
+  "window.update {device Remove}": [
+    OBSERVED,
+    "2026-12-22-device-card-delete: what was left of two ZigBee lamps after Remove, read later; the answer and the moment of the change were not recorded, a Xiaomi device was not observed",
   ],
   // No entry, so a run reports them as unsupported: window.update {Remove}
   // of a scenario window, and its Name, Desc, OnStart or Sync of a built-in
@@ -476,6 +481,12 @@ function evidenceKey(state, method, params) {
     const input = params?.window?.update;
     if (bridgeChildOfWindow(state, input?.windowKey)) {
       return "window.update {bridge export}";
+    }
+    if (
+      /^Controller\/[^/]+\/Child\//.test(input?.windowKey ?? "") &&
+      input.options?.some?.(({ key }) => key === "Remove")
+    ) {
+      return "window.update {device Remove}";
     }
     const scenario = scenarioOfWindow(state, input?.windowKey);
     if (scenario && Array.isArray(input.options)) {
@@ -3637,6 +3648,8 @@ function buildState(fixture, hubTime) {
       ...(fixture.windows ? structuredClone(fixture.windows) : {}),
     },
     removedWindows: new Set(),
+    // Ids of the cards left by devices removed from their controller.
+    leftoverCards: new Set(),
     repairedChildren: [],
     extensions: structuredClone(fixture.extensions ?? []),
     // The hub's DiscoveryTime and the devices in pairing mode (see
@@ -5146,6 +5159,7 @@ function extensionChildren(state, extensionKey) {
     if (
       accessory.extensionKey !== extensionKey ||
       accessory.virtual === true ||
+      state.leftoverCards.has(accessory.id) ||
       seenDeviceIds.has(accessory.deviceId)
     ) {
       continue;
@@ -5759,6 +5773,26 @@ function deleteAccessoryFromState(state, id) {
   });
 }
 
+// What the owner's hub kept of a ZigBee lamp after its window's Remove
+// (2026-12-22-device-card-delete): the accessory with its extensionKey,
+// deviceId and logic, offline, without a deviceWindow, its own services not
+// visible. Who hid them there, the hub or a person, is not known.
+function leaveCard(state, accessory) {
+  state.leftoverCards.add(accessory.id);
+  delete accessory.deviceWindow;
+  accessory.online = false;
+  for (const service of accessory.services) {
+    if (service.type !== "AccessoryInformation") {
+      service.visible = false;
+      continue;
+    }
+    const online = service.characteristics.find(
+      ({ control }) => control.type === "C_Online",
+    );
+    if (online) online.control.value = { boolValue: false };
+  }
+}
+
 function removeControllerChild(
   state,
   { windowKey, window, extensionKey, childId },
@@ -5788,9 +5822,8 @@ function removeControllerChild(
     }
   }
   for (const id of linkedIds) {
-    if (state.accessories.some((accessory) => accessory.id === id)) {
-      deleteAccessoryFromState(state, id);
-    }
+    const card = state.accessories.find((accessory) => accessory.id === id);
+    if (card) leaveCard(state, card);
   }
   const extension = state.extensions.find(
     (candidate) => candidate.extensionKey === extensionKey,

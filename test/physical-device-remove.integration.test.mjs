@@ -600,9 +600,8 @@ test("ZigBee child Remove audits BLOCK, code id lists, code_unread, links, bridg
     dr.dependencies.bridges.map(({ ref }) => ref),
     [extensionRef("Bridge:yandex")],
   );
-  assert.deepEqual(dr.dependencies.logics, [
-    { name: "Связь включения и уровня" },
-  ]);
+  // The hub's own LightbulbControl goes with the lamp and is no dependency.
+  assert.deepEqual(dr.dependencies.logics, []);
   assert.deepEqual(hub.writes(), []);
 
   // After owner confirms once, apply sends window.update Remove and observes full removal.
@@ -617,12 +616,12 @@ test("ZigBee child Remove audits BLOCK, code id lists, code_unread, links, bridg
   assert.deepEqual(applied.observed_effect, {
     window_absent: true,
     child_absent: true,
-    accessories_absent: [accessoryRef(ZIGBEE_BUSY_ACC)],
-    accessories_remaining: [],
+    accessories_absent: [],
+    accessories_remaining: [accessoryRef(ZIGBEE_BUSY_ACC)],
   });
   assert.ok(
-    applied.limitations.some((line) => /not yet been observed/i.test(line)),
-    "limitations must honestly note live ZigBee/Xiaomi child Remove was not observed on a live hub",
+    applied.limitations.some((line) => /Xiaomi.*not been observed/i.test(line)),
+    "limitations must honestly note a Xiaomi child's Remove was not observed on a live hub",
   );
   assert.ok(
     applied.limitations.some((line) =>
@@ -649,11 +648,17 @@ test("ZigBee child Remove audits BLOCK, code id lists, code_unread, links, bridg
     1,
   );
 
-  // Other physical accessories and scenarios remain intact.
-  assert.equal(
-    hub.state.accessories.some(({ id }) => id === ZIGBEE_BUSY_ACC),
-    false,
-  );
+  // Other physical accessories and scenarios remain intact; the lamp's own
+  // card stays too, and the answer says so and leads to its deletion.
+  assert.equal(applied.verification.result, "device_removal_partial");
+  assert.deepEqual(applied.next, {
+    tool: "prepare_native_change",
+    arguments: {
+      operation: "virtual_device_delete",
+      target_ref: accessoryRef(ZIGBEE_BUSY_ACC),
+      reason: "Удалить лампу у кровати из сети ZigBee",
+    },
+  });
   assert.equal(
     hub.state.accessories.some(({ id }) => id === ZIGBEE_CLEAN_ACC),
     true,
@@ -764,8 +769,8 @@ test("ZigBee child with 0 dependencies and 0000_Basic cluster in Info is allowed
   assert.deepEqual(applied.observed_effect, {
     window_absent: true,
     child_absent: true,
-    accessories_absent: [accessoryRef(ZIGBEE_CLEAN_ACC)],
-    accessories_remaining: [],
+    accessories_absent: [],
+    accessories_remaining: [accessoryRef(ZIGBEE_CLEAN_ACC)],
   });
 });
 
@@ -1187,7 +1192,7 @@ test("post-ACK readback failure keeps status=applied, lost reply marks uncertain
   assert.ok(appliedA.readback_error?.extension_children);
   assert.equal(appliedA.observed_effect.window_absent, null);
   assert.equal(appliedA.observed_effect.child_absent, null);
-  assert.deepEqual(appliedA.observed_effect.accessories_absent, [
+  assert.deepEqual(appliedA.observed_effect.accessories_remaining, [
     accessoryRef(ZIGBEE_CLEAN_ACC),
   ]);
   assert.ok(
@@ -1206,8 +1211,8 @@ test("post-ACK readback failure keeps status=applied, lost reply marks uncertain
   assert.deepEqual(refreshedA.observed_effect, {
     window_absent: true,
     child_absent: true,
-    accessories_absent: [accessoryRef(ZIGBEE_CLEAN_ACC)],
-    accessories_remaining: [],
+    accessories_absent: [],
+    accessories_remaining: [accessoryRef(ZIGBEE_CLEAN_ACC)],
   });
   assert.equal(hub.writes().length, writesBeforeGet);
 
@@ -1393,7 +1398,7 @@ test("multi-accessory controller child aggregates and tags dependencies across a
   assert.equal(drift.device_remove.dependencies.bridges.length, 2);
   assert.deepEqual(hub.writes(), []);
 
-  // Re-prepare with both bridges acknowledged, apply, verify both accessories absent & indexed.
+  // Re-prepare with both bridges acknowledged, apply, verify both cards named & indexed.
   const prep2 = await callOk(client, "prepare_native_change", {
     operation: "window_button",
     target_ref: windowRef(dualWin),
@@ -1408,8 +1413,8 @@ test("multi-accessory controller child aggregates and tags dependencies across a
   assert.deepEqual(applied.observed_effect, {
     window_absent: true,
     child_absent: true,
-    accessories_absent: [accessoryRef(dualA), accessoryRef(dualB)],
-    accessories_remaining: [],
+    accessories_absent: [],
+    accessories_remaining: [accessoryRef(dualA), accessoryRef(dualB)],
   });
   for (const ref of [accessoryRef(dualA), accessoryRef(dualB)]) {
     const history = await callOk(client, "get_native_change", {
@@ -1619,11 +1624,18 @@ test("observeWindowButtonEffect reports device_still_present, device_removal_par
   assert.equal(readPartial.verification.fresh, true);
   assert.equal(readPartial.verification.result, "device_removal_partial");
 
-  // 4. Full removal -> device_removal_observed.
-  const applied = await callOk(client, "apply_native_change", {
+  // 4. The card deleted as well -> device_removal_observed.
+  await callOk(client, "apply_native_change", {
+    change_ref: prep.change_ref,
+  });
+  hub.state.accessories = hub.state.accessories.filter(
+    ({ id }) => id !== ZIGBEE_BUSY_ACC,
+  );
+  const applied = await callOk(client, "get_native_change", {
     change_ref: prep.change_ref,
   });
   assert.equal(applied.status, "applied");
+  assert.equal(applied.next, undefined);
   assert.equal(applied.verification.fresh, true);
   assert.equal(applied.verification.result, "device_removal_observed");
 });
@@ -1696,4 +1708,93 @@ test("isZigbeeCoordinatorWindow catches HTML-wrapped and 0x0000 coordinator Info
     assert.equal(prep.status, "prepared", html);
   }
   assert.deepEqual(hub.writes(), []);
+});
+
+// accessory.delete takes any card. Only one whose device its controller no
+// longer has may go this way: an offline device is still in the network.
+test("a physical device's card is deleted only once its controller no longer has the device", async (t) => {
+  const { hub, client } = await setup(t);
+  const deletion = {
+    operation: "virtual_device_delete",
+    target_ref: accessoryRef(ZIGBEE_CLEAN_ACC),
+    reason: "Удалить розетку у стола",
+  };
+  const card = hub.state.accessories.find(({ id }) => id === ZIGBEE_CLEAN_ACC);
+  const zigbee = hub.state.extensions.find(
+    ({ extensionKey }) => extensionKey === ZIGBEE_EXT_KEY,
+  );
+  const refusals = async (tool, args) => {
+    const codes = [];
+    for (const [state, enabled] of [
+      ["LOADING", true],
+      ["LOADED", false],
+      ["FAILED", true],
+    ]) {
+      Object.assign(zigbee, { state, enabled });
+      codes.push((await callError(client, tool, args)).error.code);
+    }
+    Object.assign(zigbee, { state: "LOADED", enabled: true });
+    hub.refuseNext("extensionChild.list", {
+      code: -32603,
+      message: "Temporary child list failure",
+    });
+    codes.push((await callError(client, tool, args)).error.code);
+    return codes;
+  };
+  const unconfirmed = Array(4).fill("device_absence_unconfirmed");
+
+  card.online = false;
+  const offline = await callError(client, "prepare_native_change", deletion);
+  assert.equal(offline.error.code, "device_in_controller");
+  assert.match(offline.error.message, /Remove/);
+  assert.equal(offline.device_window_ref, windowRef(ZIGBEE_CLEAN_WINDOW));
+
+  const removal = await callOk(client, "prepare_native_change", {
+    operation: "window_button",
+    target_ref: windowRef(ZIGBEE_CLEAN_WINDOW),
+    option_key: "Remove",
+    reason: "Удалить розетку у стола",
+  });
+  await callOk(client, "apply_native_change", {
+    change_ref: removal.change_ref,
+  });
+  assert.deepEqual(
+    await refusals("prepare_native_change", deletion),
+    unconfirmed,
+  );
+  const prepared = await callOk(client, "prepare_native_change", deletion);
+  assert.equal(prepared.status, "prepared");
+
+  // The same is read again right before the write.
+  const change = { change_ref: prepared.change_ref };
+  assert.deepEqual(await refusals("apply_native_change", change), unconfirmed);
+  zigbee.children.push({
+    id: ZIGBEE_CLEAN_ID,
+    name: "Розетка у стола",
+    spaceKey: "main",
+    online: true,
+  });
+  const back = await callError(client, "apply_native_change", change);
+  assert.equal(back.error.code, "device_in_controller");
+  zigbee.children.pop();
+  // A card that still has a window which opens is a device still there.
+  card.deviceWindow = ZIGBEE_BUSY_WINDOW;
+  const open = await callError(client, "apply_native_change", change);
+  assert.equal(open.error.code, "device_in_controller");
+  delete card.deviceWindow;
+  const deletes = () =>
+    hub.writes().filter(({ method }) => method === "accessory.delete").length;
+  assert.equal(deletes(), 0);
+
+  const applied = await callOk(client, "apply_native_change", change);
+  assert.equal(applied.status, "applied", JSON.stringify(applied));
+  assert.equal(applied.restore_supported, false);
+  assert.match(applied.limitations.join(" "), /pair/);
+  assert.equal(deletes(), 1);
+  const undo = await callError(client, "restore_native_change", change);
+  assert.equal(undo.error.code, "restore_unsupported");
+  assert.equal(
+    hub.writes().some(({ method }) => method === "accessory.create"),
+    false,
+  );
 });
