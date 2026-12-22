@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -2046,7 +2046,7 @@ test("every card found for a removed device stays known until each is read gone"
 // SprutHub took the press; what of the device stayed is put back right after.
 async function pressRemoveThatLeaves(t, { window: windowStays, childError }) {
   const controller = { unread: false };
-  const { hub, client } = await setup(t, {
+  const { hub, client, stateDirectory } = await setup(t, {
     onRequest: ({ method }) => {
       if (childError && method === "window.update") controller.unread = true;
       if (!controller.unread || !method.startsWith("extensionChild.")) return;
@@ -2089,7 +2089,14 @@ async function pressRemoveThatLeaves(t, { window: windowStays, childError }) {
     assert.equal(comparison.attribution_summary[removed.attribution], 1);
     return removed.attribution;
   };
-  return { client, change, controller, deleteCard, attribution };
+  return {
+    client,
+    stateDirectory,
+    change,
+    controller,
+    deleteCard,
+    attribution,
+  };
 }
 
 for (const [what, options, childAbsent, status] of [
@@ -2135,6 +2142,35 @@ test("a device gone after a Remove whose controller was never read is not known 
   controller.unread = false;
   const read = await callOk(client, "get_native_change", change);
   assert.equal(read.observed_effect.child_absent, true);
+  assert.equal(await attribution(), "agent");
+  controller.unread = true;
+  await callOk(client, "get_native_change", change);
+  assert.equal(await attribution(), "agent");
+});
+
+test("a removal recorded by an earlier version stays the agent's when its controller cannot be read", async (t) => {
+  const {
+    client,
+    change,
+    controller,
+    deleteCard,
+    attribution,
+    stateDirectory,
+  } = await pressRemoveThatLeaves(t, { childError: true });
+  deleteCard();
+  controller.unread = false;
+  await callOk(client, "get_native_change", change);
+  const journal = path.join(
+    stateDirectory,
+    (await readdir(stateDirectory)).find((name) =>
+      /^automation-changes-\w+\.json$/.test(name),
+    ),
+  );
+  const saved = JSON.parse(await readFile(journal, "utf8"));
+  const stored = saved.changes[change.change_ref.split("/").at(-1)];
+  assert.equal(stored.observed_effect.child_absent, true);
+  delete stored.child_absent_read;
+  await writeFile(journal, JSON.stringify(saved), { mode: 0o600 });
   assert.equal(await attribution(), "agent");
   controller.unread = true;
   await callOk(client, "get_native_change", change);
