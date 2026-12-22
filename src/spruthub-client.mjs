@@ -8796,11 +8796,20 @@ export function codeShownRedacted(source) {
 
 export function redactSensitiveText(text, role = "data") {
   const containsCredential =
-    /\bBearer\s+[^\s;"'<>]+/i.test(text) ||
+    // Not `Bearer ${name}`: a template names the token and does not hold it.
+    /\bBearer\s+(?!\$\{)[^\s;"'<>]+/i.test(text) ||
+    // An OAuth header value: a token has digits, the words after OAuth none.
+    /\bOAuth\s+(?=[\w.~+/=-]*\d)(?=[\w.~+/=-]*[a-z])[\w.~+/=-]{20,}/i.test(
+      text,
+    ) ||
+    containsBasicCredentials(text) ||
     // A URL with a user name and password, as in a BLOCK request.
     /\b[a-z][a-z\d+.-]*:\/\/[^\s/?#@:]+:[^\s/?#@]+@/i.test(text) ||
     // A Telegram Bot API URL path carrying a bot token (/bot<id>:<secret>).
     /\/bot\d{5,}:[A-Za-z0-9_-]{20,}/i.test(text) ||
+    // The token itself, wherever the code keeps it: the bot's number, a colon
+    // and 35 characters.
+    /(?<!\d)\d{6,12}:[\w-]{35}(?![\w-])/.test(text) ||
     // A link whose query carries a login code, token or key, as the hub
     // user's login link …/user/login?code=… (owner's hub, 2026-10-12).
     /\b[a-z][a-z\d+.-]*:\/\/[^\s"'<>]*[?&;](?:code|token|access_token|auth|key|api_?key|secret|password|passwd|pass|pin)=[^&\s"'<>#]/i.test(
@@ -8819,8 +8828,46 @@ export function redactSensitiveText(text, role = "data") {
     // not once from each WIFI:. A name such as Home_WIFI: stays inside it.
     /\bWIFI:(?:(?:(?!\bWIFI:)[^;])*;)*?P:[^;]/.test(text) ||
     containsLabelledKeyMaterial(text) ||
+    // A declaration of the hub's API calls nothing; a call in its comments
+    // is an example.
+    (role !== "typescript_declarations" && containsHeaderSecret(text)) ||
     containsSensitiveAssignment(text, role);
   return containsCredential ? "[REDACTED]" : text;
+}
+
+// Basic <base64 of user:password>. The word before other text («Basic
+// automation») decodes to no such pair.
+function containsBasicCredentials(text) {
+  for (const [, value] of text.matchAll(
+    /\bBasic\s+([A-Za-z\d+/]{4,}={0,2})/gi,
+  )) {
+    const pair = Buffer.from(value, "base64").toString("utf8");
+    if (pair.includes(":") && !/[\p{C}\uFFFD]/u.test(pair)) return true;
+  }
+  return false;
+}
+
+// A header's name and value as two strings: .header("X-API-Key", "…"),
+// headers.set("Authorization", "…"), ["X-API-Key", "…"], also inside a
+// string of code (\"). The name says that the value is a secret; a value
+// joined with something else or put in by a template is not held here. Where
+// nothing but the name tells that it is a header, words after it are not
+// taken for a value: a list of header names has them.
+const HEADER_PAIR =
+  /(?:(headers?(?:\s*\.\s*(?:set|append|add|put))?)\s*)?[([]\s*\\?(["'`])([\w-]{1,64})\\?\2\s*,\s*\\?(["'`])([^"'`\\\r\n]+)\\?\4\s*[,)\]]/gi;
+
+function containsHeaderSecret(text) {
+  for (const [, call, , name, , value] of text.matchAll(HEADER_PAIR)) {
+    if (!isSensitiveAssignmentKey(name) || value.includes("${")) continue;
+    if (
+      call !== undefined ||
+      (/^(?:authorization|[a-z\d]+(?:-[a-z\d]+)+)$/i.test(name) &&
+        !/^[a-z]+(?:-[a-z]+)*$/i.test(value))
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // A key under a label that names a key or code: the label, : or =, then
