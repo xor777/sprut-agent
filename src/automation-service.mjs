@@ -101,6 +101,7 @@ import {
   writeRejection,
 } from "./change-refs.mjs";
 import {
+  compareGroupDepth,
   groupsBeforeTheirLamps,
   restoreChangesResult,
   restoreFailureItem,
@@ -123,7 +124,6 @@ import {
   commandCharacteristic,
   commandDevice,
   DEVICE_COMMAND_CONCURRENCY,
-  DEVICE_OFFLINE_WARNING,
   deviceCommandFailure,
   deviceCommandName,
   deviceCommandOutcome,
@@ -782,18 +782,21 @@ export class AutomationService {
     const draft = kind.prepare
       ? await kind.prepare(this, input)
       : await nativeValueDraft(this, kind, input);
-    if (nativeValueAlreadyDesired(draft)) {
-      const offline =
+    // An offline device shows its last known value: it is sent the command.
+    if (
+      nativeValueAlreadyDesired(draft) &&
+      !(
         kind.command &&
         (await readTargetAccessory(this, draft.fields.target.aId))?.online ===
-          false;
+          false
+      )
+    ) {
       return {
         status: "already_desired",
         operation: input.operation,
         target_ref: input.target_ref,
         ...(kind.optionKey ? { option_key: input.option_key } : {}),
         observed_value: draft.value,
-        ...(offline ? { warnings: [DEVICE_OFFLINE_WARNING] } : {}),
         native_write_sent: false,
         // The characteristic command no-op has never reported ownership.
         ...(kind.command ? {} : { owned_change_created: false }),
@@ -2912,8 +2915,8 @@ export class AutomationService {
   // decides each of its commands. Each command goes through the same journal
   // record and apply lifecycle as prepare → apply. The call is one group:
   // its changes share group_id, so one restore puts back the whole request,
-  // each value as it was before the call. A lamp group's on/off that some of
-  // its lamps did not take goes to those lamps directly (#settleGroup).
+  // each value as it was before the call. Commands to lamp groups go before
+  // the others (#runLampGroups).
   async sendDeviceCommands({ home_ref: homeRef, commands, reason }) {
     parseConfiguredHomeRef(homeRef, this.hubSerial);
     const targets = parseDeviceCommandTargets(commands, this.hubSerial);
@@ -2922,28 +2925,35 @@ export class AutomationService {
         ...new Set(targets.map(({ aId }) => aId)),
       ]);
       const changes = await this.#readJournalBeforeWrite();
-      const items = await this.#validateDeviceCommands(
-        commands,
-        targets,
-        devices,
-      );
+      const items = this.#validateDeviceCommands(commands, targets, devices);
       const run = {
         changes,
         devices,
-        commanded: new Set(
-          items.map(({ draft }) => serviceKey(draft.fields.target)),
+        // What the call asks of each characteristic, by its commands, then
+        // also of the lamps of its groups.
+        asked: new Map(
+          items.map(({ draft }) => [
+            nativeTargetKey(draft.fields.target),
+            draft.requested.value,
+          ]),
         ),
         homeRef,
         reason,
         groupId: this.store.newId(),
+        count: commands.length,
         results: [],
         readbacks: new Map(),
       };
-      await mapWithConcurrency(
-        deviceCommandRuns(items.filter(({ sameWriteAs }) => !sameWriteAs)),
-        DEVICE_COMMAND_CONCURRENCY,
-        (device) => this.#runDeviceCommands(device, run),
-      );
+      const toSend = items.filter(({ sameWriteAs }) => !sameWriteAs);
+      for (const item of toSend) {
+        const { target } = item.draft.fields;
+        const { accessory } = devices.get(target.aId);
+        item.isGroup = mayBeLampGroup(accessory, target);
+      }
+      const groups = toSend.filter(({ isGroup }) => isGroup);
+      const rest = toSend.filter(({ isGroup }) => !isGroup);
+      if (groups.length > 0) await this.#runLampGroups(groups, rest, run);
+      else await this.#runDevices(rest, run);
       for (const { index, sameWriteAs, shown, note } of items) {
         if (!sameWriteAs) continue;
         run.results[index] = {
@@ -2983,7 +2993,7 @@ export class AutomationService {
     }
   }
 
-  async #validateDeviceCommands(commands, targets, devices) {
+  #validateDeviceCommands(commands, targets, devices) {
     const items = [];
     const invalid = [];
     for (const [index, command] of commands.entries()) {
@@ -3086,203 +3096,243 @@ export class AutomationService {
         invalid.sort((left, right) => left.index - right.index),
       );
     }
-    // A level write switches an off lamp on, so a level sent before this
-    // call's off of a lamp that is already off would light it for a moment
-    // (2026-10-13-lamp-logic-undo, 1 and F9): that level is not sent.
-    for (const item of items) {
-      if (!item.onTarget) continue;
-      const off = items.find(
-        ({ draft }) =>
-          nativeTargetKey(draft.fields.target) ===
-          nativeTargetKey(item.onTarget),
-      );
-      item.lampKeptOff =
-        off?.draft.requested.value === false &&
-        lampOnState(devices.get(item.onTarget.aId), item.onTarget)?.value
-          .value === false;
-    }
     return items;
   }
 
+  #runDevices(items, run) {
+    return mapWithConcurrency(
+      deviceCommandRuns(items, run),
+      DEVICE_COMMAND_CONCURRENCY,
+      async (device) => {
+        const pending = await this.#sendInTurn(device, run);
+        if (pending.length === 0) return;
+        const readback = await this.#readCommandDevice(device.aId);
+        run.readbacks.set(device.aId, readback);
+        for (const item of pending) {
+          await this.#settleCommand(item, run, () =>
+            this.#commandState(item.sent.change, commandDevice(readback)),
+          );
+        }
+      },
+    );
+  }
+
   // One device's commands one after another, each sent after the hub
-  // answered the one before; then one read of the device decides each
-  // command sent.
-  async #runDeviceCommands({ aId, items }, run) {
+  // answered the one before; resolves to those a read is to decide.
+  async #sendInTurn({ items }, run) {
     const pending = [];
     let written = false;
     for (const item of items) {
-      // The links of a lamp group are read while its command is under way.
-      const links = this.#groupLinks(
-        run.devices.get(aId)?.accessory,
-        item.draft.fields.target,
-      );
-      links?.catch(() => {});
       const outcome = await this.#sendDeviceCommand(item, run, written);
       written ||= outcome.sent;
-      if (outcome.pending) pending.push({ ...outcome.pending, links });
+      item.sent = outcome.pending;
+      if (item.sent) pending.push(item);
       else run.results[item.index] = outcome.result;
     }
-    if (pending.length === 0) return;
-    const [readback] = await Promise.all([
-      this.#readCommandDevice(aId),
-      ...pending.map((command) => this.#settleGroup(command, run)),
-    ]);
-    run.readbacks.set(aId, readback);
-    for (const command of pending) {
-      const { item, change, acknowledged, shown } = command;
-      try {
-        run.results[item.index] = {
-          ...shown,
-          ...deviceCommandOutcome(
-            await this.#reconcileValueAfterWrite(
-              change,
-              "apply",
-              acknowledged,
-              async () => {
-                if (command.error) throw command.error;
-                return this.#commandState(
-                  change,
-                  commandDevice(readback),
-                  command.lamps,
-                );
-              },
-            ),
-          ),
-          ...item.earlierContext,
-        };
-      } catch (error) {
-        run.results[item.index] = {
-          ...shown,
-          ...deviceCommandFailure(change, error),
-          ...item.earlierContext,
-        };
-      }
-    }
+    return pending;
   }
 
-  // The characteristics a lamp group's characteristic is linked to now;
-  // undefined, at no cost, for any other.
-  #groupLinks(accessory, target) {
-    return mayBeLampGroup(accessory, target)
-      ? this.client.listLinks(target)
-      : undefined;
-  }
-
-  async #groupLamps(links) {
-    const targets = incomingLinks((await links) ?? []);
-    if (targets.length === 0) return undefined;
-    const devices = await this.#readCommandDevices([
-      ...new Set(targets.map(({ target }) => target.aId)),
-    ]);
-    return targets.map(({ target }) =>
-      groupLamp(this.hubSerial, devices.get(target.aId), target),
-    );
-  }
-
-  // The lamps of a lamp group after its command. The hub passes a value the
-  // group already shows to no lamp (2026-12-22-live-outcomes), so an on/off
-  // goes directly to each lamp that lacks it, except one with its own
-  // command in this call. A level is not sent directly: it would switch an
-  // off lamp on.
-  async #settleGroup(command, run) {
-    const { change, links } = command;
+  async #settleCommand(item, run, read) {
+    const { change, acknowledged, shown } = item.sent;
+    let outcome;
     try {
-      const lamps = await this.#groupLamps(links);
-      if (!lamps) return;
-      for (const lamp of lamps) {
-        lamp.ownCommand = run.commanded.has(serviceKey(lamp.target));
-      }
-      if (change.contract.type === "On") {
-        await this.#switchLamps(
-          lampGroupOutcome(lamps, change).lagging,
+      outcome = deviceCommandOutcome(
+        await this.#reconcileValueAfterWrite(
           change,
-          run,
-        );
-      }
-      command.lamps = lamps;
-    } catch (error) {
-      command.error = error;
-    }
-  }
-
-  async #switchLamps(lamps, change, run) {
-    const value = change.requested_value.value;
-    const items = lamps.flatMap((lamp, index) => {
-      const input = {
-        operation: "characteristic_value",
-        target_ref: lamp.ref,
-        value,
-      };
-      try {
-        const inspected = inspectedCommandValue(lamp.accessory, lamp.target);
-        return [
-          {
-            index,
-            // Just read: an earlier command to this lamp holds nothing back.
-            command: { ...input, resend_unconfirmed: true },
-            input,
-            draft: characteristicValueDraft(input, inspected),
-            name: lamp.name,
-            onTarget: null,
-            shown: {},
-            journal: { group_change_id: change.id },
-          },
-        ];
-      } catch {
-        // Not read or not writable: told as unconfirmed.
-        return [];
-      }
-    });
-    const direct = {
-      ...run,
-      devices: new Map(),
-      results: [],
-      readbacks: new Map(),
-    };
-    await mapWithConcurrency(
-      deviceCommandRuns(items),
-      DEVICE_COMMAND_CONCURRENCY,
-      (device) => this.#runDeviceCommands(device, direct),
-    );
-    for (const { index } of items) {
-      const lamp = lamps[index];
-      const readback = direct.readbacks.get(lamp.target.aId);
-      Object.assign(
-        lamp,
-        readback && groupLamp(this.hubSerial, readback, lamp.target),
-        { sentDirectly: direct.results[index].sent },
+          "apply",
+          acknowledged,
+          read,
+        ),
       );
+    } catch (error) {
+      outcome = deviceCommandFailure(change, error);
     }
+    run.results[item.index] = { ...shown, ...outcome, ...item.earlierContext };
   }
 
-  // What a device command is decided by: its characteristic, and whether the
-  // devices it is for have the value (undelivered: why they may not).
-  #commandState(change, accessory, lamps, options) {
+  // A lamp group shows its last changed lamp, and the hub passes a value the
+  // group already shows to no lamp (2026-12-22-live-outcomes). So the
+  // commands to groups go first, and what their lamps show then decides: an
+  // on/off goes directly to each lamp that lacks it, in one run with the
+  // call's other commands. A lamp named by the call itself, or by a group
+  // inside this one, is asked for that value and left out of this group's
+  // outcome. A level is not sent directly: it would switch an off lamp on.
+  async #runLampGroups(items, rest, run) {
+    const groups = items.map((item) => {
+      const { target } = item.draft.fields;
+      const links = this.client.listLinks(target);
+      links.catch(() => {});
+      return { item, target, links };
+    });
+    await mapWithConcurrency(
+      deviceCommandRuns(items, run),
+      DEVICE_COMMAND_CONCURRENCY,
+      (device) => this.#sendInTurn(device, run),
+    );
+    const { asked, readbacks } = run;
+    const sent = groups.filter(({ item }) => item.sent);
+    await Promise.all(
+      sent.flatMap((group) => [
+        this.#readOnce(group.target.aId, readbacks),
+        this.#readGroupLamps(group, readbacks).catch((error) => {
+          Object.assign(group, { error, lamps: [], reached: new Set() });
+        }),
+      ]),
+    );
+    for (const { item, target } of sent) {
+      item.sent.change.lamp_group_depth = sent.filter(({ reached }) =>
+        reached.has(nativeTargetKey(target)),
+      ).length;
+    }
+    sent.sort(({ item: left }, { item: right }) =>
+      compareGroupDepth(left.sent.change, right.sent.change),
+    );
+    const own = new Map(asked);
+    const contested = new Set();
+    for (const { item, lamps } of sent) {
+      const { value } = item.draft.requested;
+      for (const key of lamps.map(nativeTargetKey)) {
+        if (own.has(key)) continue;
+        if (asked.has(key) && asked.get(key) !== value) contested.add(key);
+        asked.set(key, value);
+      }
+    }
+    const direct = [];
+    for (const { item, lamps } of sent) {
+      const { change } = item.sent;
+      const { value } = change.requested_value;
+      change.lamps_apart = [];
+      for (const lamp of this.#shownLamps(lamps, readbacks)) {
+        const key = nativeTargetKey(lamp.target);
+        if (asked.get(key) !== value) change.lamps_apart.push(lamp.ref);
+        else if (
+          change.contract.type === "On" &&
+          !own.has(key) &&
+          lamp.value !== value &&
+          lamp.inspected
+        ) {
+          own.set(key, value);
+          // Just read: an earlier command to this lamp holds nothing back.
+          const input = { target_ref: lamp.ref, value };
+          direct.push({
+            index: run.count + direct.length,
+            command: { ...input, resend_unconfirmed: true },
+            input: { operation: "characteristic_value", ...input },
+            draft: {
+              ...characteristicValueDraft(input, lamp.inspected),
+              // Moved by another group of the call, it is undone as this one.
+              ...(contested.has(key) ? { value: change.baseline_value } : {}),
+            },
+            name: lamp.name,
+          });
+        }
+      }
+    }
+    for (const { item } of sent) await this.#trySave(item.sent.change);
+    await this.#runDevices([...direct, ...rest], run);
+    for (const { item, target, lamps, error } of sent) {
+      await this.#settleCommand(item, run, () => {
+        if (error) throw error;
+        return this.#commandState(
+          item.sent.change,
+          commandDevice(readbacks.get(target.aId)),
+          this.#shownLamps(lamps, readbacks),
+        );
+      });
+    }
+    // The direct ones are told by their groups.
+    run.results.length = run.count;
+  }
+
+  // Sets on a group ({ target, links }) its lamps by the links the hub has
+  // now, those of the groups inside it included, each once (lamps), and all
+  // it reaches (reached), reading each device once into reads.
+  async #readGroupLamps(group, reads) {
+    const reached = new Set([nativeTargetKey(group.target)]);
+    const lampsOf = async (links) => {
+      const inside = incomingLinks(await links);
+      const lamps = await mapWithConcurrency(
+        inside.filter(({ target }) => {
+          const key = nativeTargetKey(target);
+          return !reached.has(key) && reached.add(key);
+        }),
+        DEVICE_COMMAND_CONCURRENCY,
+        async ({ target }) => {
+          const { accessory } = await this.#readOnce(target.aId, reads);
+          const own = mayBeLampGroup(accessory, target)
+            ? await lampsOf(this.client.listLinks(target))
+            : undefined;
+          // A lamp's own links lead only out, to its groups.
+          return own ?? target;
+        },
+      );
+      return inside.length > 0 ? lamps.flat() : undefined;
+    };
+    group.reached = reached;
+    group.lamps = (await lampsOf(group.links)) ?? [];
+  }
+
+  #readOnce(aId, reads) {
+    if (!reads.has(aId)) {
+      const reading = this.#readCommandDevice(aId).then((read) => {
+        reads.set(aId, read);
+        return read;
+      });
+      reads.set(aId, reading);
+    }
+    return reads.get(aId);
+  }
+
+  #shownLamps(lamps, reads) {
+    return lamps.map((target) =>
+      groupLamp(this.hubSerial, reads.get(target.aId), target),
+    );
+  }
+
+  // What a device command is decided by: the value of its characteristic,
+  // or, for a lamp group, of its lamps (lampGroupOutcome), and whether the
+  // devices it is for have it (undelivered: why they may not).
+  #commandState(
+    change,
+    accessory,
+    lamps = [],
+    { expected = change.requested_value, ...options } = {},
+  ) {
     const state = characteristicValueState(
       change,
       commandCharacteristic(accessory, change.target).control,
       options,
     );
-    const { lamp_group: lampGroup } = lamps
-      ? lampGroupOutcome(lamps, change)
-      : {};
+    const { lamp_group: lampGroup, ...outcome } =
+      lamps.length > 0
+        ? lampGroupOutcome(lamps, change, expected, state.value)
+        : {};
+    if (lampGroup) change.lamp_group = lampGroup;
+    const reason = lampGroup
+      ? lampGroup.unconfirmed && "group_members_not_converged"
+      : accessory.online === false && "device_offline";
     return {
       ...state,
-      lampGroup,
-      undelivered: lampGroup?.unconfirmed
-        ? "group_members_not_converged"
-        : accessory.online === false
-          ? "device_offline"
-          : undefined,
+      ...outcome,
+      accessory,
+      lamps,
+      undelivered: reason ? { conflict_reason: reason } : undefined,
     };
   }
 
   async #readCommandState(change, options) {
-    const accessory = await this.client.getAccessory(change.target.aId);
+    const { target } = change;
+    const accessory = await this.client.getAccessory(target.aId);
+    const group = { target, lamps: [] };
+    const reads = new Map();
+    if (mayBeLampGroup(accessory, target)) {
+      group.links = this.client.listLinks(target);
+      await this.#readGroupLamps(group, reads);
+    }
     return this.#commandState(
       change,
       accessory,
-      await this.#groupLamps(this.#groupLinks(accessory, change.target)),
+      this.#shownLamps(group.lamps, reads),
       options,
     );
   }
@@ -3294,7 +3344,7 @@ export class AutomationService {
   // и уровня») says so, and that switch is journaled in the call's group,
   // so undo puts it back too. The results are already final: a lamp whose
   // On was not read back gets no warning, note or journal entry.
-  async #settleLamps(items, devices, { results, readbacks, ...run }) {
+  async #settleLamps(items, devices, { results, readbacks, asked, ...run }) {
     const switched = new Set();
     for (const { index, onTarget, name } of items) {
       const result = results[index];
@@ -3315,10 +3365,7 @@ export class AutomationService {
         before === undefined ||
         valuesEqual(on.value, before) ||
         switched.has(serviceKey(onTarget)) ||
-        items.some(
-          ({ draft }) =>
-            nativeTargetKey(draft.fields.target) === nativeTargetKey(onTarget),
-        )
+        asked.has(nativeTargetKey(onTarget))
       ) {
         continue;
       }
@@ -3439,16 +3486,14 @@ export class AutomationService {
         written && !draft.alwaysSend
           ? await prepareCharacteristicValue(this, input)
           : draft;
-      if (nativeValueAlreadyDesired(current)) {
-        const offline =
-          devices.get(draft.fields.target.aId)?.accessory?.online === false;
+      // An offline device shows its last known value.
+      const { accessory } = devices.get(draft.fields.target.aId) ?? {};
+      if (nativeValueAlreadyDesired(current) && accessory?.online !== false) {
         return {
           sent: false,
           result: {
             ...shown,
-            ...(offline
-              ? { status: "uncertain", warning: DEVICE_OFFLINE_WARNING }
-              : { status: "already_desired" }),
+            status: "already_desired",
             sent: false,
             observed_value: current.value.value,
             change_ref: null,
@@ -3462,7 +3507,8 @@ export class AutomationService {
         group_index: index,
         ...(onTarget ? { lamp_level: true } : {}),
         ...(name ? { target_name: name } : {}),
-        ...item.journal,
+        // Undone before the call's lamps (groupsBeforeTheirLamps).
+        ...(item.isGroup ? { lamp_group_depth: 1 } : {}),
       });
       const acknowledged = await this.#writeRecordedValue(change, draft.value);
       return {
@@ -3544,8 +3590,8 @@ export class AutomationService {
     }
     const phase = nativeValueLifecycle(change).phase;
     if (phase === "right_lost" || phase === "apply_proven") {
-      const current =
-        currentState?.value ?? (await this.#readNativeValue(change));
+      const state = currentState ?? (await this.#readNativeValueState(change));
+      const { value: current } = state;
       const provenOwnershipLoss = await this.#finishObservedValueOwnershipLoss(
         change,
         current,
@@ -3555,7 +3601,7 @@ export class AutomationService {
         await this.#finishSentValueOwnershipLoss(change, current);
       if (provenSentWithoutOwnership) return provenSentWithoutOwnership;
       if (phase === "right_lost") return publicStoredNativeChange(change);
-      return this.#observeProvenNativeValue(change, current);
+      return this.#observeProvenNativeValue(change, state);
     }
     await nativeValueKind(change.kind).recheck?.(this, change);
     const { value: current, contract } =
@@ -3649,9 +3695,12 @@ export class AutomationService {
       if (!ownerConflict) {
         state = read
           ? await read()
-          : direction === "apply" && nativeValueKind(change.kind).command
-            ? await this.#readCommandState(change, { requireWrite })
-            : await this.#readNativeValueState(change, { requireWrite });
+          : await this.#readNativeValueState(change, {
+              requireWrite,
+              ...(direction === "restore"
+                ? { expected: change.baseline_value }
+                : {}),
+            });
       }
     } catch (error) {
       if (
@@ -3699,12 +3748,11 @@ export class AutomationService {
       change.requested_value = current;
     }
     if (storedAs || valuesEqual(current, expected)) {
-      const completedStatus =
-        direction === "restore"
+      const completedStatus = state.undelivered
+        ? "uncertain"
+        : direction === "restore"
           ? "restored"
-          : state.undelivered
-            ? "uncertain"
-            : "applied";
+          : "applied";
       const verificationResult =
         direction === "restore"
           ? "baseline_value_observed"
@@ -3712,12 +3760,12 @@ export class AutomationService {
       return {
         direction,
         outcome: "expected_observed",
+        ...state,
         current,
         contract,
         result: await this.#finishNative(change, completedStatus, current, {
-          ...(direction === "apply"
-            ? { applied_value_observed: true, ...deliveryFields(state) }
-            : {}),
+          ...(direction === "apply" ? { applied_value_observed: true } : {}),
+          ...state.undelivered,
           last_verification: freshVerification(verificationResult),
           ...(!acknowledged ? { recovered_after_uncertain_write: true } : {}),
         }),
@@ -3768,7 +3816,7 @@ export class AutomationService {
       last_verification: freshVerification(verificationResult),
       ...withoutLaterChange(change),
       ...(state.undelivered
-        ? deliveryFields(state)
+        ? state.undelivered
         : acknowledged
           ? {
               conflict_reason:
@@ -3854,9 +3902,9 @@ export class AutomationService {
       const pending = await this.#reconcilePendingValueChange(change);
       if (pending) return pending.result;
     }
-    let current;
+    let state;
     try {
-      current = await this.#readNativeValue(change);
+      state = await this.#readNativeValueState(change);
     } catch (error) {
       if (
         error instanceof SprutHubError &&
@@ -3868,6 +3916,7 @@ export class AutomationService {
         verification: failedVerification(error),
       });
     }
+    const { value: current } = state;
     const phase = nativeValueLifecycle(change).phase;
     if (phase === "restore_completed") {
       return this.#recordNativeObservation(
@@ -3891,7 +3940,7 @@ export class AutomationService {
     );
     if (sentWithoutOwnership) return sentWithoutOwnership;
     if (phase === "apply_proven" || nativeValueProvenApply(change)) {
-      return this.#observeProvenNativeValue(change, current);
+      return this.#observeProvenNativeValue(change, state);
     }
     return this.#recordNativeObservation(
       change,
@@ -3928,8 +3977,12 @@ export class AutomationService {
         ),
       );
       const results = [];
+      // What the lamps of each call's groups showed before they were undone.
+      const shown = new Map();
       for (const change of ordered) {
-        results.push(await this.#restoreEntry(change));
+        const call = change.group_id ?? change.id;
+        if (!shown.has(call)) shown.set(call, new Map());
+        results.push(await this.#restoreEntry(change, shown.get(call)));
       }
       return restoreChangesResult(configuredHomeRef(this.hubSerial), results);
     });
@@ -3971,7 +4024,7 @@ export class AutomationService {
     return [...entries.values()];
   }
 
-  async #restoreEntry(listed) {
+  async #restoreEntry(listed, shownBefore) {
     let change;
     try {
       // Read again: restoring an earlier item may have updated this record.
@@ -3984,7 +4037,7 @@ export class AutomationService {
       restoreIntentAt: restoreIntentTime(change),
     };
     try {
-      const result = await this.#restoreNative(change);
+      const result = await this.#restoreNative(change, { shownBefore });
       return restoreItem(change, result, before);
     } catch (error) {
       return restoreFailureItem(change, error);
@@ -4053,7 +4106,7 @@ export class AutomationService {
         );
       }
       return this.#undoOrUnknown(change, () =>
-        this.#restoreValueChange(change),
+        this.#restoreValueChange(change, options),
       );
     }
     if (change.kind === "logic_assignment") {
@@ -6859,11 +6912,10 @@ export class AutomationService {
   }
 
   async #readNativeValueState(change, options = {}) {
-    return nativeValueKind(change.kind).read(this, change, options);
-  }
-
-  async #readNativeValue(change, options = {}) {
-    return (await this.#readNativeValueState(change, options)).value;
+    const kind = nativeValueKind(change.kind);
+    return kind.command
+      ? this.#readCommandState(change, options)
+      : kind.read(this, change, options);
   }
 
   // A refusal here comes before the intent is saved, so the record stays as
@@ -6876,7 +6928,9 @@ export class AutomationService {
     return nativeValueKind(change.kind).write(this, change, value);
   }
 
-  async #restoreValueChange(change) {
+  // shownBefore: what the lamps showed before this restore undid the groups
+  // of their call; a lamp or group they moved is judged by that.
+  async #restoreValueChange(change, { shownBefore = new Map() } = {}) {
     const lifecycle = nativeValueLifecycle(change);
     if (lifecycle.phase === "restore_completed") {
       return publicStoredNativeChange(change);
@@ -6888,14 +6942,15 @@ export class AutomationService {
       });
       if (pending) {
         if (!valueRestoreGoesOn(change, pending)) return pending.result;
-        currentState = { value: pending.current, contract: pending.contract };
+        currentState = { ...pending, value: pending.current };
       }
     }
-    const { value: current, contract } =
+    const state =
       currentState ??
       (await this.#readNativeValueState(change, {
         requireWrite: true,
       }));
+    const { value: current, contract, accessory, lamps = [] } = state;
     const restoration = nativeValueRestoration({ ...change, contract });
     if (!restoration.supported) {
       throw new SprutHubError(
@@ -6905,9 +6960,6 @@ export class AutomationService {
         "get_native_change",
       );
     }
-    const accessory = nativeValueKind(change.kind).command
-      ? await this.client.getAccessory(change.target.aId)
-      : undefined;
     // A lamp's level is never written back, nor offered for resend
     // (LAMP_LEVEL_LIMITATION); a record without lamp_level (from before it,
     // or whose device read the hub refused when it was made) is judged by
@@ -6943,7 +6995,7 @@ export class AutomationService {
     }
     // An offline device shows its last known values, which say nothing of
     // its state now: nothing is decided or written for it.
-    if (accessory?.online === false) {
+    if (accessory?.online === false && lamps.length === 0) {
       return {
         ...publicNativeChange(change, current),
         restore_outcome: {
@@ -6956,15 +7008,24 @@ export class AutomationService {
     }
     const later = await this.#laterOwnedValueChange(change, current);
     if (later) return this.#finishLaterOwnedValueChange(change, later, current);
+    const before = valueBefore(change, state, shownBefore);
     if (valuesEqual(current, change.baseline_value)) {
-      return this.#finishNative(change, "restored", current, {
+      const result = await this.#finishNative(change, "restored", current, {
         last_verification: freshVerification("baseline_value_observed"),
         ...(nativeIntentDirection(change) === "restore"
           ? { recovered_after_uncertain_write: true }
           : {}),
       });
+      // Put back by the undo of its group, not by someone else.
+      return !valuesEqual(before, current) &&
+        valuesEqual(before, change.requested_value)
+        ? { ...result, restore_outcome: { status: "restored" } }
+        : result;
     }
-    if (!valuesEqual(current, change.requested_value)) {
+    if (
+      !valuesEqual(before, change.requested_value) &&
+      (before === current || !valuesEqual(before, change.baseline_value))
+    ) {
       return this.#finishNative(change, "conflict", current, {
         conflict_reason: "manual_change",
         manual_change_observed: true,
@@ -6976,6 +7037,11 @@ export class AutomationService {
     await this.#settleLaterUnknownWrites(change);
     await this.#beforeNativeValueWrite(change, "restore");
     await this.#persistNativeIntent(change, "restoring", "restore");
+    for (const { ref, value } of lamps) {
+      if (!shownBefore.has(ref)) shownBefore.set(ref, value);
+    }
+    const read =
+      lamps.length > 0 ? () => this.#readUndoneGroup(change) : undefined;
     try {
       await this.#writeNativeValue(change, change.baseline_value);
       change.native_acknowledged = true;
@@ -6984,12 +7050,32 @@ export class AutomationService {
       if (!isUncertainWriteError(error)) {
         throw await this.#finishRefusedWrite(change, "applied", error, current);
       }
-      return this.#reconcileValueAfterWrite(change, "restore");
+      return this.#reconcileValueAfterWrite(change, "restore", false, read);
     }
-    return this.#reconcileValueAfterWrite(change, "restore", true);
+    return this.#reconcileValueAfterWrite(change, "restore", true, read);
   }
 
-  async #observeProvenNativeValue(change, current) {
+  // The lamps of a group after its undo was written, which reaches them no
+  // more surely than a command: each that lacks the value gets it directly.
+  async #readUndoneGroup(change) {
+    const options = { expected: change.baseline_value };
+    const state = await this.#readCommandState(change, options);
+    if (state.lagging.length === 0) return state;
+    await mapWithConcurrency(
+      state.lagging,
+      DEVICE_COMMAND_CONCURRENCY,
+      ({ target }) =>
+        // The read that follows tells which lamps still lack it.
+        this.#writeNativeValue(
+          { ...change, target },
+          change.baseline_value,
+        ).catch(() => {}),
+    );
+    return this.#readCommandState(change, options);
+  }
+
+  async #observeProvenNativeValue(change, state) {
+    const { value: current } = state;
     if (!valuesEqual(current, change.requested_value)) {
       const later = await this.#laterOwnedValueChange(change, current);
       if (later) {
@@ -7003,17 +7089,11 @@ export class AutomationService {
     }
     const ownerConflict = await this.#finishValueOwnerConflict(change, current);
     if (ownerConflict) return ownerConflict;
-    if (commandUndelivered(change)) {
-      const state = await this.#readCommandState(change);
-      return this.#finishNative(
-        change,
-        state.undelivered ? "uncertain" : "applied",
-        current,
-        {
-          ...deliveryFields(state),
-          last_verification: freshVerification("requested_value_observed"),
-        },
-      );
+    if (commandUndelivered(change) && state.undelivered) {
+      return this.#finishNative(change, "uncertain", current, {
+        ...state.undelivered,
+        last_verification: freshVerification("requested_value_observed"),
+      });
     }
     if (change.status === "applied") {
       return this.#recordNativeObservation(
@@ -8833,12 +8913,22 @@ function undoRewrites(change, other) {
   return scenarioFieldsOwned(change).some((field) => owned.includes(field));
 }
 
-// What a command's record keeps of whether its devices have the value.
-function deliveryFields({ lampGroup, undelivered }) {
-  return {
-    ...(lampGroup ? { lamp_group: lampGroup } : {}),
-    ...(undelivered ? { conflict_reason: undelivered } : {}),
-  };
+// The value an undo judges its change by (#restoreValueChange).
+function valueBefore(change, { value, lamps }, shownBefore) {
+  if (lamps?.length > 0) {
+    return lampGroupOutcome(
+      lamps.map((lamp) => ({
+        ...lamp,
+        value: shownBefore.get(lamp.ref) ?? lamp.value,
+      })),
+      change,
+      change.requested_value,
+      value,
+    ).value;
+  }
+  return shownBefore.has(change.target_ref)
+    ? { ...value, value: shownBefore.get(change.target_ref) }
+    : value;
 }
 
 // A result whose journal record could not be saved says so and how to

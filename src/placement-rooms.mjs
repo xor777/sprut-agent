@@ -60,7 +60,8 @@ export function tilesAfterRename(change) {
   const from = change.baseline_snapshot.name;
   const to = change.applied_snapshot?.name;
   if (change.status !== "applied" || to === from) return {};
-  const tiles = change.applied_snapshot.tiles ?? [];
+  // As last read: the owner may have given a tile a caption since.
+  const { tiles = [] } = change.observed_snapshot ?? change.applied_snapshot;
   if (tiles.every(({ name }) => name === to)) return {};
   const ref = ({ sId }) => `${change.target_ref}/service/${sId}`;
   return {

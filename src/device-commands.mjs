@@ -158,9 +158,9 @@ export async function mapWithConcurrency(items, limit, operation) {
 // lamp: a level write switches a lamp with «Связь включения и уровня» on,
 // so [On=false, Brightness=70] sent in that order ends on at 70
 // (2026-10-13-lamp-logic-undo, U2 and U4). A lamp already off gets no level
-// at all beside its off (lampKeptOff). Other commands keep the call's
-// order.
-export function deviceCommandRuns(items) {
+// at all beside its off (lampKeptOff): sent before it, the level would light
+// the lamp for a moment (F9). Other commands keep the call's order.
+export function deviceCommandRuns(items, { asked, devices, readbacks }) {
   const lampLevels = new Set(
     items
       .filter(({ onTarget }) => onTarget)
@@ -172,6 +172,14 @@ export function deviceCommandRuns(items) {
     lampLevels.has(serviceKey(draft.fields.target));
   const runs = new Map();
   for (const item of items) {
+    const { onTarget } = item;
+    item.lampKeptOff =
+      Boolean(onTarget) &&
+      asked.get(nativeTargetKey(onTarget)) === false &&
+      lampOnState(
+        readbacks.get(onTarget.aId) ?? devices.get(onTarget.aId),
+        onTarget,
+      )?.value.value === false;
     const run = runs.get(item.draft.fields.target.aId) ?? [];
     run.push(item);
     runs.set(item.draft.fields.target.aId, run);
@@ -239,38 +247,37 @@ export function characteristicRefOf(serial, { aId, sId, cId }) {
   return characteristicRef(serial, aId, sId, cId);
 }
 
-// A lamp of a group as its device read shows it.
-export function groupLamp(serial, read, target) {
-  const lamp = {
+// A lamp of a group as its device read shows it; not read, or without such a
+// characteristic, what it shows is unknown.
+export function groupLamp(serial, { accessory }, target) {
+  let inspected;
+  try {
+    inspected = inspectedCommandValue(accessory, target);
+  } catch {}
+  return {
     target,
     ref: characteristicRefOf(serial, target),
-    accessory: read.accessory,
-    offline: read.accessory?.online === false,
+    name: deviceCommandName(accessory, target),
+    offline: accessory?.online === false,
+    inspected,
+    value: inspected?.value.value,
   };
-  try {
-    lamp.name = deviceCommandName(read.accessory, target);
-    lamp.value = inspectedCommandValue(read.accessory, target).value.value;
-  } catch {
-    // Not read, or no such characteristic: what it shows is unknown.
-  }
-  return lamp;
+}
+
+export function deviceCommandsNext(homeRef, commands, reason) {
+  return {
+    tool: "send_device_commands",
+    arguments: { home_ref: homeRef, commands, reason },
+  };
 }
 
 export function resendDeviceCommandNext(homeRef, command, reason) {
-  return {
-    tool: "send_device_commands",
-    arguments: {
-      home_ref: homeRef,
-      commands: [
-        {
-          target_ref: command.target_ref,
-          value: command.value,
-          resend_unconfirmed: true,
-        },
-      ],
-      reason,
-    },
-  };
+  const { target_ref, value } = command;
+  return deviceCommandsNext(
+    homeRef,
+    [{ target_ref, value, resend_unconfirmed: true }],
+    reason,
+  );
 }
 
 export const DEVICE_COMMAND_STATUSES = {

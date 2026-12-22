@@ -172,29 +172,36 @@ function lampTook(value, requested, type) {
   );
 }
 
-// What the lamps of a group show after its command. A lamp with its own
-// command in the same call (own_command) answers for itself.
-export function lampGroupOutcome(lamps, { requested_value, contract }) {
-  const followers = lamps.filter(({ ownCommand }) => !ownCommand);
+// What a lamp group's change comes to, by its lamps. value: the one expected
+// once a lamp shows it, as the group itself shows whichever lamp changed
+// last; lagging: the lamps without it. The lamps the call asked for another
+// value (lamps_apart) answer for themselves.
+export function lampGroupOutcome(lamps, change, expected, shown) {
+  const followers = lamps.filter(
+    ({ ref }) => !change.lamps_apart?.includes(ref),
+  );
+  const { type } = change.contract;
   const lagging = followers.filter(
-    ({ value }) => !lampTook(value, requested_value.value, contract.type),
+    ({ value }) => !lampTook(value, expected.value, type),
   );
   const unconfirmed = followers.filter(
     (lamp) => lamp.offline || lagging.includes(lamp),
   );
+  const isOpposite =
+    type === "On" && lagging.every(({ value }) => value === !expected.value);
   return {
+    value:
+      followers.length === 0 || lagging.length < followers.length
+        ? expected
+        : isOpposite
+          ? { ...expected, value: !expected.value }
+          : shown,
     lagging,
     lamp_group: {
       lamps: lamps.length,
       confirmed: followers.length - unconfirmed.length,
       ...(followers.length < lamps.length
         ? { own_command: lamps.length - followers.length }
-        : {}),
-      ...(lamps.some(({ sentDirectly }) => sentDirectly)
-        ? {
-            sent_directly: lamps.filter(({ sentDirectly }) => sentDirectly)
-              .length,
-          }
         : {}),
       ...(unconfirmed.length > 0
         ? {

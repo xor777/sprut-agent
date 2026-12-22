@@ -18062,7 +18062,7 @@ test("status exposes failed fresh reads and clears stale configuration matches",
     name: "apply_native_change",
     arguments: { change_ref: characteristic.structuredContent.change_ref },
   });
-  hub.state.behavior.failNextCharacteristicGet = true;
+  hub.state.behavior.failNextAccessoryGet = true;
   const characteristicUnavailable = await client.callTool({
     name: "get_native_change",
     arguments: { change_ref: characteristic.structuredContent.change_ref },

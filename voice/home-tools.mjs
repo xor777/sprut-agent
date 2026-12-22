@@ -126,9 +126,10 @@ export class HomeTools {
     const toSend = plan.writes.filter(
       (write) =>
         write.force ||
+        // A group shows its last changed bulb: the server asks them all.
+        write.device.members ||
         offline.has(write.ref) ||
-        !sameValue(current.get(write.ref), write.value) ||
-        hasBulbApart(catalog, write, current, offline),
+        !sameValue(current.get(write.ref), write.value),
     );
     if (dryRun) {
       return {
@@ -284,11 +285,13 @@ export class HomeTools {
   }
 
   // Reads unconfirmed writes again after a pause; a value that has arrived
-  // by then, within the device's rounding, makes the write applied.
+  // by then, within the device's rounding, makes the write applied. What a
+  // group shows confirms nothing of its bulbs.
   async #confirmLate(catalog, outcomes) {
     const unconfirmed = [...outcomes].filter(
-      ([, result]) =>
+      ([write, result]) =>
         result.status === "uncertain" &&
+        !write.device.members &&
         result.sent !== false &&
         !isUndelivered(result),
     );
@@ -526,18 +529,6 @@ function closeEnough(current, write) {
   const distance =
     write.type === "Hue" ? Math.min(difference, 360 - difference) : difference;
   return distance <= (TOLERANCE[write.type] ?? 0);
-}
-
-// A group shows its last changed bulb: whether another one differs, or is
-// offline.
-function hasBulbApart(catalog, { device, type, value }, current, offline) {
-  return (
-    type === "On" &&
-    (device.members ?? []).some((id) => {
-      const ref = catalog.devices.get(id)?.writable.power?.ref;
-      return offline.has(ref) || !sameValue(current.get(ref), value);
-    })
-  );
 }
 
 // The hub shows the value, but the device is offline or bulbs of the group

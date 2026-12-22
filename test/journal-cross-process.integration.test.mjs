@@ -350,16 +350,14 @@ test("a status check in one dialog does not bring back a change the other dialog
 
   // The first dialog checks the change and its read of the lamp is slow.
   const from = hub.requests.length;
-  hub.delayReplies("characteristic.get", 700);
+  hub.delayReplies("accessory.get", 700);
   const check = call(first.client, "get_native_change", { change_ref: ref });
   await waitFor(
     () =>
-      hub.requests
-        .slice(from)
-        .some(({ method }) => method === "characteristic.get"),
+      hub.requests.slice(from).some(({ method }) => method === "accessory.get"),
     "the check reads the lamp",
   );
-  hub.delayReplies("characteristic.get", 0);
+  hub.delayReplies("accessory.get", 0);
 
   // Meanwhile the second dialog undoes it.
   const restored = await call(second.client, "restore_native_change", {

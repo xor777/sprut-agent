@@ -228,7 +228,6 @@ export const NATIVE_VALUE_KINDS = {
       isKnownCharacteristicSetting(change.contract?.type),
     inspect: inspectCharacteristicValue,
     prepare: prepareCharacteristicValue,
-    read: readCharacteristicValueState,
     write: (service, change, value) =>
       service.client.updateCharacteristic({
         ...change.target,
@@ -997,11 +996,6 @@ export function characteristicValueDraft(input, { fields, contract, value }) {
   };
 }
 
-export async function readCharacteristicValueState(service, change, options) {
-  const characteristic = await service.client.getCharacteristic(change.target);
-  return characteristicValueState(change, characteristic.control, options);
-}
-
 // The value and contract of a recorded characteristic change from a read of
 // its control, refused when the characteristic is no longer the one bound.
 export function characteristicValueState(
@@ -1635,8 +1629,8 @@ export async function readScenarioActive(
   };
 }
 
-export function nativeNameDraft(state, value, operation) {
-  const name = requiredHubName(value, operation, "value").trim();
+export function nativeNameDraft(state, value, operation, checked = String) {
+  const name = checked(requiredHubName(value, operation, "value").trim());
   return {
     ...state,
     // A name the hub would store as the current one changes nothing.
@@ -1669,16 +1663,17 @@ export async function inspectRoomName(service, input) {
 export async function prepareRoomName(service, input) {
   const draft = nativeNameDraft(
     await inspectRoomName(service, input),
-    roomNameWithinLimit(
-      requiredHubName(input.value, "room_name", "value").trim(),
-    ),
+    input.value,
     "room_name",
+    roomNameWithinLimit,
   );
   if (valuesEqual(draft.value, draft.requested)) return draft;
   // SprutHub's rule for two rooms with one name is unknown, so a namesake is
   // reported for the user to decide instead of being refused or ignored.
   const namesakes = (await service.client.listRooms()).rooms.filter(
-    ({ name }) => name === draft.requested.value,
+    ({ name }) =>
+      name === draft.requested.value ||
+      isHubStoredName(draft.requested.value, name),
   );
   if (namesakes.length === 0) return draft;
   return {
@@ -2074,6 +2069,7 @@ export function withoutLaterChange(change) {
 export function commandUndelivered(change) {
   return (
     change.status === "uncertain" &&
+    nativeIntentDirection(change) === "apply" &&
     nativeValueProvenApply(change) &&
     ["group_members_not_converged", "device_offline"].includes(
       change.conflict_reason,

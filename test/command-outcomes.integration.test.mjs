@@ -354,14 +354,14 @@ test("a group of groups reaches the lamps inside, and an inner group may be left
   const { hub, client } = await setup(t, chandelier({ group: true, on: [41] }));
   const outer = await makeGroup(client, "Вся кухня", [GROUP.aId, NEW_LAMP]);
   const all = [...LAMPS, NEW_LAMP];
-  const initial = lampsOn(hub, all);
 
   const lit = await send(client, [[outer, true]]);
   assert.equal(lit.status, "ok", JSON.stringify(lit));
   assert.deepEqual(lampsOn(hub, all), [true, true, true, true]);
   assert.equal(lit.results[0].lamp_group.confirmed, 4);
+  // The outer group showed off, and so do its lamps after the undo.
   assert.equal((await undo(client, lit)).status, "ok");
-  assert.deepEqual(lampsOn(hub, all), initial);
+  assert.deepEqual(lampsOn(hub, all), [false, false, false, false]);
 
   const apart = await send(client, [
     [GROUP_ON, false],
@@ -384,6 +384,16 @@ test("a lamp of two groups gets one direct write, and undo of both turns every l
   const restored = await undo(client, sent);
   assert.deepEqual(lampsOn(hub, all), [false, false, false, false]);
   assert.equal(restored.status, "ok", JSON.stringify(restored));
+
+  // Asked for opposite values, the lamp they share goes with the later one.
+  const apart = await send(client, [
+    [GROUP_ON, true],
+    [other, false],
+  ]);
+  assert.equal(apart.status, "ok", JSON.stringify(apart));
+  assert.deepEqual(lampsOn(hub, all), [true, false, true, false]);
+  await undo(client, apart);
+  assert.deepEqual(lampsOn(hub, all), [false, false, false, false]);
 
   // Both groups show on while the lamp they share is off.
   for (const aId of [41, 42, 43, NEW_LAMP]) setLamp(hub, aId, aId !== 42);

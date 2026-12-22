@@ -17,6 +17,10 @@ const CONFIRM_TRIES = 6;
 const CONFIRM_EVERY_MS = 250;
 // A notification does not wait longer for the values under it.
 const VALUES_WAIT_MS = 10_000;
+// Of the names in one complaint: an answer to a press takes 200 characters.
+const MAX_MISSED = 3;
+const NO_LINK = "нет связи.";
+const NOT_CONFIRMED = "хаб не подтвердил команду.";
 const UNITS = { lux: "лк", arcdegrees: "°", W: "Вт", V: "В", kWh: "кВт·ч" };
 
 // Raised when a conversation needs the changed tool: Codex gives it only to a
@@ -390,7 +394,7 @@ export class Remotes {
       commands: [{ target_ref: ref, value, resend_unconfirmed: true }],
       reason,
     });
-    const { status, sent_as } = results?.[0] ?? {};
+    const { status, sent_as, change_ref } = results?.[0] ?? {};
     const isSeen = status === "applied" || status === "already_desired";
     if (!isSeen && status !== "uncertain") {
       return `${label}: команда не прошла.`;
@@ -400,15 +404,19 @@ export class Remotes {
       before: sent?.before ?? point.current_value.value,
       // Brightness 0 goes as the lamp's off and leaves the brightness as is.
       isSeen: isSeen || sent_as !== undefined,
+      change_ref,
+      missed: missedBy(label, results[0]),
     });
     return undefined;
   }
 
   // After the last press in the queue: waits for the sent values to show and
-  // resolves to what did not.
+  // resolves to what did not. A group shows its last changed lamp, so of its
+  // lamps sprut-agent is asked again.
   async #settle(remote) {
     const isUnseen = (ref) => {
-      const { value, before, isSeen } = remote.sent.get(ref);
+      const { value, before, isSeen, missed } = remote.sent.get(ref);
+      if (missed) return true;
       const point = remote.points.get(ref);
       const now = point?.current_value.value;
       // Lamps round the percents they are given.
@@ -424,13 +432,32 @@ export class Remotes {
       if (remote.waiting > 1 || unseen().length === 0) break;
       await sleep(CONFIRM_EVERY_MS, null, { signal: this.#bot.signal });
       await this.#read(remote, unseen());
+      for (const ref of unseen()) {
+        const sent = remote.sent.get(ref);
+        if (!sent.missed) continue;
+        const change = await this.#bot.callTool(
+          remote.chatId,
+          "get_native_change",
+          { change_ref: sent.change_ref },
+        );
+        if (!change.error) sent.missed = missedBy(labelOf(remote, ref), change);
+      }
     }
     if (remote.waiting > 1) return undefined;
     await this.#read(remote);
-    const labels = new Set(unseen().map((ref) => labelOf(remote, ref)));
-    return labels.size > 0
-      ? `${[...labels].join(", ")}: хаб не подтвердил команду.`
-      : undefined;
+    const missed = unseen().flatMap(
+      (ref) =>
+        remote.sent.get(ref).missed ?? [[NOT_CONFIRMED, labelOf(remote, ref)]],
+    );
+    const texts = [];
+    for (const [text, found] of Map.groupBy(missed, ([text]) => text)) {
+      const names = [...new Set(found.map(([, name]) => name))];
+      const more = names.length - MAX_MISSED;
+      texts.push(
+        `${names.slice(0, MAX_MISSED).join(", ")}${more > 0 ? ` и ещё ${more}` : ""}: ${text}`,
+      );
+    }
+    return texts.length > 0 ? texts.join(" ") : undefined;
   }
 
   async #readPoint(remote, ref) {
@@ -477,6 +504,20 @@ export class Remotes {
       })
       .catch((error) => this.#bot.logger(`[telegram] ${error?.message}`));
   }
+}
+
+// What the hub shows as sent but did not reach, as [what is wrong, name]:
+// lamps of a group by their own names, or the device itself, also one that
+// could not be read.
+function missedBy(label, { status, ...result }) {
+  const { lamp_group, conflict_reason, observed_value } = result;
+  if (status !== "uncertain") return undefined;
+  if (conflict_reason === "device_offline") return [[NO_LINK, label]];
+  if (observed_value === undefined) return [[NOT_CONFIRMED, label]];
+  return lamp_group?.unconfirmed?.map(({ name, device_offline }) => [
+    device_offline ? NO_LINK : NOT_CONFIRMED,
+    name?.split(" / ")[0] ?? label,
+  ]);
 }
 
 // Why a remote cannot have this ref, for the model.

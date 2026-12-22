@@ -9,7 +9,10 @@ import {
   isDashboardChangeKind,
   publicDashboardChange,
 } from "./dashboard-changes.mjs";
-import { DEVICE_OFFLINE_WARNING } from "./device-commands.mjs";
+import {
+  DEVICE_OFFLINE_WARNING,
+  deviceCommandsNext,
+} from "./device-commands.mjs";
 import { hubCodeErrorFields } from "./hub-code.mjs";
 import {
   LIGHT_GROUP_MEMBERS,
@@ -27,6 +30,7 @@ import {
   isNativeValueChange,
   LAMP_LEVEL_RESTORATION,
   manualValueChangeObserved,
+  nativeIntentDirection,
   nativeValueKind,
   nativeValueProvenApply,
   nativeValueRestoration,
@@ -933,26 +937,7 @@ function describedChange(
     ...(change.lamp_group && change.status !== "restored"
       ? { lamp_group: structuredClone(change.lamp_group) }
       : {}),
-    // Sent as send_device_commands, an on/off reaches the lamps left out.
-    ...(change.conflict_reason === "group_members_not_converged" &&
-    change.contract.type === "On" &&
-    change.lamp_group?.unconfirmed?.some((lamp) => !lamp.device_offline)
-      ? {
-          next: {
-            tool: "send_device_commands",
-            arguments: {
-              home_ref: change.home_ref,
-              commands: [
-                {
-                  target_ref: change.target_ref,
-                  value: change.requested_value.value,
-                },
-              ],
-              reason: change.reason,
-            },
-          },
-        }
-      : {}),
+    ...unconfirmedLamps(change),
     ...(optionChange
       ? {
           option_key: change.option_key,
@@ -993,6 +978,30 @@ function describedChange(
           ]
         : []),
     ],
+  };
+}
+
+// The lamps of a group that did not take its command or its undo: those
+// online can still be sent an on/off directly.
+function unconfirmedLamps(change) {
+  const { unconfirmed = [] } = change.lamp_group ?? {};
+  if (change.conflict_reason !== "group_members_not_converged") return {};
+  const isUndo = nativeIntentDirection(change) === "restore";
+  const { value } = isUndo ? change.baseline_value : change.requested_value;
+  const commands = unconfirmed
+    .filter((lamp) => !lamp.device_offline)
+    .map(({ target_ref }) => ({ target_ref, value }));
+  return {
+    ...(isUndo
+      ? {
+          message: `Not confirmed to be back as before: ${unconfirmed
+            .map(({ name, target_ref: ref }) => `«${name ?? ref}»`)
+            .join(", ")}. Tell the owner.`,
+        }
+      : {}),
+    ...(change.contract.type === "On" && commands.length > 0
+      ? { next: deviceCommandsNext(change.home_ref, commands, change.reason) }
+      : {}),
   };
 }
 
