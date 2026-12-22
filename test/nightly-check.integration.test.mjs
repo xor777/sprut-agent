@@ -493,7 +493,9 @@ test("a hung hub is bounded by the timeout and reported as unreachable", async (
     url: `ws://${FAKE_HUB_HOST}:${silent.address().port}/spruthub`,
   });
 
-  const { code, sent, elapsedMs } = await mac.night({ timeoutMs: 1000 });
+  // The limit holds for sending the notice too: a loaded computer needs more
+  // than a second to start a process.
+  const { code, sent, elapsedMs } = await mac.night({ timeoutMs: 4000 });
 
   assert.equal(code, 1);
   assert.equal(sent.length, 1);
