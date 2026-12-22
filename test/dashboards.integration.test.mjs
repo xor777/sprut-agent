@@ -5522,6 +5522,7 @@ const SHORTCUT_BY_HAND = {
   "turned elsewhere": {
     act: (hub, refs) =>
       editShortcut(hub, refs.three, {
+        name: "Все",
         shortcut: { items: [{ id: idOf(refs.cottage) }] },
       }),
     reason: "changed_since",
@@ -5536,7 +5537,7 @@ const SHORTCUT_BY_HAND = {
     reason: "widget_missing",
   },
   renamed: {
-    act: (hub, refs) => editShortcut(hub, refs.three, { name: "Дом · Гости" }),
+    act: (hub, refs) => editShortcut(hub, refs.three, { name: "Моё имя" }),
   },
   moved: {
     act: (hub, refs) => {
