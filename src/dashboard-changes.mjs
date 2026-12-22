@@ -3705,6 +3705,7 @@ async function returnShortcut(ctx, change, shortcut) {
   let lostReply = null;
   try {
     await ctx.client.updateDashboardWidget(dashboardId, id, {
+      name: live.name,
       kindKey: "shortcut",
       payload,
     });
