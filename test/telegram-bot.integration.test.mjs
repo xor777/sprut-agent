@@ -3044,6 +3044,31 @@ test("an unconfirmed command is told whatever is pressed after it, and never sho
   assert.equal(bot.lines()[4], "Вкл|−|+");
 });
 
+test("the button of a group shows what was pressed though the group follows its lamps late", async (t) => {
+  const bot = await startRemoteBot(t, {
+    home: "kitchen-chandelier",
+    faults: { linkDelayMs: 150 },
+  });
+  bot.hub.state.accessories.find(({ id }) => id === 43).online = true;
+  await bot.show({
+    title: "Кухня",
+    rows: [{ label: "Люстра", refs: [pointRef(44, 15)] }],
+  });
+  const wasOn = bot.lines()[1].startsWith("Вкл");
+  for (const [now, next] of wasOn
+    ? [
+        ["Вкл", "Выкл"],
+        ["Выкл", "Вкл"],
+      ]
+    : [
+        ["Выкл", "Вкл"],
+        ["Вкл", "Выкл"],
+      ]) {
+    assert.equal(await bot.press(1001, bot.button(now)), undefined);
+    await waitFor(() => bot.html().includes(`>${next}</tg-button>`));
+  }
+});
+
 test("lamps of a group that did not take the press are named, though the group shows it", async (t) => {
   // «Лампа люстры 3» is offline in this home.
   const bot = await startRemoteBot(t, { home: "kitchen-chandelier" });

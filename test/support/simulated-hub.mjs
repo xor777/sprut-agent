@@ -1298,7 +1298,8 @@ async function loadFixtureFile(file) {
 // - stuckActuators [{aId}]: the accessory reads as offline and acknowledges
 //   value writes without changing anything;
 // - lampLogic [{aId, sId}]: an active LightbulbControl logic is assigned to
-//   the service (see applyLampLogic).
+//   the service (see applyLampLogic);
+// - linkDelayMs: how late a written value goes on through links (writeValue).
 // hubTime ("12:00" or "12:00:00") starts the hub clock at that hub-local
 // wall clock on the machine's hub-local date; the clock then runs at the
 // machine's pace. It places the seeded log, the settings window's time and
@@ -1378,6 +1379,7 @@ export async function startSimulatedHub(
   state.backupConfig = { ...backup };
   state.faults = {
     delayedReadback: structuredClone(faults.delayedReadback ?? []),
+    linkDelayMs: faults.linkDelayMs ?? LINK_DELAY_MS,
     droppedReply: (faults.droppedReply ?? []).map((rule) => ({
       ...structuredClone(rule),
       remaining: rule.times ?? 1,
@@ -2363,7 +2365,9 @@ const HANDLERS = {
         );
         return {};
       }
-      writeValue(state, characteristic, value, { linkDelayMs: LINK_DELAY_MS });
+      writeValue(state, characteristic, value, {
+        linkDelayMs: state.faults.linkDelayMs,
+      });
     }
     return {};
   },
