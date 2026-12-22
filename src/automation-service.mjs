@@ -106,6 +106,7 @@ import {
   restoreIntentTime,
   restoreItem,
 } from "./change-restore.mjs";
+import { isPendingApplyIntent } from "./change-write.mjs";
 import {
   applyDashboardChange,
   dashboardContract,
@@ -285,6 +286,7 @@ import {
   scenarioDeleteContract,
   scenarioDeleteDependencies,
   scenarioDeleteTellOwner,
+  scenarioDependenciesWithin,
   scenarioTargetsOf,
 } from "./scenario-delete.mjs";
 import {
@@ -1474,7 +1476,8 @@ export class AutomationService {
     const id = change.baseline_snapshot.id;
     const accessory = await this.client.getAccessoryOrNull(id);
     if (accessory === null) {
-      if (change.native_write_sent === true) {
+      // Gone after a delete the hub refused, it was deleted by someone else.
+      if (change.status === "applied" || isPendingApplyIntent(change)) {
         return this.#finishNative(change, "applied", undefined, {
           last_verification: freshVerification("device_absent"),
         });
@@ -1511,11 +1514,11 @@ export class AutomationService {
 
   async #getVirtualDeviceDelete(change) {
     if (change.status === "restored") return publicStoredNativeChange(change);
-    if (change.native_write_sent !== true) {
-      return publicStoredNativeChange(change);
-    }
     if (recreationSent(change)) {
       return this.#restoreVirtualDeviceDelete(change, { readOnly: true });
+    }
+    if (change.status !== "applied" && !isPendingApplyIntent(change)) {
+      return publicStoredNativeChange(change);
     }
     let accessory;
     try {
@@ -2233,6 +2236,20 @@ export class AutomationService {
         conflict_reason: "manual_change",
         configuration_differences: differing,
         last_verification: freshVerification("baseline_changed"),
+      });
+    }
+    // The owner agreed to lose what prepare named; something new since then
+    // is theirs to hear of first.
+    const dependencies = await scenarioDeleteDependencies(
+      this.client,
+      change.home_ref,
+      snapshot,
+    );
+    if (!scenarioDependenciesWithin(dependencies, change.dependencies)) {
+      return this.#finishNative(change, "conflict", undefined, {
+        dependencies,
+        conflict_reason: "dependencies_changed",
+        last_verification: freshVerification("dependencies_changed"),
       });
     }
     // What undo brings back: the scenario as it is right before the delete.

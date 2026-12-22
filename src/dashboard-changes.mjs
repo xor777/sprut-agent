@@ -2130,14 +2130,15 @@ async function applyDashboardDelete(ctx, change) {
       last_verification: freshVerification("dashboard_missing"),
     });
   }
-  if (
-    !sameDashboardStructure(dashboardSnapshot(live), change.baseline_snapshot)
-  ) {
+  const snapshot = dashboardSnapshot(live);
+  if (!sameDashboardStructure(snapshot, change.baseline_snapshot)) {
     return ctx.finishNative(change, "conflict", undefined, {
       conflict_reason: "dashboard_changed_since",
       last_verification: freshVerification("dashboard_changed_since"),
     });
   }
+  // What undo puts back: the places as they are right before the delete.
+  change.baseline_snapshot = snapshot;
   return writeChange(ctx, change, "apply", {
     send: () => ctx.client.deleteDashboard(change.dashboard_id),
     settle: (lostReply) =>
@@ -2265,12 +2266,14 @@ async function applyDashboardColumnDelete(ctx, change) {
       last_verification: freshVerification("column_missing"),
     });
   }
-  if (!sameColumnStructure(columnSnapshot(live), change.baseline_snapshot)) {
+  const snapshot = columnSnapshot(live);
+  if (!sameColumnStructure(snapshot, change.baseline_snapshot)) {
     return ctx.finishNative(change, "conflict", undefined, {
       conflict_reason: "column_changed_since",
       last_verification: freshVerification("column_changed_since"),
     });
   }
+  change.baseline_snapshot = snapshot;
   return writeChange(ctx, change, "apply", {
     send: () =>
       ctx.client.deleteDashboardColumn(change.dashboard_id, change.column_id),
@@ -2429,6 +2432,12 @@ async function applyDashboardWidgetUpdate(ctx, change) {
   });
 }
 
+function isWidgetToDelete(widget, { baseline_snapshot: before }) {
+  return (
+    widget.column_id === before.column_id && sameWidgetContent(widget, before)
+  );
+}
+
 async function applyDashboardWidgetDelete(ctx, change) {
   const settled = await settleSentApply(change, () =>
     getDashboardWidgetDelete(ctx, change),
@@ -2444,12 +2453,14 @@ async function applyDashboardWidgetDelete(ctx, change) {
       last_verification: freshVerification("widget_missing"),
     });
   }
-  if (!sameWidgetContent(widgetSnapshot(live), change.baseline_snapshot)) {
+  const snapshot = widgetSnapshot(live);
+  if (!isWidgetToDelete(snapshot, change)) {
     return ctx.finishNative(change, "conflict", undefined, {
       conflict_reason: "widget_changed_since",
       last_verification: freshVerification("widget_changed_since"),
     });
   }
+  change.baseline_snapshot = snapshot;
   return writeChange(ctx, change, "apply", {
     send: () =>
       ctx.client.deleteDashboardWidget(change.dashboard_id, change.widget_id),
@@ -3346,7 +3357,7 @@ async function reconcileDashboardWidgetDeleteApply(
     });
   }
   const observed = widgetSnapshot(live);
-  return sameWidgetContent(observed, change.baseline_snapshot)
+  return isWidgetToDelete(observed, change)
     ? finishWithoutEffect(ctx, change, "widget_still_present")
     : ctx.finishNative(change, "conflict", undefined, {
         observed_snapshot: observed,

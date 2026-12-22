@@ -179,6 +179,25 @@ export async function scenarioDeleteDependencies(client, homeRef, snapshot) {
   return dependencies;
 }
 
+// Whether everything that depends on the scenario now was named to the owner
+// at prepare; one that is gone since is no news.
+export function scenarioDependenciesWithin(current, prepared) {
+  const keys = (dependencies) =>
+    new Set([
+      ...(dependencies.scenario_targets ?? []).map(
+        ({ scenario_ref: ref }) => `target ${ref}`,
+      ),
+      ...(dependencies.code_users ?? []).map(
+        ({ scenario_ref: ref }) => `code ${ref}`,
+      ),
+      ...(dependencies.logic_assignments ?? []).map(
+        ({ service_ref: ref }) => `assignment ${ref}`,
+      ),
+    ]);
+  const known = keys(prepared);
+  return [...keys(current)].every((key) => known.has(key));
+}
+
 // BLOCK scenario targets pointing at a scenario number, in any mode.
 export function scenarioTargetsOf(scenarios, homeRef, index) {
   const references = [];
@@ -425,7 +444,7 @@ export function scenarioDeleteContract() {
     preparation:
       "saves the scenario and lists dependencies; with any, tell_owner and no next call",
     apply:
-      "reads the scenario again: an edit since preparation (name, description, data or code, start, sync) is a conflict; on/off is not compared",
+      "reads the scenario again: an edit since preparation (name, description, data or code, start, sync) is a conflict; on/off is not compared; so is a dependency prepare did not name (dependencies_changed)",
     restore:
       "scenario.create from the saved fields, under a new number; a lost reply is settled by finding a new scenario with the same content, else the outcome stays unknown and nothing is sent again",
     restore_supported: true,
