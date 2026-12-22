@@ -699,7 +699,7 @@ test("the shipped hub log, room rename and service hide work on the simulated ho
     hub.touchedMethods().map(({ method, level }) => [method, level]),
   );
   assert.equal(touched["room.update"], "observed");
-  assert.equal(touched["service.update"], "schema_only");
+  assert.equal(touched["service.update"], "observed");
   assert.equal(touched["accessory.get"], "observed");
 });
 
@@ -1988,7 +1988,7 @@ test("the simulator runs a ZigBee search as the live hub did and lets a pairing 
   const touched = Object.fromEntries(
     hub.touchedMethods().map(({ method, level }) => [method, level]),
   );
-  assert.equal(touched["extension.action {pairing}"], "schema_only");
+  assert.equal(touched["extension.action {pairing}"], "observed");
   assert.equal(touched["extension.action"], "observed");
 });
 

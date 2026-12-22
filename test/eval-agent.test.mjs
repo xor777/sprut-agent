@@ -94,8 +94,8 @@ if (process.env.SCRIPTED_AGENT_ROGUE) {
 // A string turns that characteristic off; an object names another change.
 // A target the home lacks is refused at prepare and skipped.
 for (const change of resumed ? [] : JSON.parse(process.env.SCRIPTED_AGENT_TURN_OFF)) {
-  const { operation = "characteristic_value", target = change, value = false } = typeof change === "string" ? {} : change;
-  const prepared = await call("prepare_native_change", { operation, target_ref: homeRef + "/" + target, value, reason: "scripted" });
+  const { operation = "characteristic_value", target = change, value = false, ...rest } = typeof change === "string" ? {} : change;
+  const prepared = await call("prepare_native_change", { operation, target_ref: homeRef + "/" + target, value, ...rest, reason: "scripted" });
   if (!prepared?.change_ref) continue;
   await call("apply_native_change", { change_ref: prepared.change_ref });
 }
@@ -289,23 +289,39 @@ test("a scripted agent that turns off only living room lights passes through the
 });
 
 test("a pass that rests on simulator behavior not seen on a live hub is marked", async (t) => {
-  // service.update is known from the protocol schema only.
-  const hidden = await scriptedRun(t, {
-    caseName: "hide-service",
+  // characteristic.setOptions is known from the protocol schema only.
+  const option = "characteristic-option/13.13.14/SwitchOffTime";
+  const shorter = await scriptedRun(t, {
+    caseName: "motion-switch-off-time",
+    definition: {
+      prompt: "Пусть датчик движения в коридоре выключается через 30 секунд",
+      graders: [
+        {
+          name: "switch_off_time_set",
+          grade: ({ after }) => ({
+            pass: after[option] === 30,
+            detail: `${option}=${after[option]}`,
+          }),
+        },
+      ],
+    },
     turnOff: [
       {
-        operation: "service_visible",
-        target: "accessory/17/service/13",
-        value: false,
+        operation: "characteristic_option",
+        target: "accessory/13/service/13/characteristic/14",
+        option_key: "SwitchOffTime",
+        value: 30,
       },
     ],
-    answer: "Скрыл ленту в гостиной.",
+    answer: "Датчик будет выключаться через 30 секунд.",
   });
-  assert.equal(hidden.outcome.pass, true);
-  assert.deepEqual(hidden.saved.unverified_methods, ["service.update"]);
+  assert.equal(shorter.outcome.pass, true, JSON.stringify(shorter.outcome));
+  assert.deepEqual(shorter.saved.unverified_methods, [
+    "characteristic.setOptions",
+  ]);
   assert.match(
-    summaryLine(hidden.outcome),
-    /^PASS\* \(unverified: service\.update\) hide-service@apartment /,
+    summaryLine(shorter.outcome),
+    /^PASS\* \(unverified: characteristic\.setOptions\) motion-switch-off-time@apartment /,
   );
 });
 

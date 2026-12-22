@@ -983,11 +983,6 @@ export function buttonShortfall(change) {
             `The button was pressed, but the device is still in its controller. ${LOOK_AGAIN}`,
           );
     default:
-      if (/ошибк|error/i.test(effect.calibration_status?.label ?? "")) {
-        return failed(
-          `The button was pressed, but the valve reports «${effect.calibration_status.label}». Have the owner check how the thermostat sits on the valve, then press again with a new change.`,
-        );
-      }
       return unread ? unknown : null;
   }
 }

@@ -111,7 +111,7 @@ function nextForLogic(change) {
   const [assignment] =
     (change.kind === "scenario_delete" &&
       change.status === "restored" &&
-      change.deleted_snapshot.active &&
+      change.deleted_snapshot?.active &&
       change.not_restored?.logic_assignments) ||
     [];
   return assignment
