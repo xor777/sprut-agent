@@ -229,7 +229,7 @@ import {
   withApplyAsking,
 } from "./owner-confirmation.mjs";
 import {
-  assertNoNewTransientUnread,
+  assertRemovalReadAgain,
   auditPhysicalDeviceRemove,
   physicalDeviceRemoveDrifted,
   physicalDeviceRemoveTellOwner,
@@ -306,6 +306,7 @@ import {
   sanitizeNativeData,
 } from "./spruthub-client.mjs";
 import {
+  assertNothingNewUnread,
   defaultServiceLogicEntry,
   dependenciesWithin,
   foundDependencies,
@@ -1554,6 +1555,7 @@ export class AutomationService {
     // The owner confirmed what prepare named; something new since then is
     // theirs to hear of first.
     const dependencies = await this.#accessoryDependencies(accessory);
+    assertNothingNewUnread(dependencies, change.dependencies);
     if (!dependenciesWithin(dependencies, change.dependencies)) {
       return this.#finishNative(change, "conflict", undefined, {
         dependencies,
@@ -7303,10 +7305,7 @@ export class AutomationService {
           this.#accessoryDependencies(accessory),
         failOnReadError: true,
       });
-      assertNoNewTransientUnread(
-        currentAudit.baseline,
-        change.device_remove_baseline,
-      );
+      assertRemovalReadAgain(currentAudit, change);
       if (
         physicalDeviceRemoveDrifted(
           currentAudit.baseline,

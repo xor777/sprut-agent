@@ -7,13 +7,12 @@ import {
   windowLinkedAccessoryIds,
 } from "./spruthub-client.mjs";
 import {
+  assertNothingNewUnread,
   dependenciesWithin,
   foundDependencies,
   ownServices,
   unreadDependencies,
 } from "./virtual-device.mjs";
-
-const PERSISTENT_CODE_UNREAD_REASONS = new Set(["not_parsed", "not_read"]);
 
 export async function auditPhysicalDeviceRemove({
   client,
@@ -30,7 +29,7 @@ export async function auditPhysicalDeviceRemove({
     linked.status === "confirmed" && linked.ids.length > 0;
 
   let child = null;
-  let childUnread = false;
+  let childError;
   try {
     const { children } = await client.nativeExtensionChildren(
       hubSerial,
@@ -39,10 +38,8 @@ export async function auditPhysicalDeviceRemove({
     );
     child = children.find((entry) => entry.id === childId) ?? null;
   } catch (error) {
-    if (!isHubReadFailure(error) || (failOnReadError && !hasConfirmedIds)) {
-      throw error;
-    }
-    childUnread = true;
+    if (!isHubReadFailure(error)) throw error;
+    childError = error.code;
   }
 
   const windowName =
@@ -155,8 +152,9 @@ export async function auditPhysicalDeviceRemove({
       linked_accessories: linkedAccessories,
       dependencies,
       linked_accessories_unconfirmed: linkedAccessoriesUnconfirmed,
-      child_unread: childUnread,
+      child_unread: childError !== undefined,
     },
+    child_error: childError,
     baseline: {
       linked_accessory_ids: linkedIds,
       dependencies_by_accessory: dependenciesByAccessory,
@@ -168,7 +166,9 @@ export async function auditPhysicalDeviceRemove({
 // After Remove the hub keeps the device's card, offline and without a
 // deviceWindow (2026-12-22-device-card-delete), and accessory.delete takes it.
 // It would take the card of any device, so the controller must run and no
-// longer have this one: a device that is only offline is still in its list.
+// longer have this one: a device that is only offline is still in its list,
+// and a list that is empty or shorter than childCount proves nothing. online
+// is no sign either: right after Remove the card may still count as online.
 export async function requireLeftoverCard(client, accessory) {
   const { extensionKey, deviceId, deviceWindow } = accessory;
   const unconfirmed = (why) =>
@@ -187,13 +187,23 @@ export async function requireLeftoverCard(client, accessory) {
     return null;
   };
   let isPresent;
+  let isListWhole;
   try {
     const { extension } = await read("nativeExtension", extensionKey);
     if (extension.state !== "LOADED" || extension.enabled !== true) {
       throw unconfirmed("the controller is off or not loaded now");
     }
     const { children } = await read("nativeExtensionChildren", extensionKey);
+    isListWhole =
+      children.length > 0 && children.length === extension.childCount;
+    const { child } = await client.nativeExtensionChild(
+      client.selectedSerial(),
+      extensionKey,
+      deviceId,
+      Date.now() + client.timeoutMs,
+    );
     isPresent =
+      child !== null ||
       children.some(({ id }) => id === deviceId) ||
       (Boolean(deviceWindow) &&
         (await read("nativeWindow", deviceWindow).catch(goneWindow)) !== null);
@@ -211,39 +221,24 @@ export async function requireLeftoverCard(client, accessory) {
       },
     );
   }
+  if (!isListWhole) {
+    throw unconfirmed(
+      "the controller's list of devices is empty or not whole now: try again later",
+    );
+  }
 }
 
-export function assertNoNewTransientUnread(current, prepared) {
-  if (!prepared || !current) return;
-  for (const id of current.linked_accessory_ids ?? []) {
-    const key = String(id);
-    const prev = prepared.dependencies_by_accessory?.[key];
-    const next = current.dependencies_by_accessory?.[key];
-    if (!prev || !next) continue;
-    const prevCodeKeys = new Set(
-      (prev.code_unread ?? []).map(unreadCodeEntryKey),
-    );
-    const newTransientCode = (next.code_unread ?? []).filter(
-      (entry) =>
-        !PERSISTENT_CODE_UNREAD_REASONS.has(entry.reason) &&
-        !prevCodeKeys.has(unreadCodeEntryKey(entry)),
-    );
-    const prevBridgeRefs = new Set(
-      (prev.bridges_unread ?? []).map(({ ref }) => ref),
-    );
-    const newUnreadBridge = (next.bridges_unread ?? []).some(
-      ({ ref }) => !prevBridgeRefs.has(ref),
-    );
-    if (newTransientCode.length > 0 || newUnreadBridge) {
-      const timedOut = newTransientCode.some(
-        ({ reason }) => reason === "timed_out",
-      );
-      throw new SprutHubError(
-        timedOut ? "timeout" : "connection_failed",
-        "Could not re-verify code or bridge dependencies before removing the physical device; retry apply_native_change.",
-        "apply_native_change",
-      );
-    }
+// Compares the audit right before the write with the prepared change.
+export function assertRemovalReadAgain(audit, change) {
+  assertNothingNewUnread(
+    { child_unread: audit.child_error },
+    { child_unread: change.device_remove?.child_unread },
+  );
+  const prepared = change.device_remove_baseline?.dependencies_by_accessory;
+  for (const [id, dependencies] of Object.entries(
+    audit.baseline.dependencies_by_accessory,
+  )) {
+    if (prepared?.[id]) assertNothingNewUnread(dependencies, prepared[id]);
   }
 }
 
@@ -267,24 +262,8 @@ export function physicalDeviceRemoveDrifted(current, prepared) {
     if (!prev && !next) continue;
     if (!prev || !next) return true;
     if (!dependenciesWithin(next, prev)) return true;
-    if (!unreadDependenciesWithin(next, prev)) return true;
   }
   return false;
-}
-
-function unreadCodeEntryKey(entry) {
-  return `${entry.ref ?? ""}\0${entry.reason}\0${JSON.stringify(entry.scenarios ?? null)}`;
-}
-
-function unreadDependenciesWithin(current, prepared) {
-  const keys = (dependencies) =>
-    new Set(
-      (dependencies.code_unread ?? [])
-        .filter((entry) => PERSISTENT_CODE_UNREAD_REASONS.has(entry.reason))
-        .map((entry) => `code_unread ${unreadCodeEntryKey(entry)}`),
-    );
-  const known = keys(prepared);
-  return [...keys(current)].every((key) => known.has(key));
 }
 
 export function physicalDeviceRemoveTellOwner(deviceRemove) {

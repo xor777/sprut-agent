@@ -1,5 +1,6 @@
 import { valuesEqual } from "./change-contracts.mjs";
 import {
+  nativeChangeNext,
   newDependencyNext,
   parseWindowRef,
   REDACTED_MARK,
@@ -586,17 +587,8 @@ export function classifyWindowButtonDelivery(error) {
 
 // The cards of a removed device whose window did not list them, by its id in
 // accessory.get. accessory.list has no such id, so only the devices off the
-// network are read: Remove leaves the card offline. A card found by an earlier
-// read stays known after it is deleted.
+// network are read: Remove leaves the card offline.
 async function findUnlistedCards(client, change, listed) {
-  const seen = change.observed_effect ?? {};
-  const known = [
-    ...(seen.accessories_remaining ?? []),
-    ...(seen.accessories_absent ?? []),
-  ]
-    .map((ref) => Number(ref.split("/").at(-1)))
-    .filter((id) => !listed.includes(id));
-  if (known.length > 0) return known;
   const offline = (await client.listAccessories()).filter(
     ({ id, online }) => online !== true && !listed.includes(id),
   );
@@ -710,12 +702,14 @@ export async function observeWindowButtonEffect(client, change) {
       typeof childId === "string"
     ) {
       try {
-        const { children } = await client.nativeExtensionChildren(
+        // Asked by its id: a list that is not whole may leave it out.
+        const { child } = await client.nativeExtensionChild(
           client.selectedSerial(),
           change.extension_key,
+          childId,
           Date.now() + client.timeoutMs,
         );
-        childAbsent = !children.some((entry) => entry.id === childId);
+        childAbsent = child === null;
       } catch (error) {
         childError = readbackErrorSummary(error);
       }
@@ -726,14 +720,18 @@ export async function observeWindowButtonEffect(client, change) {
     const accessoryErrors = [];
     const homeRef = change.home_ref;
     const listed = change.device_remove_baseline?.linked_accessory_ids ?? [];
-    let found = [];
+    // Kept in the change: a card found once stays known until it is read gone,
+    // whatever a later read or search fails to show.
+    let found = change.found_card_ids ?? [];
     let searchError = null;
     const isSearched =
-      change.native_write_sent &&
+      windowAbsent !== false &&
       change.device_remove?.linked_accessories_unconfirmed === true;
     if (isSearched) {
       try {
-        found = await findUnlistedCards(client, change, listed);
+        const cards = await findUnlistedCards(client, change, listed);
+        found = [...new Set([...found, ...cards])];
+        if (found.length > 0) change.found_card_ids = found;
       } catch (error) {
         searchError = readbackErrorSummary(error);
       }
@@ -1086,6 +1084,16 @@ export function publicWindowButtonChange(change, { verification } = {}) {
 function remainingCardNext(change) {
   const effect = change.observed_effect;
   const cards = effect?.accessories_remaining ?? [];
+  const isPartial =
+    change.native_write_sent &&
+    change.last_verification?.result === "device_removal_partial";
+  if (isPartial && effect.child_absent === false) {
+    return {
+      message:
+        "The device is still in its controller (observed_effect.child_absent: false), though part of it is gone: it is not deleted, and its cards are not to be deleted yet. get_native_change reads it again.",
+      next: nativeChangeNext(`spruthub-change://native/${change.id}`),
+    };
+  }
   if (
     effect?.cards_known === false &&
     effect.window_absent !== false &&
@@ -1096,11 +1104,7 @@ function remainingCardNext(change) {
         "SprutHub did not say which card on the hub was this device's, and none was found: whether one stays is not known, so do not call the device deleted whole. get_native_change looks again.",
     };
   }
-  if (
-    !change.native_write_sent ||
-    change.last_verification?.result !== "device_removal_partial" ||
-    cards.length === 0
-  ) {
+  if (!isPartial || effect.child_absent !== true || cards.length === 0) {
     return {};
   }
   return {
