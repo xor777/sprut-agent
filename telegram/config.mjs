@@ -17,6 +17,10 @@ export const DEFAULT_CODEX_SERVICE_TIER = "priority";
 export const DEFAULT_CODEX_BIN = "codex";
 export const DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org";
 export const DEFAULT_TURN_TIMEOUT_MS = 180_000;
+// How long the owner may think over a deletion. sprut-agent and Codex wait
+// longer than this (codex-session.mjs), so it is the bot that closes the
+// question and says so in the chat.
+export const OWNER_ANSWER_TIMEOUT_MS = 5 * 60_000;
 
 const TELEGRAM_TOKEN_PATTERN = /^\d{5,}:[A-Za-z0-9_-]{20,}$/;
 const POSITIVE_INT_PATTERN = /^[1-9]\d*$/;

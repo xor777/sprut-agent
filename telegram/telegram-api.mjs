@@ -232,7 +232,7 @@ export class TelegramApi {
   getUpdates({
     offset,
     timeout = 25,
-    allowed_updates = ["message"],
+    allowed_updates = ["message", "callback_query"],
     signal,
   } = {}) {
     const params = { timeout, allowed_updates };
@@ -247,18 +247,28 @@ export class TelegramApi {
     return this.call("sendChatAction", { chat_id: chatId, action }, options);
   }
 
+  answerCallbackQuery(callbackQueryId, text, options = {}) {
+    return this.call(
+      "answerCallbackQuery",
+      { callback_query_id: callbackQueryId, ...(text ? { text } : {}) },
+      options,
+    );
+  }
+
   async sendMessage(chatId, text, options = {}) {
     const trimmed = this.#scrub(String(text ?? "")).trim();
     if (trimmed.length === 0) return [];
     const {
       parseMode,
       disableNotification = false,
+      replyMarkup,
       ...callOptions
     } = options ?? {};
     const baseParams = {
       chat_id: chatId,
       link_preview_options: DISABLED_LINK_PREVIEW,
       ...(disableNotification ? { disable_notification: true } : {}),
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     };
 
     if (parseMode === null || parseMode === false) {

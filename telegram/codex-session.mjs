@@ -13,7 +13,11 @@ import {
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import { atomicWriteFile, redactTelegramSecrets } from "./config.mjs";
+import {
+  atomicWriteFile,
+  OWNER_ANSWER_TIMEOUT_MS,
+  redactTelegramSecrets,
+} from "./config.mjs";
 import { TELEGRAM_DEVELOPER_INSTRUCTIONS } from "./persona.mjs";
 
 const DEFAULT_REPO_ROOT = path.resolve(
@@ -22,6 +26,10 @@ const DEFAULT_REPO_ROOT = path.resolve(
 );
 
 const SPRUT_AGENT_MCP_SERVER = "sprut-agent";
+// sprut-agent gives up on the owner's answer after the bot has, and Codex on
+// the tool call after sprut-agent, with time left for the deletion itself.
+const OWNER_WAIT_SEC = OWNER_ANSWER_TIMEOUT_MS / 1000 + 30;
+const TOOL_TIMEOUT_SEC = OWNER_WAIT_SEC + 120;
 const TELEGRAM_APPROVAL_POLICY = Object.freeze({
   granular: Object.freeze({
     mcp_elicitations: true,
@@ -167,8 +175,54 @@ function buildCodexConfigToml({
     "[mcp_servers.sprut-agent]",
     `command = ${JSON.stringify(nodeExecutable)}`,
     `args = [${JSON.stringify(mcpServerEntry)}]`,
+    `tool_timeout_sec = ${TOOL_TIMEOUT_SEC}`,
+    "",
+    "[mcp_servers.sprut-agent.env]",
+    `SPRUT_CONFIRM_DELETIONS = ${JSON.stringify(String(OWNER_WAIT_SEC))}`,
     "",
   ].join("\n");
+}
+
+// The time limit of a turn. It stands still while the owner is asked: their
+// thinking is not the turn's work.
+class TurnClock {
+  #remainingMs = 0;
+  #startedAt = 0;
+  #timer = null;
+  #onExpire = null;
+  #pauses = 0;
+
+  start(ms, onExpire) {
+    this.#remainingMs = ms;
+    this.#onExpire = onExpire;
+    this.#run();
+  }
+
+  pause() {
+    this.#pauses += 1;
+    if (this.#timer === null) return;
+    clearTimeout(this.#timer);
+    this.#timer = null;
+    this.#remainingMs -= Date.now() - this.#startedAt;
+  }
+
+  resume() {
+    this.#pauses -= 1;
+    this.#run();
+  }
+
+  stop() {
+    clearTimeout(this.#timer);
+    this.#timer = null;
+    this.#onExpire = null;
+  }
+
+  #run() {
+    if (!this.#onExpire || this.#pauses > 0) return;
+    this.#startedAt = Date.now();
+    this.#timer = setTimeout(this.#onExpire, Math.max(1, this.#remainingMs));
+    this.#timer.unref?.();
+  }
 }
 
 class CodexAppServerClient {
@@ -291,6 +345,7 @@ class CodexAppServerClient {
     timeoutMs,
     interruptGraceMs = 2000,
     onProgress = null,
+    onQuestion = null,
   }) {
     let resolveCompletion;
     let rejectCompletion;
@@ -310,6 +365,10 @@ class CodexAppServerClient {
       deltaBuffer: "",
       settled: false,
       onProgress: typeof onProgress === "function" ? onProgress : null,
+      onQuestion: typeof onQuestion === "function" ? onQuestion : null,
+      clock: new TurnClock(),
+      // Aborted with the turn: a question outlives neither it nor Codex.
+      ended: new AbortController(),
       resolve(outcome) {
         if (this.settled) return;
         this.settled = true;
@@ -342,7 +401,7 @@ class CodexAppServerClient {
         { timeoutMs: startTimeoutMs },
       );
     } catch (error) {
-      this.#activeTurns.delete(threadId);
+      this.#endTurn(threadId, turnCtx);
       // Recycle the child on transport errors (such as turn/start timeout) so
       // an uncertain or orphaned turn cannot bleed into the next message.
       if (error instanceof CodexTransportError && !this.closed) {
@@ -360,27 +419,24 @@ class CodexAppServerClient {
     }
 
     let timedOut = false;
-    let timeoutTimer;
     const remainingTimeoutMs = Math.max(
       1,
       timeoutMs - (Date.now() - startedAt),
     );
     const timeoutPromise = new Promise((_, reject) => {
-      timeoutTimer = setTimeout(() => {
+      turnCtx.clock.start(remainingTimeoutMs, () => {
         timedOut = true;
         reject(
           new CodexTurnTimeoutError(
             `Codex turn timed out after ${timeoutMs} ms`,
           ),
         );
-      }, remainingTimeoutMs);
-      timeoutTimer.unref?.();
+      });
     });
 
     try {
       const outcome = await Promise.race([completionPromise, timeoutPromise]);
-      clearTimeout(timeoutTimer);
-      this.#activeTurns.delete(threadId);
+      this.#endTurn(threadId, turnCtx);
 
       if (outcome.status === "failed") {
         const message =
@@ -394,7 +450,7 @@ class CodexAppServerClient {
       }
       return selectFinalAgentMessage(turnCtx.messages, turnCtx.deltaBuffer);
     } catch (error) {
-      clearTimeout(timeoutTimer);
+      turnCtx.clock.stop();
       if (timedOut) {
         await this.#interruptTurn(
           threadId,
@@ -403,8 +459,16 @@ class CodexAppServerClient {
           interruptGraceMs,
         );
       }
-      this.#activeTurns.delete(threadId);
+      this.#endTurn(threadId, turnCtx);
       throw error;
+    }
+  }
+
+  #endTurn(threadId, turnCtx) {
+    turnCtx.clock.stop();
+    turnCtx.ended.abort();
+    if (this.#activeTurns.get(threadId) === turnCtx) {
+      this.#activeTurns.delete(threadId);
     }
   }
 
@@ -489,10 +553,16 @@ class CodexAppServerClient {
   #handleServerRequest(msg) {
     try {
       if (msg.method === "mcpServer/elicitation/request") {
-        const isSprutToolApproval =
+        const isSprutForm =
           msg.params?.serverName === SPRUT_AGENT_MCP_SERVER &&
-          msg.params?.mode === "form" &&
-          msg.params?._meta?.codex_approval_kind === "mcp_tool_call";
+          msg.params?.mode === "form";
+        const approvalKind = msg.params?._meta?.codex_approval_kind ?? null;
+        if (isSprutForm && approvalKind === null) {
+          this.#askOwner(msg);
+          return;
+        }
+        const isSprutToolApproval =
+          isSprutForm && approvalKind === "mcp_tool_call";
         this.#write({
           jsonrpc: "2.0",
           id: msg.id,
@@ -524,6 +594,37 @@ class CodexAppServerClient {
       }
     } catch {
       // Child already closed; termination handler will reject active calls.
+    }
+  }
+
+  // A question of sprut-agent itself, not Codex's tool approval, is answered
+  // by the owner of the chat the turn belongs to.
+  async #askOwner({ id, params }) {
+    const turnCtx = this.#activeTurns.get(params.threadId);
+    let action = "decline";
+    if (
+      turnCtx?.onQuestion &&
+      !(turnCtx.turnId && params.turnId && turnCtx.turnId !== params.turnId) &&
+      typeof params.message === "string"
+    ) {
+      turnCtx.clock.pause();
+      try {
+        action = await turnCtx.onQuestion(params.message, {
+          signal: turnCtx.ended.signal,
+        });
+      } catch {
+        action = "cancel";
+      }
+      turnCtx.clock.resume();
+    }
+    try {
+      this.#write({
+        jsonrpc: "2.0",
+        id,
+        result: action === "accept" ? { action, content: {} } : { action },
+      });
+    } catch {
+      // Codex is gone, and the turn with it.
     }
   }
 
@@ -941,7 +1042,9 @@ export class CodexSessionManager {
     return run;
   }
 
-  sendTurn(chatId, input, { onProgress } = {}) {
+  // onQuestion(message, { signal }) puts a question of sprut-agent to the owner
+  // and resolves to accept, decline or cancel.
+  sendTurn(chatId, input, { onProgress, onQuestion } = {}) {
     const chatKey = String(chatId);
     return this.#enqueueChat(chatKey, async () => {
       let client = await this.#ensureClient();
@@ -966,6 +1069,7 @@ export class CodexSessionManager {
         timeoutMs: this.#config.turnTimeoutMs,
         interruptGraceMs: this.#interruptGraceMs,
         onProgress,
+        onQuestion,
       });
 
       this.#sessions.set(chatKey, {
