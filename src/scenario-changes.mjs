@@ -1,9 +1,16 @@
 import { isDeepStrictEqual } from "node:util";
-import { canonicalBlock, withHiddenHttpUrls } from "./block-model.mjs";
+import {
+  canonicalBlock,
+  delayedTargets,
+  RUNNING_DELAY_NOTE,
+  storedDelayedTargets,
+  withHiddenHttpUrls,
+} from "./block-model.mjs";
 import { inspectPauseOwnership } from "./block-pause.mjs";
 import { storedScenarioRunPlan } from "./block-validation.mjs";
 import { valuesEqual } from "./change-contracts.mjs";
 import { isRecord, writeRejection } from "./change-refs.mjs";
+import { GLOBAL_MEMORY_NOTE } from "./hub-code.mjs";
 import {
   blockUpdateFields,
   createdLogicMapping,
@@ -21,6 +28,103 @@ import {
   scenarioOptionValue,
 } from "./native-values.mjs";
 import { SprutHubError } from "./spruthub-client.mjs";
+
+// What a change of a scenario or its assignment leaves for the agent to do
+// that the change's own status does not say.
+export function leftToDo(change) {
+  const sent =
+    change.native_write_sent === true &&
+    !["conflict", "not_applied", "not_owned"].includes(change.status);
+  const targets =
+    change.status === "prepared" || sent ? lostDelayTargets(change) : null;
+  return {
+    ...(targets
+      ? { running_delay: { message: RUNNING_DELAY_NOTE, targets } }
+      : {}),
+    ...nextForLogic(change),
+    ...(change.kind === "scenario_active" &&
+    change.scenario_type === "GLOBAL" &&
+    leavesOff(change)
+      ? { message: GLOBAL_MEMORY_NOTE }
+      : {}),
+  };
+}
+
+// An undo writes the other value.
+function leavesOff({ status, requested_value: requested }) {
+  return requested.value === (status === "restored");
+}
+
+// The delays of what the change (or its undo) writes over or takes away.
+function lostDelayTargets(change) {
+  const undone = change.status === "restored";
+  if (change.kind === "scenario_active") {
+    return leavesOff(change) ? change.delayed_targets : null;
+  }
+  let data;
+  if (["block_data_update", "block_action_pause"].includes(change.kind)) {
+    data = undone
+      ? change.applied_snapshot?.data
+      : change.baseline_snapshot.data;
+  } else if (change.kind === "block_create" && undone) {
+    data = change.requested_snapshot.data;
+  } else if (change.kind === "scenario_delete" && !undone) {
+    return storedDelayedTargets(change.baseline_snapshot, change.home_ref);
+  }
+  return data ? delayedTargets(data, change.home_ref) : null;
+}
+
+function nextForLogic(change) {
+  const prepare = (operation, target_ref, input, when) => ({
+    tool: "prepare_native_change",
+    arguments: { operation, target_ref, ...input, reason: change.reason },
+    ...(when ? { when } : {}),
+  });
+  if (
+    change.kind === "logic_assignment" &&
+    change.status === "applied" &&
+    change.applied_snapshot?.logic.active !== true &&
+    !change.configuration_differences?.active
+  ) {
+    return {
+      message:
+        "The logic is assigned but off: it does nothing until logic_active turns it on. Set its options first if they need other values.",
+      next: prepare("logic_active", change.target_ref, { value: true }),
+    };
+  }
+  if (
+    change.kind === "logic_active" &&
+    change.logic_scenario_off &&
+    ["prepared", "applied"].includes(change.status) &&
+    change.requested_value.value === true
+  ) {
+    return {
+      message:
+        "The LOGIC scenario of this logic is off, so the logic does not run on the device even when it is on here. Turn that scenario on too (scenario_active).",
+      next: prepare(
+        "scenario_active",
+        `${change.home_ref}/scenario/${change.target.type}`,
+        { value: true },
+      ),
+    };
+  }
+  const [assignment] =
+    (change.kind === "scenario_delete" &&
+      change.status === "restored" &&
+      change.deleted_snapshot.active &&
+      change.not_restored?.logic_assignments) ||
+    [];
+  return assignment
+    ? {
+        next: prepare(
+          "logic_assignment",
+          `${assignment.service_ref}/logic/${change.recreated_index}`,
+          {},
+          "to have it work on its devices again: repeat for each of not_restored.logic_assignments",
+        ),
+      }
+    : {};
+}
 
 export function classifyScenarioRunDelivery(error) {
   if (error instanceof SprutHubError && error.requestSent === false) {

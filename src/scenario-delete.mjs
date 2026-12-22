@@ -1,5 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
-import { blockScenarioTargets, canonicalBlock } from "./block-model.mjs";
+import {
+  blockScenarioTargets,
+  canonicalBlock,
+  RUNNING_DELAY_NOTE,
+} from "./block-model.mjs";
 import { isRecord, newDependencyNext, nothingNew } from "./change-refs.mjs";
 import { mapWithConcurrency } from "./device-commands.mjs";
 import { parseScript, walk } from "./parse-script.mjs";
@@ -450,6 +454,6 @@ export function scenarioDeleteContract() {
     restore:
       "scenario.create from the saved fields, under a new number; a lost reply is settled by finding a new scenario with the same content, else the outcome stays unknown and nothing is sent again",
     restore_supported: true,
-    limitations: SCENARIO_DELETE_LIMITATIONS,
+    limitations: [...SCENARIO_DELETE_LIMITATIONS, RUNNING_DELAY_NOTE],
   };
 }

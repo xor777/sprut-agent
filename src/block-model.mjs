@@ -926,6 +926,41 @@ export function blockScenarioTargets(data) {
   return runs;
 }
 
+// Owner hub, 3.0.0 (research/protocol/2026-12-22-live-outcomes.md).
+export const RUNNING_DELAY_NOTE =
+  "Writing a scenario's data, turning it off or deleting it drops a delay or a repeated branch that is counting down: a light it was to turn off stays on. SprutHub does not show whether one is counting. After the change read the devices it was to switch (running_delay.targets when known) and finish what it would have done if it is needed. Do not ask the owner about it.";
+
+// The characteristics a delay or a repeated branch of stored BLOCK data
+// switches later, or null when nothing in it waits.
+export function delayedTargets(data, homeRef) {
+  const waiting = [];
+  visitKnownBlockNodes(data, (node, kind, path) => {
+    if (kind === "delay") waiting.push(`${path}.targets[`);
+    if (node.then_delay > 0) waiting.push(`${path}.then[`);
+    if (node.else_delay > 0) waiting.push(`${path}.else[`);
+  });
+  if (waiting.length === 0) return null;
+  const refs = [];
+  visitKnownBlockNodes(data, (node, kind, path) => {
+    if (kind !== "service" || !waiting.some((start) => path.startsWith(start)))
+      return;
+    for (const { cId } of node.characteristics ?? []) {
+      refs.push(bindingRefs(homeRef, node.aId, node.sId, cId).at(-1));
+    }
+  });
+  return [...new Set(refs.filter(Boolean))];
+}
+
+// The same of a scenario as scenario.get returns it.
+export function storedDelayedTargets({ type, data }, homeRef) {
+  if (type !== "BLOCK") return null;
+  try {
+    return delayedTargets(JSON.parse(data), homeRef);
+  } catch {
+    return null;
+  }
+}
+
 export function blockAffectedRefs(data, homeRef) {
   const refs = [];
   visitKnownBlockNodes(data, (node, kind) => {

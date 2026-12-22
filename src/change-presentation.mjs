@@ -41,6 +41,7 @@ import {
   blockCreateSnapshot,
   blockDataUpdateDiff,
   isLogicSourceChange,
+  leftToDo,
   ownedTargetAbsentLimitation,
   publicScenarioTargetReferences,
   scenarioConflictAsksForNewPrepare,
@@ -131,7 +132,14 @@ export function removedUnwritableLimitation(change) {
   ];
 }
 
-export function publicNativeChange(
+export function publicNativeChange(change, observedValue, options) {
+  return {
+    ...describedChange(change, observedValue, options),
+    ...leftToDo(change),
+  };
+}
+
+function describedChange(
   change,
   observedValue = change.observed_value,
   options = {},
@@ -641,7 +649,6 @@ export function publicNativeChange(
       limitations: [
         "The hub evaluates an absolute deadline; no client, daemon, or delayed restore call is required.",
         "Expiration makes the action eligible only on a later ordinary trigger and does not replay missed events.",
-        "Updating BLOCK data can cancel an already running native delay in this scenario.",
         "An unchanged inert controller is removed with the next planned write to this BLOCK; read-only calls do not write.",
         "Active/expired is estimated with the MCP host clock; SprutHub evaluates the deadline with the hub clock.",
         "SprutHub exposes no native compare-and-set; a race remains after the pre-write comparison.",

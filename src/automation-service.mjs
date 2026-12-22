@@ -262,6 +262,7 @@ import {
   existingRuleRelation,
   isBlockChange,
   isLogicSourceChange,
+  leftToDo,
   pauseHasNoProvenHubEffect,
   runnableScenarioSnapshot,
   runSnapshotsEqual,
@@ -780,6 +781,14 @@ export class AutomationService {
         // The characteristic command no-op has never reported ownership.
         ...(kind.command ? {} : { owned_change_created: false }),
         ...(kind.notes ? kind.notes(draft) : {}),
+        ...leftToDo({
+          ...draft.fields,
+          kind: input.operation,
+          status: "applied",
+          home_ref: configuredHomeRef(this.hubSerial),
+          reason: input.reason,
+          requested_value: draft.requested,
+        }),
       };
     }
     return publicNativeChange(

@@ -1,3 +1,4 @@
+import { RUNNING_DELAY_NOTE, storedDelayedTargets } from "./block-model.mjs";
 import {
   characteristicContract,
   logicActiveContract,
@@ -31,6 +32,7 @@ import {
   scenarioOwnerRequired,
   stableJson,
 } from "./change-refs.mjs";
+import { GLOBAL_MEMORY_NOTE } from "./hub-code.mjs";
 import {
   inspectNativeOption,
   isAllowedTelegramTextOption,
@@ -346,12 +348,20 @@ export const NATIVE_VALUE_KINDS = {
     },
     async inspect(service, input) {
       const target = parseLogicRef(input.target_ref, service.hubSerial);
-      return {
-        fields: { target },
-        ...(await readLogicActive(service.client, target)),
-      };
+      const [active, scenarioOff] = await Promise.all([
+        readLogicActive(service.client, target),
+        logicScenarioOff(service.client, target),
+      ]);
+      return { fields: { target, logic_scenario_off: scenarioOff }, ...active };
     },
-    read: (service, change) => readLogicActive(service.client, change.target),
+    async read(service, change) {
+      const [active, scenarioOff] = await Promise.all([
+        readLogicActive(service.client, change.target),
+        logicScenarioOff(service.client, change.target),
+      ]);
+      change.logic_scenario_off = scenarioOff;
+      return active;
+    },
     write: (service, change, value) =>
       service.client.updateLogicActive({
         ...change.target,
@@ -400,7 +410,7 @@ export const NATIVE_VALUE_KINDS = {
       const target = parseScenarioRef(input.target_ref, service.hubSerial);
       const {
         windowKey: _windowKey,
-        name,
+        scenario,
         ...state
       } = await readScenarioActive(service.client, target, {
         beforeChangeRef: input.target_ref,
@@ -408,7 +418,14 @@ export const NATIVE_VALUE_KINDS = {
       return {
         fields: {
           target,
-          ...(typeof name === "string" ? { target_name: name } : {}),
+          ...(typeof scenario.name === "string"
+            ? { target_name: scenario.name }
+            : {}),
+          scenario_type: scenario.type,
+          delayed_targets: storedDelayedTargets(
+            scenario,
+            configuredHomeRef(service.hubSerial),
+          ),
         },
         ...state,
       };
@@ -425,7 +442,7 @@ export const NATIVE_VALUE_KINDS = {
     async read(service, change, { requireWrite = false } = {}) {
       const {
         windowKey,
-        name: _name,
+        scenario: _scenario,
         ...state
       } = await readScenarioActive(service.client, change.target, {
         requireWrite,
@@ -753,6 +770,8 @@ export function generalNativeValueContractFields(operation) {
           restore: "writes back the saved baseline active flag while unchanged",
           limitations: [
             "Predefined (built-in) scenarios cannot be toggled.",
+            RUNNING_DELAY_NOTE,
+            GLOBAL_MEMORY_NOTE,
             "Written as the Active option of the scenario's options window and confirmed when both scenario.get and window.get agree.",
           ],
         },
@@ -1573,6 +1592,19 @@ export async function readLogicActive(client, target) {
   return { value: logicActiveValue(logic), contract: logicActiveContract() };
 }
 
+// A LOGIC of this home is assigned under its scenario's number. While that
+// scenario is off, an assignment turned on does not run (owner hub,
+// 2026-12-22-live-outcomes). The hub's own logics have a name as the type.
+async function logicScenarioOff(client, { type }) {
+  if (!/^\d+$/.test(type)) return undefined;
+  try {
+    return (await client.getScenario(type))?.active === false || undefined;
+  } catch (error) {
+    if (!(error instanceof SprutHubError)) throw error;
+    return undefined;
+  }
+}
+
 // beforeChangeRef is the scenario ref of a contract or prepare read: no change
 // exists yet, so a built-in scenario is refused here and a mismatch points to
 // that scenario instead of the change.
@@ -1654,7 +1686,7 @@ export async function readScenarioActive(
       confirmation: "separate_scenario_get_and_window_get_readback",
     },
     windowKey: scenario.optionsWindow,
-    name: scenario.name,
+    scenario,
   };
 }
 

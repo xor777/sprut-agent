@@ -1,9 +1,11 @@
 import {
   CHARACTERISTIC_HOLD,
   publishedBlockNodes,
+  RUNNING_DELAY_NOTE,
   TIME_TRIGGER,
 } from "./block-model.mjs";
 import { REDACTED_MARK, refuseRedactionMark } from "./change-refs.mjs";
+import { GLOBAL_MEMORY_NOTE } from "./hub-code.mjs";
 import { LAMP_GROUP_TYPES } from "./light-group-members.mjs";
 import {
   isSelectableNativeValidValue,
@@ -325,7 +327,7 @@ export function blockActionPauseContract() {
       full_hub_restart: false,
     },
     limitations: [
-      "Updating BLOCK data can cancel an already running native delay in that scenario.",
+      RUNNING_DELAY_NOTE,
       "Expiration changes eligibility at the next trigger; it does not run the skipped action at the deadline.",
       "An inert expired controller may remain until the next ordinary write to this BLOCK.",
       "A selected subgraph containing trigger=true is rejected because nested trigger registration is not verified.",
@@ -405,7 +407,7 @@ export function logicAssignmentContract(
       restore:
         "deletes owned assignment after child option/active changes are restored",
       limitations: [
-        "Assignment creation, option updates, and activation are separate native operations.",
+        "The logic is assigned off and does nothing until a separate logic_active change turns it on; its options are separate changes too.",
       ],
     };
   }
@@ -534,7 +536,7 @@ export function logicSourceContract(mode, scenarioType = "LOGIC") {
       },
       editable_fields: ["source"],
       // research/protocol/2026-10-23-scenario-code.md 3.2-3.11.
-      runs: "SprutHub runs a GLOBAL's code as soon as it is written, on or off, and again on scenario_run; what it assigns to global (functions and values that BLOCK and LOGIC code call) stays for every scenario until the hub restarts, even after a later write, an error or a delete. Its name, description and flags are not in the code: window_option changes them.",
+      runs: `SprutHub runs a GLOBAL's code as soon as it is written, on or off, and again on scenario_run. ${GLOBAL_MEMORY_NOTE} Its name, description and flags are not in the code: window_option changes them.`,
       prepare:
         "Write the whole code, changing only what the request asks; the prepare lists the changed lines (code_diff) and the devices they name (code_mentions; an id in a list is named only if the changed lines also hold a Hub call with a computed id and parse on their own, so an edit of the list alone names nothing).",
       javascript: HUB_JAVASCRIPT,
