@@ -346,15 +346,21 @@ function linksInUse(state) {
   );
 }
 
-// A home snapshot without the empty OUT entries of its links.
+// A home snapshot without the empty OUT entries of its links and the
+// hasLinks: true SprutHub keeps on their characteristics.
 function withoutEmptyOutLinks(snapshot) {
-  return Object.fromEntries(
-    Object.entries(snapshot).flatMap(([key, value]) => {
-      if (!key.startsWith("link/")) return [[key, value]];
-      const links = JSON.parse(value).filter(carriesSomething);
-      return links.length > 0 ? [[key, JSON.stringify(links)]] : [];
-    }),
-  );
+  const kept = { ...snapshot };
+  for (const [key, value] of Object.entries(snapshot)) {
+    if (!key.startsWith("link/")) continue;
+    const links = JSON.parse(value).filter(carriesSomething);
+    if (links.length > 0) {
+      kept[key] = JSON.stringify(links);
+      continue;
+    }
+    delete kept[key];
+    delete kept[`${key.replace("link/", "characteristic/")}/hasLinks`];
+  }
+  return kept;
 }
 
 // A virtual light group is written step by step: create the accessory, add
