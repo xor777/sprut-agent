@@ -1057,6 +1057,86 @@ test("the login that starts a server is the call's one login when the hub refuse
   assert.equal(loginsOf(hub), 1);
 });
 
+// The list of homes is the first thing a server asks for. A hub that fails
+// on it once must not leave the server dead until a restart, nor cost a
+// second login: the session is there.
+for (const { name, savedToken: token, logins, fail, action = "retry" } of [
+  {
+    name: "refused, with a saved session",
+    savedToken: SIMULATED_HUB_TOKEN,
+    logins: 0,
+    fail: (hub) =>
+      hub.refuseNext("hub.list", { code: -32603, message: "Internal error" }),
+  },
+  {
+    name: "refused, after a login",
+    logins: 1,
+    fail: (hub) =>
+      hub.refuseNext("hub.list", { code: -32603, message: "Internal error" }),
+  },
+  {
+    name: "said to be no method of the hub, after a login",
+    logins: 1,
+    action: "home_overview",
+    fail: (hub) =>
+      hub.refuseNext("hub.list", { code: -32601, message: "Method not found" }),
+  },
+  {
+    name: "lost with the connection, after a login",
+    logins: 1,
+    fail: (hub, onNext) => onNext("hub.list", () => void hub.dropConnections()),
+  },
+]) {
+  test(`the list of homes at start is asked for again by the next call without a login: ${name}`, async (t) => {
+    let awaited;
+    const { hub, client, sessionFile, written } = await setup(t, {
+      savedToken: token,
+      onRequest: ({ method }) => {
+        if (method !== awaited?.method) return;
+        const { act } = awaited;
+        awaited = undefined;
+        act();
+      },
+    });
+    fail(hub, (method, act) => {
+      awaited = { method, act };
+    });
+
+    const failed = await overview(client);
+    assert.equal(failed.isError, true, JSON.stringify(failed));
+
+    const answered = await overview(client);
+    assert.equal(answered.isError, undefined, answered.content[0]?.text);
+    assert.equal(answered.structuredContent.home.ref, homeRef);
+    const sent = await sendCommands(client, [[hallLightOn, true]]);
+    assert.equal(sent.structuredContent.status, "ok");
+    assert.equal(lampOn(hub, 12), true);
+    assert.equal(loginsOf(hub), logins);
+    assert.equal(hub.acceptsToken(await savedToken(sessionFile)), true);
+    assert.equal(failed.structuredContent.error.action, action);
+    assertNoSecrets(
+      JSON.stringify([failed, answered, sent]) + (await written()),
+    );
+  });
+}
+
+// A refusal of the session itself is another matter: each login counts
+// towards the hub's block of the account.
+test("a hub that refuses the session of a login at its list of homes gets no further login", async (t) => {
+  const { hub, client } = await setup(t, {
+    onRequest: (request, simulated) => {
+      if (request.method === "hub.list") simulated.expireTokens();
+    },
+  });
+
+  for (let call = 0; call < 3; call += 1) {
+    const answer = await overview(client);
+    assert.equal(answer.isError, true, JSON.stringify(answer));
+  }
+
+  assert.equal(loginsOf(hub), 1);
+});
+
 // The session is renewed on the way to a device read. What stops it is not
 // the command's fault, and "fix every command" sends the agent the wrong way.
 for (const { name, code, breakIt } of [
