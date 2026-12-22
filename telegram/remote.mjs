@@ -9,13 +9,19 @@ import { escapeHtmlAttr as esc } from "./format-html.mjs";
 
 const MAX_ROWS = 12;
 const MAX_REFS = 4;
+// Of the ordinary ones, and as many of those kept for notifications.
 const MAX_REMOTES = 50;
 const MAX_NAME_CHARS = 60;
 // A lamp may report its new value a moment after sprut-agent has looked.
 const CONFIRM_TRIES = 6;
 const CONFIRM_EVERY_MS = 250;
+// A notification does not wait longer for the values under it.
+const VALUES_WAIT_MS = 10_000;
 const UNITS = { lux: "лк", arcdegrees: "°", W: "Вт", V: "В", kWh: "кВт·ч" };
 
+// Raised when a conversation needs the changed tool: Codex gives it only to a
+// new one.
+export const REMOTE_TOOL_VERSION = 2;
 export const REMOTE_TOOL = {
   type: "function",
   name: "show_remote",
@@ -25,6 +31,11 @@ export const REMOTE_TOOL = {
     type: "object",
     properties: {
       title: { type: "string", description: "Short, in Russian: «Гостиная»" },
+      on_notification: {
+        type: "string",
+        description:
+          "For buttons under a notification: the exact text of the scenario's notify action with mode MESSAGE. The remote is then kept, not sent, and comes with that text as its title each time the hub sends it. A new one for the same text replaces it. Leave out for a remote to use now.",
+      },
       rows: {
         type: "array",
         minItems: 1,
@@ -53,6 +64,8 @@ const isScenario = (ref) => /\/scenario\/[^/]+$/.test(ref);
 const homeRefOf = (ref) => /^spruthub:\/\/hub\/[^/]+/.exec(ref)?.[0];
 const deviceOf = (ref) => String(ref).replace(/\/service\/.*/, "");
 const refsOf = ({ rows }) => rows.flatMap(({ refs }) => refs);
+// The hub may store the spaces of a text otherwise.
+const oneLine = (text) => text.trim().replace(/\s+/g, " ");
 const labelOf = ({ rows }, ref) =>
   rows.find(({ refs }) => refs.includes(ref))?.label;
 
@@ -180,11 +193,19 @@ export class Remotes {
   }
 
   async #save() {
-    this.#remotes = new Map([...this.#remotes].slice(-MAX_REMOTES));
+    const all = [...this.#remotes];
+    const latest = (isKept) =>
+      all
+        .filter(([, { onNotification }]) => Boolean(onNotification) === isKept)
+        .slice(-MAX_REMOTES);
+    this.#remotes = new Map([...latest(true), ...latest(false)]);
     const json = JSON.stringify(
       { version: 1, remotes: [...this.#remotes.values()] },
       // Not what is kept in memory only.
-      ["version", "remotes", "id", "chatId", "title", "rows", "label", "refs"],
+      [
+        ...["version", "remotes", "id", "chatId", "title", "onNotification"],
+        ...["rows", "label", "refs"],
+      ],
     );
     this.#saving = this.#saving
       .then(() => atomicWriteFile(this.#bot.file, json))
@@ -209,10 +230,12 @@ export class Remotes {
       );
     }
     const short = (text) => text.trim().slice(0, MAX_NAME_CHARS);
+    const notification = oneLine(args.on_notification ?? "");
     const remote = live({
       id: randomBytes(8).toString("hex"),
       chatId,
-      title: short(args.title),
+      title: notification || short(args.title),
+      onNotification: notification !== "",
       rows: args.rows.map(({ label, refs }) => ({ label: short(label), refs })),
     });
     const checks = remote.rows.flatMap(({ label, refs }) => {
@@ -229,9 +252,11 @@ export class Remotes {
     if (problems.length > 0) {
       throw new Error(`исправь и вызови ещё раз.\n${problems.join("\n")}`);
     }
-    await this.#bot.api.sendRichMessage(chatId, renderRemote(remote), {
-      signal: this.#bot.signal,
-    });
+    if (remote.onNotification) {
+      this.#remotes.delete(this.#keptFor(chatId, notification)?.id);
+    } else {
+      await this.#send(remote);
+    }
     this.#remotes.set(remote.id, remote);
     await this.#save();
     const hasButtons = (ref) =>
@@ -239,7 +264,48 @@ export class Remotes {
     const readings = remote.rows
       .filter(({ refs }) => !refs.some(hasButtons))
       .map(({ label }) => `«${label}»`);
-    return `Пульт отправлен хозяину отдельным сообщением. Что в нём, он видит сам, не перечисляй.${readings.length > 0 ? ` Без кнопок, там только показания или нет связи: ${readings.join(", ")}.` : ""}`;
+    const outcome = remote.onNotification
+      ? `Пульт сохранён и придёт хозяину вместе с уведомлением «${notification}».`
+      : "Пульт отправлен хозяину отдельным сообщением. Что в нём, он видит сам, не перечисляй.";
+    return `${outcome}${readings.length > 0 ? ` Без кнопок, там только показания или нет связи: ${readings.join(", ")}.` : ""}`;
+  }
+
+  #keptFor(chatId, notification) {
+    return [...this.#remotes.values()].find(
+      (remote) =>
+        remote.onNotification &&
+        remote.chatId === chatId &&
+        remote.title === notification,
+    );
+  }
+
+  #send(remote) {
+    return this.#bot.api.sendRichMessage(remote.chatId, renderRemote(remote), {
+      signal: this.#bot.signal,
+    });
+  }
+
+  // Sends the remote kept for a notification with its text and fresh values.
+  // Resolves to false when there is none or it did not work out: the text is
+  // then still to be sent.
+  async notify(chatId, text) {
+    const remote = this.#keptFor(chatId, oneLine(text));
+    if (!remote) return false;
+    try {
+      const { signal } = this.#bot;
+      await Promise.race([
+        this.#read(remote),
+        sleep(VALUES_WAIT_MS, null, { signal, ref: false }).then(() => {
+          throw new Error("the values took too long");
+        }),
+      ]);
+      remote.note = undefined;
+      await this.#send(remote);
+      return true;
+    } catch (error) {
+      this.#bot.logger(`[telegram] no buttons sent: ${error?.message}`);
+      return false;
+    }
   }
 
   // A press of the owner; chatId is their own chat, null for any other.

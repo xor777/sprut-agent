@@ -14,6 +14,7 @@ import {
   redactTelegramSecrets,
   saveAllowedUserIds,
 } from "./config.mjs";
+import { Notifications, OUTAGE_AFTER_MS } from "./notifications.mjs";
 import { Remotes } from "./remote.mjs";
 import {
   MAX_TELEGRAM_PHOTO_BYTES,
@@ -198,6 +199,7 @@ export class TelegramBotRunner {
   #api;
   #sessions;
   #remotes;
+  #notifications;
   #allowedUserIds;
   #logger;
   #pollTimeoutSec;
@@ -231,6 +233,7 @@ export class TelegramBotRunner {
     progressDelayMs = 3500,
     progressEditIntervalMs = 1500,
     ownerAnswerTimeoutMs = OWNER_ANSWER_TIMEOUT_MS,
+    outageAfterMs = OUTAGE_AFTER_MS,
     now = () => Date.now(),
   }) {
     if (!config) throw new Error("TelegramBotRunner requires config");
@@ -262,6 +265,20 @@ export class TelegramBotRunner {
         logger: this.#logger,
         interruptGraceMs,
       });
+
+    this.#notifications = new Notifications({
+      env,
+      token: config.token,
+      outageAfterMs,
+      now,
+      logger: this.#logger,
+      send: (text) => {
+        // The id of a private chat is that of its owner.
+        for (const chatId of this.#allowedUserIds) {
+          this.#track(this.#notify(chatId, text));
+        }
+      },
+    });
   }
 
   async start() {
@@ -330,6 +347,7 @@ export class TelegramBotRunner {
       `[telegram] started ${botHandle} (${this.#allowedUserIds.size} allowed user(s), model=${this.#config.codexModel}, effort=${this.#config.codexEffort}, tier=${this.#config.codexServiceTier})`,
     );
 
+    this.#notifications.start();
     this.#pollPromise = this.#pollLoop();
     return me;
   }
@@ -613,6 +631,9 @@ export class TelegramBotRunner {
         input = [{ type: "text", text }];
       }
 
+      const news = this.#notifications.newsFor(chatId);
+      input.push(...news.input);
+
       progress = this.#createProgressTracker(chatId);
       const reply = await this.#sessions.sendTurn(chatId, input, {
         onProgress: (commentary) => progress.update(commentary),
@@ -627,6 +648,7 @@ export class TelegramBotRunner {
         },
         onTool: (args) => this.#remotes.show(chatId, args),
       });
+      news.markKnown();
       stopTyping();
       await progress.finish();
       if (this.#stopped) return;
@@ -903,13 +925,19 @@ export class TelegramBotRunner {
     return "Что-то у меня сломалось, не ответил. Попробуй ещё раз чуть позже.";
   }
 
-  async #safeSendMessage(chatId, text) {
+  // A text from the hub is data: no markup.
+  async #notify(chatId, text) {
+    if (await this.#remotes.notify(chatId, text)) return;
+    await this.#safeSendMessage(chatId, text, { parseMode: null });
+  }
+
+  async #safeSendMessage(chatId, text, options) {
     if (this.#stopped) return;
     try {
       await this.#api.sendMessage(
         chatId,
         redactTelegramSecrets(text, this.#config.token),
-        { signal: this.#abortController?.signal },
+        { ...options, signal: this.#abortController?.signal },
       );
     } catch (error) {
       if (this.#stopped || error?.name === "AbortError") return;
@@ -930,6 +958,7 @@ export class TelegramBotRunner {
     await Promise.allSettled([
       poll ?? Promise.resolve(),
       this.#sessions.close(),
+      this.#notifications.close(),
     ]);
     if (this.#inFlight.size > 0) {
       await Promise.allSettled([...this.#inFlight]);

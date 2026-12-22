@@ -19,7 +19,7 @@ import {
   redactTelegramSecrets,
 } from "./config.mjs";
 import { TELEGRAM_DEVELOPER_INSTRUCTIONS } from "./persona.mjs";
-import { REMOTE_TOOL } from "./remote.mjs";
+import { REMOTE_TOOL, REMOTE_TOOL_VERSION } from "./remote.mjs";
 
 const DEFAULT_REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -905,7 +905,7 @@ export class CodexSessionManager {
           ) {
             this.#sessions.set(chatId, {
               threadId: entry.threadId,
-              hasTools: entry.hasTools === true,
+              toolVersion: entry.toolVersion,
               updatedAt:
                 typeof entry.updatedAt === "string"
                   ? entry.updatedAt
@@ -929,7 +929,7 @@ export class CodexSessionManager {
         for (const [chatId, entry] of this.#sessions) {
           chats[chatId] = {
             threadId: entry.threadId,
-            hasTools: entry.hasTools,
+            toolVersion: entry.toolVersion,
             updatedAt: entry.updatedAt,
           };
         }
@@ -1015,13 +1015,17 @@ export class CodexSessionManager {
 
   #rememberThread(chatKey, threadId) {
     const updatedAt = new Date().toISOString();
-    this.#sessions.set(chatKey, { threadId, hasTools: true, updatedAt });
+    this.#sessions.set(chatKey, {
+      threadId,
+      toolVersion: REMOTE_TOOL_VERSION,
+      updatedAt,
+    });
     return this.#saveSessions();
   }
 
   // A message, a press on a remote and /new take turns with the chat's thread.
   // Codex gives show_remote only to a thread that starts with it: one begun
-  // before that is not resumed, but replaced once.
+  // with none or an older one is not resumed, but replaced once.
   #ensureThread(client, chatKey) {
     return this.#enqueueChat(`thread:${chatKey}`, () =>
       this.#openThread(client, chatKey),
@@ -1030,7 +1034,7 @@ export class CodexSessionManager {
 
   async #openThread(client, chatKey) {
     const existing = this.#sessions.get(chatKey);
-    if (existing?.hasTools) {
+    if (existing?.toolVersion === REMOTE_TOOL_VERSION) {
       if (client.loadedThreads.has(existing.threadId)) {
         return existing.threadId;
       }

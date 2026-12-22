@@ -1,4 +1,5 @@
 import { setDefaultAutoSelectFamilyAttemptTimeout } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
 import { DEFAULT_TELEGRAM_API_BASE, redactTelegramSecrets } from "./config.mjs";
 import { splitTelegramHtmlChunks } from "./format-html.mjs";
 
@@ -12,6 +13,8 @@ const TELEGRAM_HTML_PARSE_ERROR_RE =
   /can't parse entities|unsupported start tag|unclosed|expected end tag/i;
 const TELEGRAM_NOT_MODIFIED_ERROR_RE = /message is not modified/i;
 const DISABLED_LINK_PREVIEW = { is_disabled: true };
+const SEND_TRIES = 3;
+const RESEND_AFTER_SEC = 1;
 
 export class TelegramApiError extends Error {
   constructor(
@@ -226,6 +229,22 @@ export class TelegramApi {
     return payload.result;
   }
 
+  // Sends a new message, again if it got lost on the way or came too soon: one
+  // that comes twice is better than one that never does.
+  async #send(method, params, options) {
+    for (let left = SEND_TRIES - 1; ; left -= 1) {
+      try {
+        return await this.call(method, params, options);
+      } catch (error) {
+        const pause =
+          error.retryAfterSeconds ??
+          (error.code === "network" ? RESEND_AFTER_SEC : null);
+        if (left === 0 || pause === null) throw error;
+        await sleep(pause * 1000, null, { signal: options.signal });
+      }
+    }
+  }
+
   getMe(options = {}) {
     return this.call("getMe", {}, options);
   }
@@ -281,7 +300,7 @@ export class TelegramApi {
       const sent = [];
       for (const chunk of chunks) {
         sent.push(
-          await this.call(
+          await this.#send(
             "sendMessage",
             { ...baseParams, text: chunk },
             callOptions,
@@ -299,7 +318,7 @@ export class TelegramApi {
     for (const chunk of chunks) {
       try {
         sent.push(
-          await this.call(
+          await this.#send(
             "sendMessage",
             { ...baseParams, text: chunk.html, parse_mode: "HTML" },
             callOptions,
@@ -312,7 +331,7 @@ export class TelegramApi {
           TELEGRAM_HTML_PARSE_ERROR_RE.test(error.message)
         ) {
           sent.push(
-            await this.call(
+            await this.#send(
               "sendMessage",
               { ...baseParams, text: chunk.plain },
               callOptions,
@@ -377,7 +396,7 @@ export class TelegramApi {
       rich_message: { html: this.#scrub(html), skip_entity_detection: true },
     };
     return messageId === undefined
-      ? this.call("sendRichMessage", params, callOptions)
+      ? this.#send("sendRichMessage", params, callOptions)
       : this.#edit({ ...params, message_id: messageId }, callOptions);
   }
 
