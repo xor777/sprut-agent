@@ -406,26 +406,27 @@ export class Remotes {
       isSeen: isSeen || sent_as !== undefined,
       change_ref,
       missed: missedBy(label, results[0]),
+      isGroup: results[0].lamp_group !== undefined,
     });
     return undefined;
   }
 
   // After the last press in the queue: waits for the sent values to show and
   // resolves to what did not. A group shows its last changed lamp, so of its
-  // lamps sprut-agent is asked again.
+  // lamps sprut-agent is asked again, and the group follows them a little
+  // later: its button waits for that.
   async #settle(remote) {
-    const isUnseen = (ref) => {
-      const { value, before, isSeen, missed } = remote.sent.get(ref);
-      if (missed) return true;
+    const isShown = (ref) => {
+      const { value, before } = remote.sent.get(ref);
       const point = remote.points.get(ref);
       const now = point?.current_value.value;
       // Lamps round the percents they are given.
       const rounds = point?.capabilities.unit === "%" && now !== before;
-      return !(
-        isSeen ||
-        now === value ||
-        (rounds && Math.abs(now - value) <= 2)
-      );
+      return now === value || (rounds && Math.abs(now - value) <= 2);
+    };
+    const isUnseen = (ref) => {
+      const { isSeen, missed } = remote.sent.get(ref);
+      return Boolean(missed) || !(isSeen || isShown(ref));
     };
     const unseen = () => [...remote.sent.keys()].filter(isUnseen);
     for (let left = CONFIRM_TRIES; left > 0; left -= 1) {
@@ -445,6 +446,14 @@ export class Remotes {
     }
     if (remote.waiting > 1) return undefined;
     await this.#read(remote);
+    const behind = () =>
+      [...remote.sent.keys()].filter(
+        (ref) => remote.sent.get(ref).isGroup && !isShown(ref),
+      );
+    for (let left = 2; left > 0 && behind().length > 0; left -= 1) {
+      await sleep(CONFIRM_EVERY_MS, null, { signal: this.#bot.signal });
+      await this.#read(remote, behind());
+    }
     const missed = unseen().flatMap(
       (ref) =>
         remote.sent.get(ref).missed ?? [[NOT_CONFIRMED, labelOf(remote, ref)]],

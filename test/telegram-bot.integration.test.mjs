@@ -3093,14 +3093,12 @@ test("lamps of a group that did not take the press are named, though the group s
       !bot.lines().some((line) => noLink.test(line)),
   );
 
-  // Its lamps cannot be read at once: what the group shows is no answer.
-  const lamp = bot.point(41, 14).control;
-  const asked = !lamp.value.boolValue;
+  // The hub did not say which lamps it has: what the group shows is no answer.
   bot.hub.refuseNext("link.list", { code: -32603, message: "busy" });
-  const pressed = bot.press(1001, bot.button(now));
-  await waitFor(() => lamp.value.boolValue === asked);
-  lamp.value = { boolValue: !asked };
-  assert.match(await pressed, /^Лампа люстры 1: хаб не подтвердил команду/);
+  assert.match(
+    await bot.press(1001, bot.button(now)),
+    /^Люстра: хаб не подтвердил команду/,
+  );
 });
 
 test("a command that did not get through is told, and the remote shows what is, not what was wished", async (t) => {
