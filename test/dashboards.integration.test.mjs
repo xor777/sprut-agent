@@ -5026,6 +5026,111 @@ for (const [deleted, steps] of Object.entries(EVENINGS_WITH_A_DELETION)) {
   });
 }
 
+// «Меню» with a shortcut to «Гости» beside «Гости» and «Дача»; the evening
+// deletes «Гости» last, so its undo puts it back first, under a new id.
+const SHORTCUT_EVENINGS = {
+  "was turned away from it": [
+    ["dashboard_widget_update", "shortcut", ["cottage"]],
+  ],
+  "was turned away from it and back": [
+    ["dashboard_widget_update", "shortcut", ["cottage"]],
+    ["dashboard_widget_update", "shortcut", ["guests", "cottage"]],
+  ],
+  "was renamed": [["dashboard_widget_update", "shortcut", ["guests"], "Куда"]],
+  "was edited and deleted": [
+    ["dashboard_widget_update", "shortcut", ["guests", "cottage"]],
+    ["dashboard_widget_delete", "shortcut"],
+  ],
+  "went with its column": [["dashboard_column_delete", "column"]],
+  "went with its dashboard": [["dashboard_delete", "menu"]],
+};
+
+for (const [what, steps] of Object.entries(SHORTCUT_EVENINGS)) {
+  for (const together of [true, false]) {
+    test(`a shortcut of «Меню» to a dashboard deleted later, which ${what}, leads to it again after «верни как было» ${together ? "of all at once" : "one by one, with the dashboard deleted twice"}`, async (t) => {
+      const { hub, client } = await setup(t);
+      const refs = {};
+      for (const [key, name] of [
+        ["menu", "Меню"],
+        ["guests", "Гости"],
+        ["cottage", "Дача"],
+      ]) {
+        const { applied } = await prepareAndApply(client, {
+          operation: "dashboard_create",
+          target_ref: HOME_REF,
+          name,
+          column_names: ["Главное"],
+          reason: "Дашборд с меню",
+        });
+        refs[key] = applied.created_dashboard_ref;
+        if (key === "menu") refs.column = applied.created_columns[0].ref;
+      }
+      const shortcutTo = (keys, name = "Перейти") => ({
+        type: "shortcut",
+        name,
+        shortcut_ids: keys.map((key) => Number(path.basename(refs[key]))),
+      });
+      refs.shortcut = (
+        await prepareAndApply(client, {
+          operation: "dashboard_widget_create",
+          target_ref: refs.column,
+          widget: shortcutTo(["guests"]),
+          reason: "Меню",
+        })
+      ).applied.created_widget_ref;
+
+      const change_refs = [];
+      for (const [operation, target, keys, name] of [
+        ...steps,
+        ["dashboard_delete", "guests"],
+      ]) {
+        const { change_ref } = await call(client, "prepare_native_change", {
+          operation,
+          target_ref: refs[target],
+          ...(keys ? { widget: shortcutTo(keys, name) } : {}),
+          reason: "Вечерняя правка",
+        });
+        const applied = await call(client, "apply_native_change", {
+          change_ref,
+        });
+        assert.equal(applied.status, "applied", operation);
+        change_refs.push(change_ref);
+      }
+      if (together) {
+        const undone = await call(client, "restore_native_change", {
+          change_refs,
+        });
+        assert.equal(undone.status, "ok", JSON.stringify(undone.results));
+      } else {
+        for (const change_ref of change_refs.toReversed()) {
+          const undone = await call(client, "restore_native_change", {
+            change_ref,
+          });
+          assert.equal(undone.status, "restored", undone.operation);
+          if (change_ref !== change_refs.at(-1)) continue;
+          await call(client, "restore_native_change", {
+            change_ref: await prepareAndApplyDeletion(
+              client,
+              undone.recreated_dashboard_ref,
+            ),
+          });
+        }
+      }
+      const names = new Map(
+        hub.state.dashboards.map(({ id, name }) => [id, name]),
+      );
+      const menu = hub.state.dashboards.find(({ name }) => name === "Меню");
+      const [shortcut] = menu.columns[0].widgets;
+      assert.equal(shortcut?.name, "Перейти");
+      const { items } = shortcut.payload ?? shortcut.shortcut;
+      assert.deepEqual(
+        items.map(({ id }) => names.get(id)),
+        ["Гости"],
+      );
+    });
+  }
+}
+
 test("a dashboard created, filled and deleted in one evening leaves nothing after «верни как было», and one deleted twice comes back once", async (t) => {
   const { hub, client } = await setup(t);
   const { ref } = await filledDashboard(client);
