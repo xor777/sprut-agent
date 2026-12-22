@@ -5469,6 +5469,25 @@ for (const deleted of [
   });
 }
 
+test("two dashboards of one shortcut undone together wait for each other when a request is lost, and the repeat brings all back", async (t) => {
+  const { hub, client, hooks } = await setupWithHooks(t);
+  const refs = await manyMenus(client);
+  const before = shownMenus(hub);
+  const change_refs = [
+    await prepareAndApplyDeletion(client, refs.guests),
+    await prepareAndApplyDeletion(client, refs.cottage),
+  ];
+  onNth(hooks, WIDGET_UPDATE, 1, () => hub.loseNext(WIDGET_UPDATE));
+  const stopped = await undoAll(client, change_refs);
+  assert.deepEqual(
+    stopped.results.map(({ reason }) => reason),
+    ["restore_unconfirmed", "waits_for_undo"],
+  );
+  const undone = await undoAll(client, change_refs);
+  assert.equal(undone.status, "ok", JSON.stringify(undone.results));
+  assert.deepEqual(shownMenus(hub), before);
+});
+
 const editShortcut = (hub, ref, edit) => {
   const [dashboardId, id] = ref.match(/\d+/g).slice(-2).map(Number);
   return hub.request({
@@ -5663,7 +5682,7 @@ test("a shortcut the owner edited while its return was unanswered is not written
 });
 
 test("an earlier edit of a shortcut is undone only after the deletion that took a dashboard out of it", async (t) => {
-  const { hub, client, hooks } = await setupWithHooks(t);
+  const { hub, client } = await setup(t);
   const refs = await menuOfDashboards(client);
   const before = shownMenus(hub);
   const { prepared } = await prepareAndApply(client, {
@@ -5677,20 +5696,6 @@ test("an earlier edit of a shortcut is undone only after the deletion that took 
   const early = await undoOne(client, edit);
   assert.equal(early.conflict_reason, "later_owned_change");
   assert.equal(early.restore_first_change_ref, deletion);
-  // The same while the undo of the deletion has stopped at the shortcut.
-  onNth(hooks, WIDGET_UPDATE, 1, () => hub.loseNext(WIDGET_UPDATE));
-  const stopped = await undoAll(client, [edit, deletion]);
-  assert.deepEqual(
-    stopped.results.map(({ status, reason, later_change_ref }) => [
-      status,
-      reason,
-      later_change_ref,
-    ]),
-    [
-      ["uncertain", "restore_unconfirmed", undefined],
-      ["skipped", "later_change", deletion],
-    ],
-  );
   const undone = await undoAll(client, [edit, deletion]);
   assert.equal(undone.status, "ok", JSON.stringify(undone.results));
   assert.deepEqual(shownMenus(hub), before);

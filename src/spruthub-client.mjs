@@ -2098,21 +2098,9 @@ export class SprutHubClient {
     return dashboards;
   }
 
-  // Every dashboard with its widgets. That the list carries them is not
-  // observed (2026-11-26-dashboards), so one without any is read one by one.
+  // Every dashboard with its columns and widgets, as getDashboard answers one.
   async getDashboards() {
-    const listed = (await this.listDashboards()).map(normalizeNativeDashboard);
-    if (
-      listed.some(({ columns }) =>
-        columns.some(({ widgets }) => widgets.length > 0),
-      )
-    ) {
-      return listed;
-    }
-    const read = await Promise.all(
-      listed.map(({ id }) => this.getDashboard(id)),
-    );
-    return read.filter((dashboard) => dashboard !== null);
+    return (await this.listDashboards()).map(normalizeNativeDashboard);
   }
 
   async getDashboard(

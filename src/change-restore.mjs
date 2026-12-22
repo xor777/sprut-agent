@@ -279,10 +279,7 @@ export function restoreChangesResult(homeRef, results) {
     status:
       summary.restored === summary.total &&
       !results.some(
-        (result) =>
-          result.skipped_widgets ||
-          result.skipped_shortcuts ||
-          result.shortcuts_unknown,
+        (result) => result.skipped_widgets || result.skipped_shortcuts,
       )
         ? "ok"
         : "incomplete",
@@ -402,15 +399,13 @@ function recreatedDashboard(result) {
 function notBack({
   skipped_widgets: widgets,
   skipped_shortcuts: shortcuts,
-  shortcuts_unknown: unknown,
   message,
 }) {
-  const parts = {
+  return {
     ...(widgets?.length > 0 ? { skipped_widgets: widgets } : {}),
     ...(shortcuts ? { skipped_shortcuts: shortcuts } : {}),
-    ...(unknown ? { shortcuts_unknown: unknown } : {}),
+    ...(message ? { message } : {}),
   };
-  return Object.keys(parts).length > 0 ? { ...parts, message } : {};
 }
 
 function recreatedCatalog(result) {
