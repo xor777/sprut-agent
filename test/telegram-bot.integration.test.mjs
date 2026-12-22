@@ -454,6 +454,15 @@ async function startMockTelegramServer({ token = TEST_TOKEN } = {}) {
       if (!methodFaults.has(method)) methodFaults.set(method, []);
       methodFaults.get(method).push(fault);
     },
+    // The rich message sent last to the chat, as Telegram took it: a refused
+    // edit changes nothing here.
+    richMessage(chatId) {
+      const [key, shown] =
+        [...messageSnapshots].findLast(
+          ([key, { html }]) => html && key.startsWith(`${chatId}:`),
+        ) ?? [];
+      return key && { messageId: Number(key.split(":")[1]), html: shown.html };
+    },
     clearFaults(method = null) {
       if (method === null) {
         methodFaults.clear();
@@ -605,6 +614,7 @@ rl.on("line", async (line) => {
 
   if (msg.method === "thread/resume") {
     const ctrl = readControl();
+    await new Promise((resolve) => setTimeout(resolve, ctrl.resumeMs ?? 0));
     if (ctrl.failNextResume) {
       ctrl.failNextResume = false;
       writeControl(ctrl);
@@ -2767,12 +2777,23 @@ async function startRemoteBot(t, { faults, ...options } = {}) {
     (await bot.harness.readTrace())
       .filter(({ event }) => event === "tool_result")
       .map(({ result }) => result);
-  const html = (chatId) => richCalls(chatId).at(-1)?.html ?? "";
+  const html = (chatId = 1001) => bot.tg.richMessage(chatId)?.html ?? "";
   return {
     ...bot,
     hub,
     richCalls,
     html,
+    // On the remote's own message.
+    press: (userId, data, extra) =>
+      bot.press(userId, data, {
+        messageId: bot.tg.richMessage(1001)?.messageId,
+        ...extra,
+      }),
+    point: (aId, cId) =>
+      hub.state.accessories
+        .find(({ id }) => id === aId)
+        .services.find(({ sId }) => sId === 13)
+        .characteristics.find((point) => point.cId === cId),
     // The remote as it reads in the chat, a line for each block and row.
     lines: (chatId) =>
       html(chatId)
@@ -2868,13 +2889,11 @@ test("a remote asked for in the chat works the home without the model and shows 
     cId: 14,
     value: { boolValue: true },
   });
-  const thermometer = bot.hub.state.accessories
-    .find(({ id }) => id === 25)
-    .services.find(({ sId }) => sId === 13)
-    .characteristics.find(({ cId }) => cId === 14);
-  thermometer.control.value = { doubleValue: 19 };
-  await bot.press(1001, bot.button("Обновить"));
-  await waitFor(() => bot.lines()[2] === "Вкл|−|+");
+  bot.point(25, 14).control.value = { doubleValue: 19 };
+  bot.hub.changeByHand({ aId: 15, sId: 13, cId: 15, value: { intValue: 30 } });
+  await bot.press(1001, bot.button("+"));
+  await waitFor(() => bot.lines()[1] === "Люстра, яркость 40 %");
+  assert.equal(bot.lines()[2], "Вкл|−|+");
   assert.equal(bot.lines()[10], "Температура в спальне|19 °C");
   await bot.press(1001, bot.button("Всё выключить"));
   await waitFor(() => bot.lines()[2] === "Выкл|−|+");
@@ -2916,19 +2935,99 @@ test("quick presses add up, also while the lamp is slow to report", async (t) =>
   const answers = await Promise.all([1, 2, 3].map(() => bot.press(1001, lamp)));
   assert.deepEqual(answers, [undefined, undefined, undefined]);
   await waitFor(() => bot.lines()[3] === "Торшер, яркость 85 %");
+  // Any other trouble with the edit is tried once more too.
+  bot.tg.failNext("editMessageText", { status: 500 });
+  await bot.press(1001, bot.button("Вкл", 0));
+  await waitFor(() => bot.lines()[2] === "Выкл|−|+");
+  await waitFor(() => bot.lines()[3] === "Торшер, яркость 85 %");
   assert.deepEqual(bot.commands(), [
     ["15.15", 70],
     ["15.15", 60],
     ["16.15", 65],
     ["16.15", 75],
     ["16.15", 85],
+    ["15.14", false],
   ]);
   for (let press = 0; press < 3; press += 1) await bot.press(1001, lamp);
   await waitFor(() => bot.lines()[3] === "Торшер, яркость 100 %");
-  assert.deepEqual(bot.commands().slice(5, 7), [
+  assert.deepEqual(bot.commands().slice(6, 8), [
     ["16.15", 95],
     ["16.15", 100],
   ]);
+});
+
+test("a mode button keeps its meaning when the hub's list of modes changes", async (t) => {
+  const bot = await startRemoteBot(t);
+  await bot.show({
+    title: "Климат",
+    rows: [{ label: "Кондиционер", refs: [pointRef(19, 15)] }],
+  });
+  const cool = bot.button("Охлаждение");
+  const { control } = bot.point(19, 15);
+  control.validValues.reverse();
+  await bot.press(1001, cool);
+  assert.deepEqual(bot.commands(), [["19.15", 2]]);
+  await waitFor(() => /style="success"[^>]*>Охлаждение</.test(bot.html()));
+
+  control.value = { intValue: 0 };
+  control.validValues = control.validValues.filter(
+    ({ value }) => value.intValue !== 2,
+  );
+  await bot.press(1001, cool);
+  await waitFor(() => !bot.html().includes("Охлаждение"));
+  assert.equal(bot.commands().length, 1, "a mode that is gone is not sent");
+});
+
+test("an unconfirmed command is told whatever is pressed after it, and never shown as done", async (t) => {
+  const bot = await startRemoteBot(t, {
+    faults: {
+      stuckActuators: [{ aId: 16 }],
+      droppedReply: [{ method: "scenario.run" }],
+    },
+  });
+  bot.hub.state.accessories.find(({ id }) => id === 16).online = true;
+  bot.point(16, 15).control.value = { intValue: 99 };
+  await bot.show({
+    title: "Свет",
+    rows: [
+      CHANDELIER,
+      FLOOR_LAMP,
+      { label: "Всё выключить", refs: [`${HOME_REF}/scenario/11`] },
+    ],
+  });
+  const notConfirmed = /^Торшер: хаб не подтвердил команду/;
+  const lampOff = bot.button("Вкл", 1);
+
+  // Quickly after it another lamp, which works.
+  const [, last] = await Promise.all([
+    bot.press(1001, lampOff),
+    bot.press(1001, bot.button("−", 0)),
+  ]);
+  assert.match(last, notConfirmed);
+  await waitFor(() => bot.lines()[1] === "Люстра, яркость 70 %");
+  assert.equal(bot.lines()[4], "Вкл|−|+");
+  assert.ok(bot.lines().some((line) => notConfirmed.test(line)));
+
+  // One percent short is not the rounding of a lamp that did not move.
+  assert.match(await bot.press(1001, bot.button("+", 1)), notConfirmed);
+
+  // The hub goes silent before the lamp can be read again.
+  const pressed = Promise.all([
+    bot.press(1001, lampOff),
+    bot.press(1001, bot.button("Обновить")),
+  ]);
+  const writes = bot.commands().length;
+  await waitFor(() => bot.commands().length > writes);
+  for (let read = 0; read < 12; read += 1) {
+    bot.hub.refuseNext("accessory.get", { code: -32603, message: "busy" });
+  }
+  await pressed;
+  await waitFor(() => bot.lines().some((line) => /не ответил/.test(line)));
+  assert.equal(bot.lines()[4], "Вкл|−|+");
+
+  // The scenario ran, only the hub's reply was lost.
+  const run = await bot.press(1001, bot.button("Всё выключить"));
+  assert.match(run, /^Всё выключить: хаб не подтвердил запуск/);
 });
 
 test("a command that did not get through is told, and the remote shows what is, not what was wished", async (t) => {
@@ -3020,6 +3119,7 @@ test("an old remote works after a restart, and a forgotten one says so", async (
 
 test("the model is told which rows to fix, and nothing goes to the chat", async (t) => {
   const bot = await startRemoteBot(t);
+  bot.hub.state.scenarios.find(({ index }) => index === "9").predefined = true;
   for (const [args, complaint] of [
     [
       {
@@ -3042,6 +3142,36 @@ test("the model is told which rows to fix, and nothing goes to the chat", async 
       },
       /«Дверь».*выключен/s,
     ],
+    [
+      {
+        title: "Свет",
+        rows: [{ label: "Протечка", refs: [`${HOME_REF}/scenario/9`] }],
+      },
+      /«Протечка».*встроенн/s,
+    ],
+    // Two devices, or a device and a scenario, under one name.
+    [
+      {
+        title: "Свет",
+        rows: [
+          FLOOR_LAMP,
+          { label: "Люстра", refs: [pointRef(15, 14), pointRef(16, 15)] },
+        ],
+      },
+      /«Люстра».*accessory\/15.*accessory\/16/s,
+    ],
+    [
+      {
+        title: "Свет",
+        rows: [
+          {
+            label: "Люстра",
+            refs: [pointRef(15, 14), `${HOME_REF}/scenario/11`],
+          },
+        ],
+      },
+      /«Люстра».*scenario\/11/s,
+    ],
     [{ title: "Свет", rows: [] }, /rows/],
     [{ title: "Свет", rows: [{ label: "Люстра" }] }, /refs/],
   ]) {
@@ -3055,8 +3185,18 @@ test("the model is told which rows to fix, and nothing goes to the chat", async 
     rows: [{ ...CHANDELIER, label: 'Люстра "<b>&' }],
   });
   assert.equal(escaped.success, true);
+  assert.doesNotMatch(escaped.contentItems[0].text, /Без кнопок/);
   assert.match(bot.html(), /Свет &lt;i&gt;&amp; тень/);
   assert.match(bot.html(), /Люстра &quot;&lt;b&gt;&amp;/);
+  const readings = await bot.show({
+    title: "Климат",
+    rows: [FLOOR_LAMP, { label: "Кондиционер", refs: [pointRef(19, 16)] }],
+  });
+  assert.equal(readings.success, true);
+  assert.match(
+    readings.contentItems[0].text,
+    /Без кнопок, только показания: «Кондиционер»/,
+  );
 });
 
 test("presses, turns and questions do not wait for each other", async (t) => {
@@ -3069,6 +3209,28 @@ test("presses, turns and questions do not wait for each other", async (t) => {
   assert.deepEqual(await bot.answers(), [], "the question is still open");
   await bot.press(1001, yes);
   await waitFor(async () => (await bot.answers()).length === 1);
+});
+
+test("/new forgets the conversation that a press is just bringing back", async (t) => {
+  const bot = await startRemoteBot(t);
+  await bot.show({ title: "Свет", rows: [CHANDELIER] });
+  await waitFor(() => bot.texts(1001).includes("пульт: true"));
+  await bot.runner.stop();
+  const { controlFile } = bot.harness;
+  const control = JSON.parse(await readFile(controlFile, "utf8"));
+  await writeFile(controlFile, JSON.stringify({ ...control, resumeMs: 400 }));
+  await bot.startRunner();
+  const pressed = bot.press(1001, bot.button("Вкл"));
+  await waitFor(async () =>
+    (await bot.harness.readTrace()).some(
+      ({ msg }) => msg?.method === "thread/resume",
+    ),
+  );
+  bot.write(1001, "/new");
+  bot.write(1001, "привет");
+  await waitFor(() => bot.texts(1001).some((text) => /^Ответ/.test(text)));
+  assert.match(bot.texts(1001).at(-1), /\[thr_2\]/);
+  assert.equal(await pressed, undefined);
 });
 
 test("a conversation begun before the remote starts anew once and then goes on", async (t) => {
