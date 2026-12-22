@@ -4282,7 +4282,7 @@ async function losePreparedEdit({ hub, client }, edit, dashboard) {
 }
 
 for (const edit of LOST_EDITS) {
-  test(`${edit.operation} that never reached the hub is finished by the same call repeated, and so is its undo`, async (t) => {
+  test(`${edit.operation} that never reached the hub is finished by the call its answer offers, and so is its undo`, async (t) => {
     const context = await setup(t, undefined, {
       timeoutMs: LOST_WRITE_TIMEOUT_MS,
     });
@@ -4322,15 +4322,18 @@ for (const edit of LOST_EDITS) {
     });
     assert.equal(lostUndo.status, "uncertain");
     assert.notDeepEqual(shownDashboards(hub), before);
-    const restored = await call(reopened, "restore_native_change", {
+    // What an undo creates is sent again only on purpose.
+    const undoAgain = {
       change_ref,
-    });
+      ...(edit.undo.endsWith(".create") ? { resend_unconfirmed: true } : {}),
+    };
+    const restored = await call(reopened, "restore_native_change", undoAgain);
     assert.equal(restored.status, "restored");
     assert.equal(sentCount(hub, edit.undo), undoSent + 2);
     assert.deepEqual(shownDashboards(hub), before);
     assert.deepEqual(lostUndo.next, {
       tool: "restore_native_change",
-      arguments: { change_ref },
+      arguments: undoAgain,
     });
   });
 
@@ -4367,29 +4370,40 @@ for (const edit of LOST_EDITS) {
   });
 }
 
+// Creations, with what the owner does by hand meanwhile: something new of the
+// same sort, and an edit of what the lost request created.
 const LOST_CREATES = [
   {
     operation: "dashboard_create",
     method: "dashboard.create",
     candidates: "candidate_dashboards",
+    created: "created_dashboard_ref",
     args: () => ({ target_ref: HOME_REF, name: "Новое", column_names: [] }),
     byHand: ({ hub }) =>
       hub.request({ dashboard: { create: { name: "Моё новое" } } }),
+    edit: ({ hub }) => {
+      hub.state.dashboards.at(-1).name = "Кухня";
+    },
   },
   {
     operation: "dashboard_column_create",
     method: "dashboardColumn.create",
     candidates: "candidate_columns",
+    created: "created_column_ref",
     args: ({ ref }) => ({ target_ref: ref, name: "Новое" }),
     byHand: ({ hub, dashboardId }) =>
       hub.request({
         dashboardColumn: { create: { dashboardId, name: "Моё новое" } },
       }),
+    edit: ({ hub }) => {
+      hub.state.dashboards[0].columns.at(-1).name = "Кухня";
+    },
   },
   {
     operation: "dashboard_widget_create",
     method: "dashboardWidget.create",
     candidates: "candidate_widgets",
+    created: "created_widget_ref",
     args: ({ now }) => ({
       target_ref: now,
       widget: { type: "clock", name: "Новое" },
@@ -4400,78 +4414,190 @@ const LOST_CREATES = [
           create: { dashboardId, columnId, name: "Моё новое", clock: {} },
         },
       }),
+    edit: ({ hub }) => moveByHand(hub, "Новое", "Позже"),
   },
 ];
 
+// The owner drags the last widget of this name to the end of another column.
+function moveByHand(hub, name, columnName) {
+  const dashboard = hub.state.dashboards.at(-1);
+  const { id } = dashboard.columns
+    .flatMap(({ widgets }) => widgets)
+    .findLast((widget) => widget.name === name);
+  const { id: columnId } = dashboard.columns.find(
+    (column) => column.name === columnName,
+  );
+  hub.request({
+    dashboardWidget: {
+      orders: {
+        orders: [{ dashboardId: dashboard.id, columnId, id, order: 9 }],
+      },
+    },
+  });
+}
+
+// The last request of this method, for the hub to receive it late.
+const lastRequest = (hub, method) =>
+  hub.requests.findLast((request) => request.method === method).params;
+
 for (const creation of LOST_CREATES) {
-  test(`${creation.operation} is sent again only when the hub proves that nothing was created`, async (t) => {
-    const { hub, client } = await setup(t, undefined, {
+  const start = async (t) => {
+    const context = await setup(t, undefined, {
       timeoutMs: LOST_WRITE_TIMEOUT_MS,
     });
+    const { hub, client } = context;
     const dashboard = await filledDashboard(client);
-    const place = {
-      hub,
-      dashboardId: hub.state.dashboards[0].id,
-      columnId: hub.state.dashboards[0].columns[0].id,
+    return {
+      ...context,
+      place: {
+        hub,
+        dashboardId: hub.state.dashboards[0].id,
+        columnId: hub.state.dashboards[0].columns[0].id,
+      },
+      prepare: async () =>
+        (
+          await call(client, "prepare_native_change", {
+            operation: creation.operation,
+            ...creation.args(dashboard),
+            reason: "Создание при плохой связи",
+          })
+        ).change_ref,
+      sent: () => sentCount(hub, creation.method),
     };
+  };
+
+  test(`${creation.operation} whose request was lost is never sent again by itself: a new change does it, and the late request is named, not taken`, async (t) => {
+    const { hub, client, connect, prepare, sent } = await start(t);
     // Two of them are prepared together: the first one is no doubt about the
     // second.
-    const prepare = async () =>
-      (
-        await call(client, "prepare_native_change", {
-          operation: creation.operation,
-          ...creation.args(dashboard),
-          reason: "Создание при плохой связи",
-        })
-      ).change_ref;
-    const [first, lostRequest] = [await prepare(), await prepare()];
+    const [first, change_ref] = [await prepare(), await prepare()];
     await call(client, "apply_native_change", { change_ref: first });
-
-    const before = sentCount(hub, creation.method);
+    const before = sent();
     hub.loseNext(creation.method);
-    const lost = await call(client, "apply_native_change", {
-      change_ref: lostRequest,
-    });
-    assert.equal(lost.status, "uncertain");
+    const lost = await call(client, "apply_native_change", { change_ref });
+    const delayed = lastRequest(hub, creation.method);
+    const reopened = await connect();
+    const answers = [
+      lost,
+      await call(reopened, "apply_native_change", { change_ref }),
+      await call(reopened, "get_native_change", { change_ref }),
+      await call(reopened, "restore_native_change", { change_ref }),
+    ];
+    assert.equal(sent(), before + 1);
+    for (const answer of answers) {
+      assert.equal(answer.status, "uncertain");
+      assert.deepEqual(answer[creation.candidates], []);
+      assert.ok(answer.message, "the answer says how to go on");
+      assert.deepEqual(answer.next, {
+        tool: "get_native_change",
+        arguments: { change_ref },
+      });
+    }
+
+    const anew = await prepare();
     const applied = await call(client, "apply_native_change", {
-      change_ref: lostRequest,
+      change_ref: anew,
     });
     assert.equal(applied.status, "applied");
-    assert.equal(sentCount(hub, creation.method), before + 2);
-    assert.deepEqual(lost[creation.candidates], []);
-    assert.equal(lost.next?.tool, "apply_native_change");
+    await call(client, "restore_native_change", { change_ref: anew });
 
-    // The hub created it and only the answer is lost: never a second one.
-    const lostAnswer = await prepare();
+    hub.request(delayed);
+    const shown = shownDashboards(hub);
+    const late = await call(client, "get_native_change", { change_ref });
+    assert.equal(late.status, "uncertain");
+    assert.equal(late[creation.candidates].length, 1);
+    assert.deepEqual(late.next, {
+      tool: "get_entity",
+      arguments: { entity_ref: late[creation.candidates][0].ref },
+    });
+    assert.ok(late.message);
+    await call(client, "restore_native_change", { change_ref });
+    assert.deepEqual(shownDashboards(hub), shown);
+  });
+
+  test(`${creation.operation} whose answer was lost is never done twice, also after the owner changed what it created`, async (t) => {
+    const { hub, client, prepare, place, sent } = await start(t);
+    const change_ref = await prepare();
+    const before = sent();
     hub.state.faults.droppedReply.push({
       method: creation.method,
       remaining: 1,
     });
-    await call(client, "apply_native_change", { change_ref: lostAnswer });
-    const named = await call(client, "apply_native_change", {
-      change_ref: lostAnswer,
-    });
-    assert.equal(named.status, "uncertain");
-    assert.equal(named[creation.candidates].length, 1);
-    assert.deepEqual(named.next, {
-      tool: "get_entity",
-      arguments: { entity_ref: named[creation.candidates][0].ref },
-    });
-    assert.equal(sentCount(hub, creation.method), before + 3);
+    const lost = await call(client, "apply_native_change", { change_ref });
+    assert.equal(lost[creation.candidates].length, 1);
+    const [{ ref }] = lost[creation.candidates];
 
-    // The owner created another one meanwhile: no proof, so nothing is sent.
-    const unproven = await prepare();
+    creation.edit(place);
+    for (const tool of ["apply_native_change", "get_native_change"]) {
+      const named = await call(client, tool, { change_ref });
+      assert.equal(named.status, "uncertain", tool);
+      assert.deepEqual(
+        named[creation.candidates].map((candidate) => candidate.ref),
+        [ref],
+        tool,
+      );
+      assert.equal(named.next?.arguments.entity_ref, ref, tool);
+    }
+    assert.equal(sent(), before + 1);
+  });
+
+  test(`${creation.operation} whose request was lost names nothing the owner created meanwhile that is not alike`, async (t) => {
+    const { hub, client, prepare, place } = await start(t);
+    const change_ref = await prepare();
     hub.loseNext(creation.method);
-    await call(client, "apply_native_change", { change_ref: unproven });
+    await call(client, "apply_native_change", { change_ref });
     creation.byHand(place);
     const shown = shownDashboards(hub);
-    const held = await call(client, "apply_native_change", {
-      change_ref: unproven,
-    });
+    const held = await call(client, "apply_native_change", { change_ref });
     assert.equal(held.status, "uncertain");
-    assert.ok(held.next, "an uncertain answer names the next step");
-    assert.notEqual(held.next.tool, "apply_native_change");
+    assert.deepEqual(held[creation.candidates], []);
+    assert.equal(held.next?.tool, "get_native_change");
     assert.deepEqual(shownDashboards(hub), shown);
+  });
+}
+
+for (const { operation, undo, args } of LOST_EDITS.filter((edit) =>
+  edit.undo.endsWith(".create"),
+)) {
+  test(`the undo of ${operation} whose request was lost is sent again only on purpose, and never over what the owner was not told of`, async (t) => {
+    const { hub, client } = await setup(t, undefined, {
+      timeoutMs: LOST_WRITE_TIMEOUT_MS,
+    });
+    const dashboard = await filledDashboard(client);
+    const { change_ref } = await call(client, "prepare_native_change", {
+      operation,
+      ...args(dashboard),
+      reason: "Удалить и вернуть при плохой связи",
+    });
+    await call(client, "apply_native_change", { change_ref });
+    const again = {
+      tool: "restore_native_change",
+      arguments: { change_ref, resend_unconfirmed: true },
+    };
+    const sentBefore = sentCount(hub, undo);
+    hub.loseNext(undo);
+    await call(client, "restore_native_change", { change_ref });
+    const delayed = lastRequest(hub, undo);
+    const repeated = await call(client, "restore_native_change", {
+      change_refs: [change_ref],
+    });
+    assert.equal(repeated.results[0].status, "uncertain");
+    assert.ok(repeated.results[0].message);
+    assert.deepEqual(repeated.results[0].next, again);
+    assert.equal(sentCount(hub, undo), sentBefore + 1);
+
+    // The request lands between that answer and the call it offers.
+    hub.request(delayed);
+    const shown = shownDashboards(hub);
+    const held = await call(client, again.tool, again.arguments);
+    assert.equal(held.status, "uncertain");
+    assert.equal(held.next?.tool, "get_entity");
+    assert.deepEqual(shownDashboards(hub), shown);
+
+    // Told of it, the same call on purpose does not take it for its own.
+    const restored = await call(client, again.tool, again.arguments);
+    assert.equal(restored.status, "restored");
+    assert.equal(sentCount(hub, undo), sentBefore + 2);
   });
 }
 
@@ -4575,6 +4701,24 @@ for (const [stop, act] of Object.entries(STEP_STOPS)) {
   });
 }
 
+test("a column request that lands after it was sent again is not a clean creation, and «верни как было» removes the whole dashboard", async (t) => {
+  const { hub, client, hooks } = await setupWithHooks(t);
+  const { change_ref } = await prepareTwoColumns(client);
+  onNth(hooks, "dashboardColumn.create", 2, () =>
+    hub.loseNext("dashboardColumn.create"),
+  );
+  await call(client, "apply_native_change", { change_ref });
+  const delayed = lastRequest(hub, "dashboardColumn.create");
+  onNth(hooks, "dashboardColumn.create", 1, () => hub.request(delayed));
+  const applied = await call(client, "apply_native_change", { change_ref });
+  assert.equal(applied.status, "conflict");
+  assert.equal(applied.conflict_reason, "dashboard_changed_since");
+  assert.equal(hub.state.dashboards[0].columns.length, 3);
+  const undone = await call(client, "restore_native_change", { change_ref });
+  assert.equal(undone.status, "restored");
+  assert.deepEqual(shownDashboards(hub), []);
+});
+
 test("a partly created dashboard the owner changed meanwhile is not filled further and not deleted", async (t) => {
   const { hub, client, hooks } = await setupWithHooks(t);
   for (const byHand of [
@@ -4654,6 +4798,77 @@ for (const [operation, methods] of [
   }
 }
 
+for (const operation of ["dashboard_delete", "dashboard_column_delete"]) {
+  const deleteAndLose = async (t, lose) => {
+    const context = await setupWithHooks(t);
+    const { hub, client, hooks } = context;
+    const dashboard = await filledDashboard(client);
+    const before = shownDashboards(hub);
+    const { change_ref } = await call(client, "prepare_native_change", {
+      operation,
+      target_ref:
+        operation === "dashboard_delete" ? dashboard.ref : dashboard.now,
+      reason: "Удалить и вернуть при плохой связи",
+    });
+    await call(client, "apply_native_change", { change_ref });
+    const nth = operation === "dashboard_delete" ? 3 : 2;
+    onNth(hooks, "dashboardWidget.create", nth, () => lose(hub));
+    const stopped = await call(client, "restore_native_change", {
+      change_ref,
+    });
+    assert.equal(stopped.status, "uncertain");
+    return { ...context, before, change_ref };
+  };
+
+  test(`a widget request of the undo of ${operation} that lands after it was sent again is not a clean undo`, async (t) => {
+    const { hub, client, hooks, before, change_ref } = await deleteAndLose(
+      t,
+      (at) => at.loseNext("dashboardWidget.create"),
+    );
+    const delayed = lastRequest(hub, "dashboardWidget.create");
+    onNth(hooks, "dashboardWidget.create", 1, () => hub.request(delayed));
+    const twice = await call(client, "restore_native_change", { change_ref });
+    assert.equal(twice.status, "conflict");
+    assert.equal(twice.conflict_reason, "recreated_part_twice");
+    assert.equal(twice.next?.tool, "get_entity");
+    const [{ ref: duplicate }] = twice.candidate_widgets;
+    await prepareAndApply(client, {
+      operation: "dashboard_widget_delete",
+      target_ref: duplicate,
+      reason: "Убрать лишний",
+    });
+    const restored = await call(client, "restore_native_change", {
+      change_ref,
+    });
+    assert.equal(restored.status, "restored");
+    assert.deepEqual(shownDashboards(hub), before);
+  });
+
+  test(`a widget of the undo of ${operation} whose answer was lost is not created twice when the owner moved it meanwhile`, async (t) => {
+    const { hub, client, change_ref } = await deleteAndLose(t, (at) =>
+      at.state.faults.droppedReply.push({
+        method: "dashboardWidget.create",
+        remaining: 1,
+      }),
+    );
+    if (operation === "dashboard_delete") {
+      moveByHand(hub, "Плитка", "Сейчас");
+    } else {
+      moveByHand(hub, "Погода", "Позже");
+    }
+    const restored = await call(client, "restore_native_change", {
+      change_ref,
+    });
+    assert.equal(restored.status, "restored");
+    assert.deepEqual(
+      hub.state.dashboards[0].columns
+        .flatMap(({ widgets }) => widgets.map(({ name }) => name))
+        .sort(),
+      ["Плитка", "Погода", "Часы"],
+    );
+  });
+}
+
 test("a widget the owner added while an undo put a column back is not taken for the lost one", async (t) => {
   const { hub, client, hooks } = await setupWithHooks(t);
   const dashboard = await filledDashboard(client);
@@ -4684,12 +4899,20 @@ test("a widget the owner added while an undo put a column back is not taken for 
   assert.equal(held.next?.tool, "get_entity");
   assert.deepEqual(shownDashboards(hub), shown);
 
-  // Once it is out of the way, the undo goes on.
-  const column = live.columns.at(-1);
-  const added = column.widgets.find(({ name }) => name === "Моё");
-  column.widgets.splice(column.widgets.indexOf(added), 1);
-  const restored = await call(client, "restore_native_change", { change_ref });
+  // Told what is there, the undo goes on when asked to on purpose.
+  assert.deepEqual(
+    held.candidate_widgets.map(({ name }) => name),
+    ["Моё"],
+  );
+  const restored = await call(client, "restore_native_change", {
+    change_ref,
+    resend_unconfirmed: true,
+  });
   assert.equal(restored.status, "restored");
+  assert.deepEqual(
+    live.columns.at(-1).widgets.map(({ name }) => name),
+    ["Часы", "Моё", "Погода"],
+  );
 });
 
 // Requests of one evening, each ending in a deletion: [operation, what it is

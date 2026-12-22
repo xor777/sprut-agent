@@ -2042,7 +2042,7 @@ test("regression P3-1: isValidCatalogFile rejects backslashes, empty/trailing se
   }
 });
 
-test("a catalog template edit that never reached the hub is finished by the same call repeated, and so is its undo", async (t) => {
+test("a catalog template edit that never reached the hub is finished by the call its answer offers, and so is its undo", async (t) => {
   const { hub, client } = await setup(t, { timeoutMs: 350 });
   const sent = (method) =>
     hub.requests.filter((request) => request.method === method).length;
@@ -2116,13 +2116,72 @@ test("a catalog template edit that never reached the hub is finished by the same
       change_ref,
     });
     assert.equal(lostUndo.status, "uncertain");
-    assert.equal(lostUndo.next?.tool, "restore_native_change");
-    const restored = await callOk(client, "restore_native_change", {
-      change_ref,
+    // What an undo creates is sent again only on purpose.
+    assert.deepEqual(lostUndo.next, {
+      tool: "restore_native_change",
+      arguments: {
+        change_ref,
+        ...(undo === "catalog.create" ? { resend_unconfirmed: true } : {}),
+      },
     });
+    if (undo === "catalog.create") {
+      const undoSent = sent(undo);
+      const repeated = await callOk(client, "restore_native_change", {
+        change_ref,
+      });
+      assert.equal(repeated.status, "uncertain");
+      assert.equal(sent(undo), undoSent);
+    }
+    const restored = await callOk(
+      client,
+      lostUndo.next.tool,
+      lostUndo.next.arguments,
+    );
     assert.equal(restored.status, "restored", operation);
     assert.deepEqual(internal(), ["V1"]);
   }
+});
+
+test("a catalog template whose request was lost is never sent again by itself, and the late one is named, not taken", async (t) => {
+  const { hub, client } = await setup(t, { timeoutMs: 350 });
+  const creates = () =>
+    hub.requests.filter(({ method }) => method === "catalog.create");
+  const internal = () =>
+    hub.state.catalogs.filter(({ store }) => store === "INTERNAL");
+  const { change_ref } = await callOk(client, "prepare_native_change", {
+    operation: "catalog_template_create",
+    target_ref: HOME_REF,
+    value: "zigbee",
+    source: JSON.stringify({ manufacturer: "Lost", model: "V1" }),
+    reason: "Шаблон при плохой связи",
+  });
+  hub.loseNext("catalog.create");
+  for (const tool of [
+    "apply_native_change",
+    "apply_native_change",
+    "get_native_change",
+    "restore_native_change",
+  ]) {
+    const answer = await callOk(client, tool, { change_ref });
+    assert.equal(answer.status, "uncertain", tool);
+    assert.deepEqual(answer.candidate_templates, []);
+    assert.ok(answer.message);
+    assert.deepEqual(answer.next, {
+      tool: "get_native_change",
+      arguments: { change_ref },
+    });
+  }
+  assert.equal(creates().length, 1);
+
+  hub.request(creates()[0].params);
+  const late = await callOk(client, "get_native_change", { change_ref });
+  assert.equal(late.status, "uncertain");
+  assert.deepEqual(late.next, {
+    tool: "get_entity",
+    arguments: { entity_ref: late.candidate_templates[0].ref },
+  });
+  await callOk(client, "restore_native_change", { change_ref });
+  assert.equal(internal().length, 1);
 });
 
 test("a catalog template edit whose answer and the read after it are lost is undone by one «верни как было»", async (t) => {
