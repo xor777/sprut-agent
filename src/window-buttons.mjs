@@ -714,6 +714,8 @@ export async function observeWindowButtonEffect(client, change) {
         if (change.native_write_sent) change.child_absent_read = childAbsent;
       } catch (error) {
         childError = readbackErrorSummary(error);
+        // An earlier version kept it only in the effect replaced below.
+        change.child_absent_read ??= change.observed_effect?.child_absent;
       }
     }
 
