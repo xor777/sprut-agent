@@ -583,6 +583,34 @@ export function classifyWindowButtonDelivery(error) {
   return { status: "unknown" };
 }
 
+// The cards of a removed device whose window did not list them, by its id in
+// accessory.get. accessory.list has no such id, so only the devices off the
+// network are read: Remove leaves the card offline. A card found by an earlier
+// read stays known after it is deleted.
+async function findUnlistedCards(client, change, listed) {
+  const seen = change.observed_effect ?? {};
+  const known = [
+    ...(seen.accessories_remaining ?? []),
+    ...(seen.accessories_absent ?? []),
+  ]
+    .map((ref) => Number(ref.split("/").at(-1)))
+    .filter((id) => !listed.includes(id));
+  if (known.length > 0) return known;
+  const offline = (await client.listAccessories()).filter(
+    ({ id, online }) => online !== true && !listed.includes(id),
+  );
+  const cards = await Promise.all(
+    offline.map(({ id }) => client.getAccessoryOrNull(id)),
+  );
+  return cards
+    .filter(
+      (card) =>
+        card?.extensionKey === change.extension_key &&
+        card.deviceId === change.device_remove.child_id,
+    )
+    .map(({ id }) => id);
+}
+
 export async function observeWindowButtonEffect(client, change) {
   const checkedAt = new Date().toISOString();
   if (
@@ -696,8 +724,21 @@ export async function observeWindowButtonEffect(client, change) {
     const accessoriesRemaining = [];
     const accessoryErrors = [];
     const homeRef = change.home_ref;
-    for (const id of change.device_remove_baseline?.linked_accessory_ids ??
-      []) {
+    const listed = change.device_remove_baseline?.linked_accessory_ids ?? [];
+    let found = [];
+    let searchError = null;
+    const isSearched =
+      change.native_write_sent &&
+      change.device_remove?.linked_accessories_unconfirmed === true;
+    if (isSearched) {
+      try {
+        found = await findUnlistedCards(client, change, listed);
+      } catch (error) {
+        searchError = readbackErrorSummary(error);
+      }
+    }
+    const cardsKnown = !isSearched || found.length > 0;
+    for (const id of [...listed, ...found]) {
       const ref = `${homeRef}/accessory/${id}`;
       try {
         const accessory = await client.getAccessoryOrNull(id);
@@ -716,10 +757,12 @@ export async function observeWindowButtonEffect(client, change) {
       child_absent: childAbsent,
       accessories_absent: accessoriesAbsent,
       accessories_remaining: accessoriesRemaining,
+      ...(cardsKnown ? {} : { cards_known: false }),
     };
     const readbackError =
-      windowError || childError || accessoryErrors.length > 0
+      windowError || childError || searchError || accessoryErrors.length > 0
         ? {
+            ...(searchError ? { card_search: searchError } : {}),
             ...(windowError ? { window: windowError } : {}),
             ...(childError ? { extension_children: childError } : {}),
             ...(accessoryErrors.length > 0
@@ -735,6 +778,7 @@ export async function observeWindowButtonEffect(client, change) {
           error:
             windowError?.code ??
             childError?.code ??
+            searchError?.code ??
             accessoryErrors[0]?.code ??
             "readback_failed",
         }
@@ -745,7 +789,9 @@ export async function observeWindowButtonEffect(client, change) {
             windowAbsent === true &&
             childAbsent !== false &&
             accessoriesRemaining.length === 0
-              ? "device_removal_observed"
+              ? cardsKnown
+                ? "device_removal_observed"
+                : "device_removed_cards_unknown"
               : windowAbsent === true ||
                   childAbsent === true ||
                   accessoriesAbsent.length > 0
@@ -958,7 +1004,18 @@ export function publicWindowButtonChange(change, { verification } = {}) {
 
 // Remove takes the device out of its controller; the hub keeps its cards.
 function remainingCardNext(change) {
-  const cards = change.observed_effect?.accessories_remaining ?? [];
+  const effect = change.observed_effect;
+  const cards = effect?.accessories_remaining ?? [];
+  if (
+    effect?.cards_known === false &&
+    effect.window_absent !== false &&
+    cards.length === 0
+  ) {
+    return {
+      message:
+        "SprutHub did not say which card on the hub was this device's, and none was found: whether one stays is not known, so do not call the device deleted whole. get_native_change looks again.",
+    };
+  }
   if (
     !change.native_write_sent ||
     change.last_verification?.result !== "device_removal_partial" ||

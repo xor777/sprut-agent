@@ -1870,10 +1870,10 @@ test("a removed device whose card the hub did not name is not called gone until 
   assert.equal(found.next.arguments.operation, "virtual_device_delete");
   assert.equal(found.next.arguments.target_ref, card);
   // Only devices off the network are read one by one, not the whole home.
-  assert.ok(
-    hub.requests.slice(seen).filter(({ method }) => method === "accessory.get")
-      .length <= 3,
-  );
+  const read = hub.requests
+    .slice(seen)
+    .filter(({ method }) => method === "accessory.get");
+  assert.ok(read.length < hub.state.accessories.length / 2, `${read.length}`);
 
   const deletion = await callOk(client, found.next.tool, found.next.arguments);
   await callOk(client, "apply_native_change", {

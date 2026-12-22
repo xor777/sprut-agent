@@ -5405,6 +5405,10 @@ function projectAccessory(accessory, expand) {
     services,
     virtual: _virtual,
     lastUpdate: _lastUpdate,
+    // Only accessory.get names the device (2026-10-12-device-pairing H9).
+    extensionKey: _extensionKey,
+    deviceId: _deviceId,
+    deviceWindow: _deviceWindow,
     ...summary
   } = accessory;
   if (!expandIncludes(expand, "services")) return summary;
