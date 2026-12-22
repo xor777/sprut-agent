@@ -4481,8 +4481,19 @@ for (const creation of LOST_CREATES) {
       lost,
       await call(reopened, "apply_native_change", { change_ref }),
       await call(reopened, "get_native_change", { change_ref }),
-      await call(reopened, "restore_native_change", { change_ref }),
     ];
+    // Asked to undo it, the answer leads to another look, not to a create.
+    const again = { tool: "restore_native_change", arguments: { change_ref } };
+    const undone = await call(reopened, again.tool, again.arguments);
+    const { results } = await call(reopened, again.tool, {
+      change_refs: [change_ref],
+    });
+    for (const answer of [undone, ...results]) {
+      assert.equal(answer.status, "uncertain");
+      assert.ok(answer.message);
+      assert.doesNotMatch(answer.message, /prepare/);
+      assert.deepEqual(answer.next, again);
+    }
     assert.equal(sent(), before + 1);
     for (const answer of answers) {
       assert.equal(answer.status, "uncertain");
@@ -4538,6 +4549,22 @@ for (const creation of LOST_CREATES) {
       );
       assert.equal(named.next?.arguments.entity_ref, ref, tool);
     }
+
+    // Asked to undo it, the answer names what may be left of it and deletes
+    // nothing by itself.
+    const shown = shownDashboards(hub);
+    const undone = await call(client, "restore_native_change", { change_ref });
+    const { results } = await call(client, "restore_native_change", {
+      change_refs: [change_ref],
+    });
+    for (const answer of [undone, ...results]) {
+      assert.equal(answer.status, "uncertain");
+      assert.equal(answer[creation.candidates]?.[0].ref, ref);
+      assert.equal(answer.next?.arguments.entity_ref, ref);
+      assert.ok(answer.message);
+      assert.doesNotMatch(answer.message, /prepare|keep|add/);
+    }
+    assert.deepEqual(shownDashboards(hub), shown);
     assert.equal(sent(), before + 1);
   });
 

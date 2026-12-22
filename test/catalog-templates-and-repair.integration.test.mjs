@@ -2166,8 +2166,11 @@ test("a catalog template whose request was lost is never sent again by itself, a
     assert.equal(answer.status, "uncertain", tool);
     assert.deepEqual(answer.candidate_templates, []);
     assert.ok(answer.message);
+    // Asked to undo it, the answer leads to another look, not to a create.
+    const undo = tool === "restore_native_change";
+    assert.equal(/prepare/.test(answer.message), !undo);
     assert.deepEqual(answer.next, {
-      tool: "get_native_change",
+      tool: undo ? tool : "get_native_change",
       arguments: { change_ref },
     });
   }
@@ -2180,7 +2183,10 @@ test("a catalog template whose request was lost is never sent again by itself, a
     tool: "get_entity",
     arguments: { entity_ref: late.candidate_templates[0].ref },
   });
-  await callOk(client, "restore_native_change", { change_ref });
+  const undone = await callOk(client, "restore_native_change", { change_ref });
+  assert.deepEqual(undone.candidate_templates, late.candidate_templates);
+  assert.deepEqual(undone.next, late.next);
+  assert.doesNotMatch(undone.message, /prepare|keep|add/);
   assert.equal(internal().length, 1);
 });
 
