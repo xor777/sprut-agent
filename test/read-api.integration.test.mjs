@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { WebSocketServer } from "ws";
@@ -235,6 +238,42 @@ test("a watcher notices a connection that died without closing", async (t) => {
   hub.notify("Дверь открыта");
   await until(() => texts.length > 0, "the notification");
   assert.deepEqual(texts, ["Дверь открыта"]);
+});
+
+test("a watcher renews an expired session at once, and one refused right after a login costs no more logins", async (t) => {
+  const hub = await startSimulatedHub(await loadHomeFixture("apartment"), {
+    account: { login: "owner@example.test", password: "watch-test-password" },
+  });
+  t.after(() => hub.close());
+  const directory = await mkdtemp(path.join(tmpdir(), "sprut-watch-test-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const { changes, until } = watchHome(
+    t,
+    {
+      SPRUTHUB_URL: hub.url,
+      SPRUTHUB_LOGIN: "owner@example.test",
+      SPRUTHUB_PASSWORD: "watch-test-password",
+      SPRUT_AGENT_SESSION_FILE: path.join(directory, "session.json"),
+      SPRUTHUB_TIMEOUT_MS: "300",
+    },
+    { checkEveryMs: 100 },
+  );
+  const logins = () =>
+    hub.requests.filter(({ method }) => method === "account.auth").length;
+  await until(() => changes.length > 0, "the home is reached");
+  hub.expireTokens();
+  await until(() => logins() === 2 && changes.length > 5, "a new session");
+  assert.ok(changes.every(({ isUp }) => isUp));
+
+  // The hub gives a session and then does not take it for the home.
+  for (let left = 50; left > 0; left -= 1) {
+    hub.refuseNext("room.list", { code: -666003, message: "Incorrect token" });
+  }
+  await until(() => changes.some(({ isUp }) => !isUp), "the refusal");
+  const before = logins();
+  await sleep(4_000);
+  assert.equal(logins(), before, "each login brings the hub's block nearer");
+  assert.equal(changes.filter(({ isUp }) => !isUp).length, 1);
 });
 
 test("a watcher asks an absent home ever more rarely and finds it when it is back", async (t) => {

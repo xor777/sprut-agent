@@ -193,6 +193,7 @@ async function startMockTelegramServer({ token = TEST_TOKEN } = {}) {
     const faultQueue = methodFaults.get(method);
     if (faultQueue && faultQueue.length > 0) {
       const fault = faultQueue.shift();
+      if (fault.hang) return;
       if (fault.reset) {
         req.socket.resetAndDestroy();
         return;
@@ -3314,7 +3315,7 @@ test("a conversation begun with an older remote starts anew once and then goes o
   assert.equal(tool.type, "function");
 });
 
-test("what the home has to say comes to each owner as it is, once a minute at most, without the model", async (t) => {
+test("what the home has to say comes to each owner as it is and in order, the same thing in a row once a minute, without the model", async (t) => {
   let later = 0;
   const bot = await startRemoteBot(t, {
     allowedUserIds: "1001,1002",
@@ -3328,23 +3329,19 @@ test("what the home has to say comes to each owner as it is, once a minute at mo
   bot.hub.emit({ server: { message: { text: " ", icon: "fas fa-scroll" } } });
   bot.hub.notify(text);
   bot.hub.notify(text);
-  bot.hub.notify("В ванной протечка");
-  const all = () => bot.tg.sentMessages();
-  await waitFor(() => all().length >= 4);
-  later = 59_000;
+  bot.hub.notify("Дверь закрыта");
+  // Opened again: the chat must not end on a closed door.
   bot.hub.notify(text);
-  later = 61_000;
-  bot.hub.notify("Свет забыт");
+  const all = () => bot.tg.sentMessages();
   await waitFor(() => all().length >= 6);
+  later = 58_000;
+  bot.hub.notify(text);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  later = 61_000;
   bot.hub.notify(text);
   await waitFor(() => all().length >= 8);
   for (const userId of [1001, 1002]) {
-    assert.deepEqual(bot.texts(userId).toSorted(), [
-      "В ванной протечка",
-      shown,
-      shown,
-      "Свет забыт",
-    ]);
+    assert.deepEqual(bot.texts(userId), [shown, "Дверь закрыта", shown, shown]);
   }
   for (const body of all()) {
     assert.equal(body.parse_mode, undefined, "the text is not markup");
@@ -3493,6 +3490,63 @@ test("a notification waits neither for a turn nor for an open question", async (
   await waitFor(async () => (await bot.answers()).length === 1);
 });
 
+test("the notifications of a chat come in the order they happened, whatever happens to one of them", async (t) => {
+  const bot = await startRemoteBot(t, {
+    allowedUserIds: "1001,1002",
+    prepare: async ({ controlFile }) => {
+      const control = JSON.parse(await readFile(controlFile, "utf8"));
+      control.mcpEnv.SPRUTHUB_TIMEOUT_MS = "8000";
+      await writeFile(controlFile, JSON.stringify(control));
+    },
+  });
+  await bot.show({
+    title: "Дверь",
+    on_notification: "Дверь закрыта",
+    rows: [CHANDELIER],
+  });
+  await waitFor(() => bot.texts(1001).length === 1);
+  await bot.hearing();
+  // The values under the first one are slow to come.
+  bot.hub.delayReplies("accessory.get", 2_000);
+  const from = bot.tg.calls.length;
+  bot.hub.notify("Дверь закрыта");
+  bot.hub.notify("Дверь открыта");
+  bot.write(1001, "привет");
+  const arrived = (chatId) =>
+    bot.tg.calls
+      .slice(from)
+      .filter(
+        ({ method, body }) =>
+          /^send(?:Rich)?Message$/.test(method) && body.chat_id === chatId,
+      )
+      .map(({ body }) => body.text ?? "пульт");
+  await waitFor(() => arrived(1001).length === 3);
+  const isReply = (text) => text.startsWith("Ответ");
+  assert.deepEqual(
+    arrived(1001).filter((text) => !isReply(text)),
+    ["пульт", "Дверь открыта"],
+  );
+  assert.ok(isReply(arrived(1001)[0]), "a turn does not wait for them");
+  assert.deepEqual(arrived(1002), ["Дверь закрыта", "Дверь открыта"]);
+
+  // The first one is lost on the way, then refused for good.
+  for (const fault of [{ reset: true }, { status: 403 }]) {
+    const before = bot.texts(1002).length;
+    const isRetried = fault.reset === true;
+    // Only this chat: the other has a remote for the closed door.
+    bot.tg.failNext("sendMessage", fault);
+    bot.hub.notify("Дверь закрыта");
+    await waitFor(() => bot.texts(1002).length > before);
+    bot.hub.notify("Дверь открыта");
+    await waitFor(() => bot.texts(1002).at(-1) === "Дверь открыта");
+    assert.deepEqual(bot.texts(1002).slice(before), [
+      ...(isRetried ? ["Дверь закрыта"] : []),
+      "Дверь закрыта",
+      "Дверь открыта",
+    ]);
+  }
+});
+
 test("a home out of reach for long is told once, and so is its return; a short loss is not", async (t) => {
   const bot = await startRemoteBot(t, { outageAfterMs: 2_500 });
   await bot.hearing();
@@ -3505,7 +3559,7 @@ test("a home out of reach for long is told once, and so is its return; a short l
 
   await bot.hub.close();
   await waitFor(() => bot.texts(1001).length === 1);
-  assert.match(bot.texts(1001)[0], /^Дом уже 10 минут не на связи/);
+  assert.match(bot.texts(1001)[0], /^Уже 10 минут не могу достучаться до дома/);
   await new Promise((resolve) => setTimeout(resolve, 3_000));
   assert.equal(bot.texts(1001).length, 1);
   const back = await startSimulatedHub(await loadHomeFixture("apartment"), {
@@ -3513,7 +3567,7 @@ test("a home out of reach for long is told once, and so is its return; a short l
   });
   t.after(() => back.close());
   await waitFor(() => bot.texts(1001).length === 2, { timeoutMs: 10_000 });
-  assert.match(bot.texts(1001)[1], /^Дом снова на связи/);
+  assert.match(bot.texts(1001)[1], /^Связь с домом снова есть/);
 });
 
 test("without a connection to a hub the bot talks as before and says so in its log once", async (t) => {
@@ -3532,11 +3586,15 @@ test("without a connection to a hub the bot talks as before and says so in its l
   assert.equal(log.filter(isAboutHub).length, 1, log.join("\n"));
 });
 
-test("a new message lost on the way to Telegram is sent again, an edit is not", async (t) => {
+test("a new message Telegram did not take for now is sent again, an edit is not", async (t) => {
   const { TelegramApi } = await import("../telegram/telegram-api.mjs");
   const tg = await startMockTelegramServer();
   t.after(() => tg.close());
-  const api = new TelegramApi({ token: TEST_TOKEN, apiBase: tg.apiBase });
+  const api = new TelegramApi({
+    token: TEST_TOKEN,
+    apiBase: tg.apiBase,
+    requestTimeoutMs: 500,
+  });
   const lose = (method, times) => {
     for (; times > 0; times -= 1) tg.failNext(method, { reset: true });
   };
@@ -3555,6 +3613,13 @@ test("a new message lost on the way to Telegram is sent again, an edit is not", 
   const before = Date.now();
   await api.sendMessage(1001, "Включил.");
   assert.ok(Date.now() - before >= 1_900, "waits as long as it is told");
+
+  // No answer in time, then Telegram's own trouble.
+  tg.failNext("sendMessage", { hang: true });
+  tg.failNext("sendMessage", { status: 502 });
+  const attempts = count("sendMessage");
+  assert.equal((await api.sendMessage(1001, "Закрыл.")).length, 1);
+  assert.equal(count("sendMessage"), attempts + 3);
 
   lose("sendMessage", 3);
   await assert.rejects(api.sendMessage(1001, "Включил."), { code: "network" });
@@ -3843,12 +3908,11 @@ test("TelegramApi.sendMessage falls back to plain text only on HTTP 400 HTML par
     assert.equal(after[1].text, "**Тест** фоллбэка");
   }
 
-  // 2. Non-parse errors (400 chat not found, 401, 429, 500) must NOT retry or swallow
+  // 2. Non-parse errors (400 chat not found, 401, 429) must NOT retry or swallow
   for (const fault of [
     { status: 400, description: "Bad Request: chat not found" },
     { status: 401, description: "Unauthorized" },
     { status: 429, description: "Too Many Requests: retry after 3" },
-    { status: 500, description: "Internal Server Error" },
   ]) {
     const before = tg.sentMessages(1003).length;
     tg.failNext("sendMessage", fault);
