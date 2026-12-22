@@ -539,7 +539,11 @@ test("a GLOBAL whose code reads as [REDACTED] is not rewritten: the agent cannot
 const BOT_TOKEN = `7012345678:AAH${"f4kE_t0k-n".repeat(3)}xy`;
 const OAUTH_TOKEN = "y0_AgAAAABf4k3f4k3f4k3f4k3f4k3";
 const API_KEY = "f4k3a91cf4k3a91cf4k3a91c";
-const basic = (pair) => Buffer.from(pair).toString("base64");
+// A key and a token without a digit.
+const WORD_KEY = "MyFakePrivateKeyForTestingOnly";
+const WORD_TOKEN = "FakeOAuthTokenForTestingOnly";
+const basic = (pair, encoding) =>
+  Buffer.from(pair, encoding).toString("base64");
 const SECRET_CODE = [
   [
     "a bot token in a constant",
@@ -591,6 +595,41 @@ const SECRET_CODE = [
     API_KEY,
     `request.set("Api-Key", "${API_KEY}");`,
   ],
+  [
+    "a pair in a list of headers, its key all letters",
+    WORD_KEY,
+    `const headers = [["X-API-Key", "${WORD_KEY}"]];`,
+  ],
+  [
+    "a comment before the value",
+    API_KEY,
+    `request.header("X-API-Key", /* service */ "${API_KEY}");`,
+  ],
+  [
+    "comments around the name and the value of a pair in a list",
+    API_KEY,
+    `const headers = [\n  [ // weather\n    "X-API-Key", // its key\n    "${API_KEY}" /** 2026 **/\n  ],\n];`,
+  ],
+  [
+    "a header as an object",
+    API_KEY,
+    `const headers = [{ name: "X-API-Key", value: "${API_KEY}" }];`,
+  ],
+  [
+    "headers as JSON in a string",
+    API_KEY,
+    `const headers = '[{"key": "Authorization", "value": "Token ${API_KEY}"}]';`,
+  ],
+  [
+    "an OAuth value all letters",
+    WORD_TOKEN,
+    `const access = "OAuth ${WORD_TOKEN}";`,
+  ],
+  [
+    "a Basic value of a Latin-1 password",
+    basic("admin:pässwörd", "latin1"),
+    `const access = "Basic ${basic("admin:pässwörd", "latin1")}";`,
+  ],
 ];
 
 test("a secret that scenario code sends to a service is hidden from every answer and from a saved point", async (t) => {
@@ -599,51 +638,57 @@ test("a secret that scenario code sends to a service is hidden from every answer
   const scene = scenarioOf(hub, OCEAN);
   const sceneRef = `${homeRef}/scenario/${OCEAN}`;
   for (const [form, secret, code] of SECRET_CODE) {
-    stored.data = code;
-    const read = await call(client, "get_entity", {
-      entity_ref: globalRef,
-      include: ["configuration"],
-    });
-    assert.equal(read.entity.configuration.value, "[REDACTED]", form);
-    const refused = await refusal(client, "prepare_native_change", {
-      operation: "logic_source_update",
-      target_ref: globalRef,
-      source: "global.COLOR_SCENE_LIGHTS = [15, 26];\n",
-      reason: "Добавить ночник",
-    });
-    assert.equal(refused.error.code, "hidden_code", form);
+    await t.test(form, async () => {
+      const times = async () =>
+        (await filesUnder(stateDirectory)).split(secret).length;
+      const savedBefore = await times();
+      stored.data = code;
+      scene.data = JSON.stringify(sceneData(code));
+      const read = await call(client, "get_entity", {
+        entity_ref: globalRef,
+        include: ["configuration"],
+      });
+      const block = await call(client, "get_entity", {
+        entity_ref: sceneRef,
+        include: ["configuration"],
+      });
+      const point = await call(client, "configuration_point", {
+        entity_refs: [globalRef, sceneRef],
+        note: "Перед правкой",
+      });
+      const shown = await call(client, "configuration_point", {
+        point_ref: point.point_ref,
+      });
+      const holds = (answer) => JSON.stringify(answer).includes(secret);
+      assert.deepEqual(
+        {
+          get_entity: holds(read),
+          get_entity_of_block: holds(block),
+          configuration_point: holds(point) || holds(shown),
+          saved_files: (await times()) > savedBefore,
+        },
+        {
+          get_entity: false,
+          get_entity_of_block: false,
+          configuration_point: false,
+          saved_files: false,
+        },
+      );
 
-    // The code of one step hides that step alone.
-    scene.data = JSON.stringify(sceneData(code));
-    const block = await call(client, "get_entity", {
-      entity_ref: sceneRef,
-      include: ["configuration"],
+      assert.equal(read.entity.configuration.value, "[REDACTED]");
+      const refused = await refusal(client, "prepare_native_change", {
+        operation: "logic_source_update",
+        target_ref: globalRef,
+        source: "global.COLOR_SCENE_LIGHTS = [15, 26];\n",
+        reason: "Добавить ночник",
+      });
+      assert.equal(refused.error.code, "hidden_code");
+      assert.equal(holds(refused), false);
+      // The code of one step hides that step alone.
+      const { targets } = block.entity.configuration.value;
+      assert.equal(codeSteps(targets)[0].code, "[REDACTED]");
+      assert.equal(targets[0].if.conditions[0].aId, 39);
     });
-    const [step] = codeSteps(block.entity.configuration.value.targets);
-    assert.equal(step.code, "[REDACTED]", form);
-    const [condition] =
-      block.entity.configuration.value.targets[0].if.conditions;
-    assert.equal(condition.aId, 39, form);
-
-    const point = await call(client, "configuration_point", {
-      entity_refs: [globalRef, sceneRef],
-      note: "Перед правкой",
-    });
-    const shown = await call(client, "configuration_point", {
-      point_ref: point.point_ref,
-    });
-    assert.equal(
-      [read, refused, block, point, shown].some((answer) =>
-        JSON.stringify(answer).includes(secret),
-      ),
-      false,
-      form,
-    );
-    assert.equal(
-      (await filesUnder(stateDirectory)).includes(secret),
-      false,
-      form,
-    );
   }
 });
 
@@ -672,27 +717,40 @@ test("scenario code that names tokens and headers but holds none stays readable 
     'HttpClient.POST(url).header("Content-Type", "application/json").header("Accept", "text/plain").send();',
     'const names = ["Authorization", "Content-Type", "X-API-Key", "Accept"];',
     'log.info("Token", "changed");\nlog.info("Password", "changed");',
+    'const names = ["Authorization", "X-Api-Key-V2"];',
+    'const names = [["X-API-Key", "X-Auth-Token"], ["Authorization", "Cookie"]];',
+    'const labels = [["api-key", "API key"], ["auth-token", "Токен сервиса"]];',
+    'const headers = [{ name: "Content-Type", value: "application/json" }];',
+    'const headers = [{ name: "X-API-Key", value: global.access }];',
+    'const option = { name: "api-key", value: "" };',
+    'const option = { key: "api-key", value: "введите ключ" };',
+    'const headers = [["X-API-Key", /* "f4k3a91c" */ global.access]];',
     // The words themselves.
     'log.info("Basic lighting, basic settings and Basic automation");',
+    'const kinds = ["Basic HomeKit", "Basic ozone", "Basic Operation"];',
+    'const kinds = ["OAuth authorization", "OAuth authorization-code-with-refresh"];',
+    'log.info("OAuth internationalization is not described");',
     'log.info("OAuth 2.0, OAuth authentication and oauth-configuration");',
     "// OAuth internationalization is described in the documentation",
   ]) {
-    stored.data = code;
-    const read = await call(client, "get_entity", {
-      entity_ref: globalRef,
-      include: ["configuration"],
+    await t.test(code, async () => {
+      stored.data = code;
+      const read = await call(client, "get_entity", {
+        entity_ref: globalRef,
+        include: ["configuration"],
+      });
+      assert.equal(read.entity.configuration.value, code);
+      const edited = `${code}\nglobal.COLOR_SCENE_LIGHTS = [15, 26];`;
+      const prepared = await prepareGlobal(client, edited);
+      assert.equal(
+        prepared.structuredContent.status,
+        "prepared",
+        `${code}: ${prepared.content[0]?.text}`,
+      );
+      assert.deepEqual(prepared.structuredContent.code_diff.at(-1).added, [
+        "global.COLOR_SCENE_LIGHTS = [15, 26];",
+      ]);
     });
-    assert.equal(read.entity.configuration.value, code);
-    const edited = `${code}\nglobal.COLOR_SCENE_LIGHTS = [15, 26];`;
-    const prepared = await prepareGlobal(client, edited);
-    assert.equal(
-      prepared.structuredContent.status,
-      "prepared",
-      `${code}: ${prepared.content[0]?.text}`,
-    );
-    assert.deepEqual(prepared.structuredContent.code_diff.at(-1).added, [
-      "global.COLOR_SCENE_LIGHTS = [15, 26];",
-    ]);
   }
 });
 
