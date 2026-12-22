@@ -1717,3 +1717,169 @@ test("after a BLOCK's Sync write is lost, «верни как было» puts ba
   );
   assert.deepEqual(diffHomeSnapshots(initial, hub.snapshot()), []);
 });
+
+// Owner hub, 2026-12-22 (research/protocol/2026-12-22-live-outcomes.md): a
+// countdown under way is dropped by a write of the scenario's data, by turning
+// it off and by deleting it, and the light it was to turn off stays on. The
+// hub does not show whether one is under way.
+const CORRIDOR = "3";
+const CORRIDOR_LAMP_ON = `${homeRef}/accessory/14/service/13/characteristic/14`;
+
+async function prepareOn(client, operation, targetRef, input = {}) {
+  const prepared = await call(client, "prepare_native_change", {
+    operation,
+    target_ref: targetRef,
+    reason: "Владелец попросил",
+    ...input,
+  });
+  assert.equal(prepared.status, "prepared", JSON.stringify(prepared));
+  return prepared;
+}
+
+function apply(client, { change_ref }) {
+  return call(client, "apply_native_change", { change_ref });
+}
+
+test("changing, turning off or deleting a scenario with a delay says a countdown may be lost and names what it was to switch", async (t) => {
+  const { hub, client } = await setup(t);
+  const target = scenarioRef(CORRIDOR);
+  const data = JSON.parse(scenarioOf(hub, CORRIDOR).data);
+  data.targets[0].then[1].time = 180_000;
+  for (const [operation, input] of [
+    ["block_data_update", { data }],
+    ["scenario_active", { value: false }],
+    ["scenario_delete", {}],
+  ]) {
+    const prepared = await prepareOn(client, operation, target, input);
+    // Neither a question to the owner nor a refusal.
+    assert.equal(prepared.tell_owner, undefined, operation);
+    assert.equal(prepared.next?.tool, "apply_native_change", operation);
+    const applied = await apply(client, prepared);
+    assert.equal(applied.status, "applied", operation);
+    for (const answer of [prepared, applied]) {
+      assert.match(answer.running_delay?.message ?? "", /delay/i, operation);
+      assert.deepEqual(
+        answer.running_delay.targets,
+        [CORRIDOR_LAMP_ON],
+        operation,
+      );
+    }
+    if (operation !== "scenario_delete") {
+      await call(client, "restore_native_change", {
+        change_ref: prepared.change_ref,
+      });
+    }
+  }
+});
+
+test("a repeated branch counts as a delay; a scenario without either, or one being turned on, says nothing", async (t) => {
+  const { hub, client } = await setup(t);
+  const scenario = scenarioOf(hub, BLOCK);
+  const plain = await prepareOn(client, "scenario_active", scenarioRef(BLOCK), {
+    value: false,
+  });
+  assert.equal(plain.running_delay, undefined);
+
+  const data = JSON.parse(scenario.data);
+  data.targets.find(({ type }) => type === "if").then_delay = 60_000;
+  scenario.data = JSON.stringify(data);
+  const off = await prepareOn(client, "scenario_active", scenarioRef(BLOCK), {
+    value: false,
+  });
+  assert.ok(off.running_delay?.targets.length > 0, JSON.stringify(off));
+  await apply(client, off);
+  const on = await prepareOn(client, "scenario_active", scenarioRef(BLOCK), {
+    value: true,
+  });
+  assert.equal(on.running_delay, undefined);
+});
+
+test("a logic assigned to a device is off until turned on, and the answer leads there", async (t) => {
+  const { hub, client } = await setup(t);
+  hub.state.logics = [];
+  const logicRef = `${homeRef}/accessory/23/service/13/logic/${LOGIC}`;
+  const assigned = await apply(
+    client,
+    await prepareOn(client, "logic_assignment", logicRef),
+  );
+  assert.equal(assigned.status, "applied");
+  assert.match(assigned.message ?? "", /off/);
+  assert.equal(assigned.next?.tool, "prepare_native_change");
+  const { operation, ...input } = assigned.next.arguments;
+  assert.equal(operation, "logic_active");
+  const on = await apply(
+    client,
+    await call(client, "prepare_native_change", { operation, ...input }),
+  );
+  assert.equal(on.status, "applied");
+  assert.equal(on.next, undefined);
+  assert.equal(hub.state.logics[0].active, true);
+
+  const later = await call(client, "get_native_change", {
+    change_ref: assigned.change_ref,
+  });
+  assert.equal(later.next, undefined, "it is on by now");
+});
+
+test("a logic turned on while its LOGIC scenario is off says it does not work and leads to the scenario", async (t) => {
+  const { hub, client } = await setup(t);
+  hub.state.logics = [{ aId: 23, sId: 13, type: LOGIC, active: false }];
+  scenarioOf(hub, LOGIC).active = false;
+  const logicRef = `${homeRef}/accessory/23/service/13/logic/${LOGIC}`;
+  const prepared = await prepareOn(client, "logic_active", logicRef, {
+    value: true,
+  });
+  assert.match(prepared.message ?? "", /scenario/);
+  const applied = await apply(client, prepared);
+  assert.equal(applied.status, "applied");
+  assert.match(applied.message ?? "", /scenario/);
+  assert.equal(applied.next?.arguments.operation, "scenario_active");
+  await apply(
+    client,
+    await call(client, "prepare_native_change", applied.next.arguments),
+  );
+  assert.equal(scenarioOf(hub, LOGIC).active, true);
+  const later = await call(client, "get_native_change", {
+    change_ref: prepared.change_ref,
+  });
+  assert.equal(later.message, undefined, "its scenario is on by now");
+});
+
+test("the undo of a deleted LOGIC leads to assigning it to its device again", async (t) => {
+  const { hub, client } = await setup(t);
+  const deleted = await prepareOn(
+    client,
+    "scenario_delete",
+    scenarioRef(LOGIC),
+  );
+  await apply(client, deleted);
+  const restored = await call(client, "restore_native_change", {
+    change_ref: deleted.change_ref,
+  });
+  assert.equal(restored.status, "restored");
+  assert.equal(restored.next?.arguments.operation, "logic_assignment");
+  await apply(
+    client,
+    await call(client, "prepare_native_change", restored.next.arguments),
+  );
+  const recreated = hub.state.scenarios.find(({ name }) => name === LOGIC_NAME);
+  assert.deepEqual(
+    hub.state.logics.map(({ aId, sId, type }) => ({ aId, sId, type })),
+    [{ aId: 23, sId: 13, type: recreated.index }],
+  );
+});
+
+test("a GLOBAL turned off says its functions stay until the hub restarts", async (t) => {
+  const { client } = await setup(t);
+  const prepared = await prepareOn(
+    client,
+    "scenario_active",
+    scenarioRef(GLOBAL),
+    { value: false },
+  );
+  const applied = await apply(client, prepared);
+  assert.equal(applied.status, "applied");
+  for (const answer of [prepared, applied]) {
+    assert.match(answer.message ?? "", /until the hub restarts/);
+  }
+});
