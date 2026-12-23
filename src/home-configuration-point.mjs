@@ -48,6 +48,7 @@ export const HOME_SNAPSHOT_EXCLUDED_CATEGORIES = [
   "virtual_links",
   "notifications",
   "tile_size_and_order",
+  "room_order",
   "device_window_options",
   "characteristic_options",
   "catalog_templates",
@@ -1530,19 +1531,25 @@ function attributeRoomItem(context, action, item) {
     );
     return buildVerdict(context, matched, matched.length > 0);
   }
+  const edits = context.entries.filter(
+    ({ change }) =>
+      ["room_name", "room_visible"].includes(change.kind) &&
+      change.target_ref === item.ref,
+  );
   if (action === "removed") {
     const matched = context.entries.filter(({ change, refs, eventKind }) =>
       eventKind === "restore"
         ? change.kind === "room_create" && refs.has(item.ref)
         : change.kind === ROOM_DELETE && change.target_ref === item.ref,
     );
-    return buildVerdict(context, matched, matched.length > 0);
+    // What the room was before it went, for the undo of all of it.
+    return buildVerdict(
+      context,
+      matched.length > 0 ? [...matched, ...edits] : [],
+      true,
+    );
   }
-  const matched = context.entries.filter(
-    ({ change }) =>
-      ["room_name", "room_visible"].includes(change.kind) &&
-      change.target_ref === item.ref,
-  );
+  const matched = edits;
   const allCovered = (item.changes ?? []).every((changeDiff) =>
     scalarMatchesLatest(
       matched.filter(
@@ -1666,9 +1673,9 @@ function attributeAccessoryItem(context, action, item) {
 
 function movedByRoomDeletion(change, accessoryRef, room) {
   return change.devices.some(
-    ({ id, place }) =>
+    ({ id, room_id: put }) =>
       accessoryRef === `${change.home_ref}/accessory/${id}` &&
-      room === `${change.home_ref}/room/${place?.room_id}`,
+      room === `${change.home_ref}/room/${put}`,
   );
 }
 

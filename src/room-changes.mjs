@@ -1,7 +1,7 @@
 // Deleting a room and the order of the rooms. As the owner's hub does it
 // (research/protocol/2026-12-23-rooms.md): room.delete keeps the devices and
-// puts them in a room of the hub's own choice, a new room gets a new id, and
-// room.orders changes only the rooms it is sent, without an event.
+// puts them in a room of the hub's own choice, a new room gets the id after
+// the largest one, which a deleted room may have had, and room.orders changes only the rooms it is sent, without an event.
 import {
   configuredHomeRef,
   isUncertainWriteError,
@@ -10,6 +10,8 @@ import {
   parseRoomRef,
 } from "./change-refs.mjs";
 import {
+  applicationTime,
+  compareApplication,
   finishWithoutEffect,
   forbidUnexpectedFields,
   isAppliedAfter,
@@ -131,14 +133,22 @@ export async function getRoomChange(ctx, change) {
   let rooms;
   try {
     rooms = await readRooms(ctx);
+    if (change.kind === ROOM_DELETE) {
+      await placeDevices(ctx, change, { send: false });
+    }
   } catch (error) {
+    if (!isUnreadError(error)) throw error;
     return publicRoomChange(change, {
       verification: failedVerification(error),
     });
   }
   const holds =
     change.kind === ROOM_DELETE
-      ? rooms.every(({ id }) => id !== change.room_id)
+      ? // Another room may have the freed id by now.
+        !rooms.some(
+          ({ id, name }) =>
+            id === change.room_id && name === change.baseline_snapshot.name,
+        )
       : placedAs(change.orders, rooms) === "to";
   return publicRoomChange(change, {
     verification: freshVerification(
@@ -235,7 +245,12 @@ async function applyRoomOrder(ctx, change) {
   if (live.map(place).join() !== change.rooms_before.map(place).join()) {
     return finishConflict(ctx, change, "rooms_changed_since");
   }
-  return sendOrders(ctx, change, "apply");
+  return sendOrders(
+    ctx,
+    change,
+    "apply",
+    change.orders.map(({ room_id: id, to }) => ({ id, order: to })),
+  );
 }
 
 async function restoreRoomOrder(ctx, change) {
@@ -258,26 +273,37 @@ async function restoreRoomOrder(ctx, change) {
       restore_first_change_id: later.id,
     });
   }
-  const placed = placedAs(change.orders, await readRooms(ctx));
+  const rooms = await readRooms(ctx);
+  const placed = placedAs(change.orders, rooms);
   if (placed === "from") {
     return ctx.finishNative(change, "restored", undefined, {
       last_verification: freshVerification("baseline_room_order_observed"),
     });
   }
   if (placed !== "to") return finishConflict(ctx, change, "manual_change");
-  return sendOrders(ctx, change, "restore");
+  const orders = change.orders.map(({ room_id: id, from }) => ({
+    id,
+    order: from,
+  }));
+  return sendOrders(ctx, change, "restore", [
+    ...orders,
+    ...movedAside(rooms, orders),
+  ]);
 }
 
-function sendOrders(ctx, change, direction) {
-  const wanted = direction === "apply" ? "to" : "from";
+// Rooms made since in a place that goes back to another room come last.
+function movedAside(rooms, orders) {
+  const own = new Set(orders.map(({ id }) => id));
+  const taken = new Set(orders.map(({ order }) => order));
+  const last = Math.max(...taken, ...rooms.map(({ order }) => order ?? 0));
+  return rooms
+    .filter(({ id, order }) => !own.has(id) && taken.has(order))
+    .map(({ id }, index) => ({ id, order: last + index + 1 }));
+}
+
+function sendOrders(ctx, change, direction, orders) {
   return writeChange(ctx, change, direction, {
-    send: () =>
-      ctx.client.orderRooms(
-        change.orders.map((entry) => ({
-          id: entry.room_id,
-          order: entry[wanted],
-        })),
-      ),
+    send: () => ctx.client.orderRooms(orders),
     settle: () => settleRoomOrder(ctx, change, direction),
   });
 }
@@ -366,6 +392,12 @@ async function applyRoomDelete(ctx, change) {
   if (settled) return settled;
   const room = await ctx.client.getRoom(change.room_id);
   if (room === null) return finishConflict(ctx, change, "room_missing");
+  if (
+    change.destination &&
+    (await ctx.client.getRoom(change.destination.room_id)) === null
+  ) {
+    return finishConflict(ctx, change, "destination_room_missing");
+  }
   const inRoom = new Set(
     (await ctx.client.listAccessoriesInRoom(change.room_id)).map(
       ({ id }) => id,
@@ -379,6 +411,7 @@ async function applyRoomDelete(ctx, change) {
     return finishConflict(ctx, change, "room_changed_since");
   }
   change.devices = devices;
+  change.baseline_snapshot = roomSnapshot(room);
   return writeChange(ctx, change, "apply", {
     send: () => ctx.client.deleteRoom(change.room_id),
     settle: () => settleRoomDelete(ctx, change, { send: true }),
@@ -516,30 +549,38 @@ async function returnRoomSettings(ctx, change, { send }) {
   let now = await read();
   if (!now) return null;
   if (change.room_settled) return { waiting: false };
-  const left = new Set(now.order || !now.taken ? [] : ["order"]);
-  const put = async (setting, write) => {
-    if (now[setting] || left.has(setting) || !send) return;
-    try {
-      await write();
-    } catch (error) {
-      if (!isUncertainWriteError(error)) left.add(setting);
+  if (send) {
+    const writes = [
+      ...(now.order || now.taken
+        ? []
+        : [() => ctx.client.orderRooms([{ id, order }])]),
+      ...(now.visible
+        ? []
+        : [() => ctx.client.updateRoom(id, { visible: false })]),
+    ];
+    for (const write of writes) {
+      try {
+        await write();
+      } catch (error) {
+        // Refused or lost: the read after it tells, the same call repeats it.
+        if (error.requestSent !== true) throw error;
+      }
     }
-  };
-  await put("order", () => ctx.client.orderRooms([{ id, order }]));
-  await put("visible", () => ctx.client.updateRoom(id, { visible: false }));
-  if (send) now = await read();
-  if (!now) return null;
-  const waiting = ["order", "visible"].some(
-    (setting) => !now[setting] && !left.has(setting),
-  );
-  change.settings_not_restored = left.size > 0 ? [...left] : undefined;
+    if (writes.length > 0) now = await read();
+    if (!now) return null;
+  }
+  const left = ["order", "visible"].filter((setting) => !now[setting]);
+  const waiting = !now.visible || !(now.order || now.taken);
+  change.settings_not_restored = left.length > 0 ? left : undefined;
   change.room_settled = !waiting || undefined;
   return { waiting };
 }
 
+const LEFT_WAITING = ["not_confirmed", "hub_refused"];
+
 // Moves the devices of the change to a room (left out: they stay where the hub
-// put them) and records where each is. One moved by somebody since stays, one
-// the hub refuses to move is named; whether a move is still to be confirmed.
+// put them) and records where each is. One moved by somebody since stays. Tells
+// whether a move is still to be made or confirmed.
 async function placeDevices(ctx, change, { roomId, send }) {
   const read = async () =>
     new Map(
@@ -548,17 +589,23 @@ async function placeDevices(ctx, change, { roomId, send }) {
         device.roomId,
       ]),
     );
-  const open = change.devices.filter(({ outcome }) =>
-    [undefined, "not_confirmed"].includes(outcome),
+  const open = change.devices.filter(
+    ({ outcome }) => outcome === undefined || LEFT_WAITING.includes(outcome),
   );
   let places = await read();
-  for (const device of open) device.room_id ??= places.get(device.id);
+  // The hub puts all the devices of a deleted room in one. If that could not
+  // be read at once, a device found elsewhere has been moved since.
+  const origin = mostCommon(
+    open.map(({ id }) => places.get(id)).filter((id) => id !== roomId),
+  );
+  for (const device of open) device.room_id ??= origin;
   if (send && roomId !== undefined) {
     const moving = open.filter(
       ({ id, room_id: from }) =>
         places.has(id) && places.get(id) === from && from !== roomId,
     );
     for (const device of moving) {
+      device.outcome = "not_confirmed";
       try {
         await ctx.client.updateAccessory({ id: device.id, roomId });
       } catch (error) {
@@ -570,67 +617,112 @@ async function placeDevices(ctx, change, { roomId, send }) {
   const rooms = new Map(
     (await readRooms(ctx)).map(({ id, name }) => [id, name]),
   );
-  for (const device of open) {
+  for (const device of change.devices) {
     const at = places.get(device.id);
     device.place =
       at === undefined
         ? undefined
         : { room_id: at, name: rooms.get(at) ?? null };
+    if (!open.includes(device)) continue;
     if (at === undefined) device.outcome = "missing";
-    else if (roomId === undefined || at === roomId) {
+    else if (at === (roomId ?? device.room_id)) {
       device.outcome = "done";
       device.room_id = at;
     } else if (at !== device.room_id) device.outcome = "changed_since";
     else device.outcome ??= "not_confirmed";
   }
-  return open.some(({ outcome }) => outcome === "not_confirmed");
+  return open.some(({ outcome }) => LEFT_WAITING.includes(outcome));
+}
+
+function mostCommon(ids) {
+  const count = (id) => ids.filter((other) => other === id).length;
+  return ids.toSorted((left, right) => count(right) - count(left))[0];
 }
 
 // ---- Rooms under new ids ---------------------------------------------------
 
-// The undo of a deletion makes the room anew, under another id. The undo of an
-// earlier change finds it there: the ids it saved are replaced by those now.
+// The undo of a deletion makes the room anew, and the hub gives it the next id
+// after the largest: often a new one, sometimes one another room had. So an id
+// a change saved means the room that had it then, and is followed through the
+// deletions made after that, by their time. The change gets the ids the rooms
+// have now. Returned are the deletions still in effect met on the way, under
+// the part of the change whose room they took.
 export function followRecreatedRooms(change, stored) {
-  const now = new Map();
-  const undone = stored
+  const deletions = stored
     .filter(
       (other) =>
         other.kind === ROOM_DELETE &&
         other.home_ref === change.home_ref &&
-        other.recreated_room_id !== undefined,
+        other.id !== change.id &&
+        (other.recreated_room_id !== undefined || changeStillInEffect(other)),
     )
-    .toSorted((left, right) =>
-      left.write_intent.at.localeCompare(right.write_intent.at),
-    );
-  for (const { room_id: old, recreated_room_id: id } of undone) {
-    for (const [earlier, was] of now) if (was === old) now.set(earlier, id);
-    now.set(old, id);
-  }
-  if (now.size === 0) return;
-  const follow = (part, field) => {
-    if (part && now.has(part[field])) part[field] = now.get(part[field]);
+    .toSorted(compareApplication);
+  const taken = new Map();
+  if (deletions.length === 0) return taken;
+  // When an id already followed became true.
+  const followed = { ...change.rooms_followed };
+  const follow = (name, part, field = "room_id") => {
+    if (part?.[field] === undefined) return;
+    for (;;) {
+      const deletion = deletions.find(
+        (other) =>
+          other.room_id === part[field] &&
+          (followed[name] === undefined
+            ? isAppliedAfter(other, change)
+            : applicationTime(other) > followed[name]),
+      );
+      if (!deletion) return;
+      if (changeStillInEffect(deletion)) taken.set(name, deletion);
+      if (deletion.recreated_room_id === undefined) return;
+      part[field] = deletion.recreated_room_id;
+      followed[name] = deletion.write_intent.at;
+    }
   };
-  if (change.kind !== ROOM_DELETE) follow(change, "room_id");
-  follow(change, "created_room_id");
-  for (const part of [
-    change.baseline_snapshot,
-    change.requested_snapshot,
-    change.applied_snapshot,
-    change.created_snapshot,
-    ...(change.orders ?? []),
-    ...(change.devices ?? []),
+  if (change.kind !== ROOM_DELETE) follow("room", change);
+  follow("created_room", change, "created_room_id");
+  for (const name of [
+    "baseline_snapshot",
+    "requested_snapshot",
+    "applied_snapshot",
+    "created_snapshot",
   ]) {
-    follow(part, "room_id");
+    follow(name, change[name]);
   }
-  if (change.kind === "room_create") follow(change.applied_snapshot, "id");
+  for (const list of ["orders", "devices"]) {
+    for (const [at, entry] of (change[list] ?? []).entries()) {
+      follow(`${list}.${at}`, entry);
+    }
+  }
+  if (change.kind === "room_create") {
+    follow("applied_room", change.applied_snapshot, "id");
+  }
   if (["room_name", "room_visible"].includes(change.kind)) {
-    follow(change.target, "id");
+    follow("target", change.target, "id");
   }
+  if (Object.keys(followed).length > 0) change.rooms_followed = followed;
+  return taken;
 }
 
-// The deletion in effect that took the room away, or that moved the device to
-// where it is, after this change: it is undone first.
-export function laterRoomDeletion(change, stored, { roomId, device }) {
+// The deletion to undo before this change: it took the room this one named or
+// hid; or its own undo has begun and not brought back a room this change made
+// or moved, which would be missed.
+export function unfinishedRoomReturn(change, taken) {
+  if (!changeStillInEffect(change)) return null;
+  return latestApplied(
+    [...taken]
+      .filter(
+        ([name, deletion]) =>
+          name === "target" ||
+          (/^(created_room|orders)/.test(name) &&
+            deletion.write_intent?.direction === "restore"),
+      )
+      .map(([, deletion]) => deletion),
+  );
+}
+
+// The deletion in effect that moved the device to where it is after this
+// change: it is undone first.
+export function laterRoomDeletion(change, stored, device) {
   return latestApplied(
     stored.filter(
       (other) =>
@@ -638,11 +730,9 @@ export function laterRoomDeletion(change, stored, { roomId, device }) {
         other.home_ref === change.home_ref &&
         changeStillInEffect(other) &&
         isAppliedAfter(other, change) &&
-        (other.room_id === roomId ||
-          other.devices.some(
-            ({ id, place }) =>
-              id === device?.id && place?.room_id === device.room_id,
-          )),
+        other.devices.some(
+          ({ id, room_id: put }) => id === device.id && put === device.room_id,
+        ),
     ),
   );
 }
@@ -650,9 +740,9 @@ export function laterRoomDeletion(change, stored, { roomId, device }) {
 // ---- Presentation and history ----------------------------------------------
 
 const DELETE_LIMITATIONS = [
-  "The devices are not deleted: devices names the room each is in now. A restore creates the room under a new ref, so an earlier ref of it no longer works.",
-  "devices_left names the devices that are not where this change, or its undo, was to put them. changed_since: somebody has moved it since, and it was left there. hub_refused: the hub did not take the move. missing: the device is no longer on the hub. not_confirmed: the move was not seen; the call in next goes on with it. Tell the owner.",
-  "settings_not_restored names what the room did not get back: order when another room has its place by now, so that it comes last.",
+  "The devices are not deleted: devices names the room each is in now. A restore creates the room anew, usually under a new ref. The hub gives a freed number again, so an earlier ref may name another room: use recreated_room.",
+  "devices_left names the devices that are not where this change, or its undo, was to put them. changed_since: somebody has moved it since, and it was left there. missing: the device is no longer on the hub. hub_refused, not_confirmed: the hub did not take the move, or it was not seen; the call in next goes on with it. Tell the owner.",
+  "settings_not_restored names what the room did not get back; order of a restored change means that another room has its place by now, so it comes last.",
   "SprutHub exposes no native compare-and-set; a race remains after the pre-write comparison.",
 ];
 const ORDER_LIMITATIONS = [
@@ -664,6 +754,8 @@ const CONFLICT_MESSAGES = {
     "The rooms were created, deleted, moved or hidden since this was prepared. Nothing was written; prepare the order again.",
   room_changed_since:
     "The room was renamed, or devices came into it, since this was prepared. Nothing was written; prepare the deletion again.",
+  destination_room_missing:
+    "The room its devices were to go to is no longer there. Nothing was written; prepare the deletion again with another room_ref.",
   room_name_in_use:
     "A room of this name is there again, so no second one was created. Move the devices to it with accessory_placement; or rename it and restore this change again.",
 };

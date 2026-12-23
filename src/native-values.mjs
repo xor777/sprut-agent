@@ -483,7 +483,8 @@ export const NATIVE_VALUE_KINDS = {
     restoration: scalarValueRestoration,
     knownSetting: () => false,
     inspect: inspectRoomVisible,
-    read: (service, change) => readRoomVisible(service.client, change.target),
+    read: async (service, change) =>
+      roomVisibility(await requireRoom(service.client, change.target)),
     write: (service, change, value) =>
       service.client.updateRoom(change.target.id, { visible: value.value }),
   },
@@ -1710,15 +1711,14 @@ export async function prepareRoomName(service, input) {
 
 async function inspectRoomVisible(service, input) {
   const target = { id: parseRoomRef(input.target_ref, service.hubSerial) };
-  const { name } = await requireRoom(service.client, target);
+  const room = await requireRoom(service.client, target);
   return {
-    fields: { target, target_name: name },
-    ...(await readRoomVisible(service.client, target)),
+    fields: { target, target_name: room.name },
+    ...roomVisibility(room),
   };
 }
 
-async function readRoomVisible(client, target) {
-  const { visible } = await requireRoom(client, target);
+function roomVisibility({ visible }) {
   // As for a service: an omitted flag is unknown, not shown.
   if (typeof visible !== "boolean") {
     throw new SprutHubError(

@@ -308,6 +308,7 @@ export function restoreChangesResult(homeRef, results) {
         (result) =>
           result.levels_left ||
           result.lamps_kept ||
+          result.devices_left ||
           result.skipped_widgets ||
           result.skipped_shortcuts ||
           result.settings_not_restored,

@@ -273,6 +273,7 @@ import {
   prepareRoomChange,
   restoreRoomChange,
   roomChangeContract,
+  unfinishedRoomReturn,
 } from "./room-changes.mjs";
 import {
   applyRoomServiceOrder,
@@ -4296,7 +4297,17 @@ export class AutomationService {
   }
 
   async #restoreByKind(change, options) {
-    followRecreatedRooms(change, await this.store.list());
+    const unfinished = unfinishedRoomReturn(
+      change,
+      followRecreatedRooms(change, await this.store.list()),
+    );
+    if (unfinished) {
+      return this.#finishNative(change, "conflict", undefined, {
+        conflict_reason: "later_owned_change",
+        restore_first_change_id: unfinished.id,
+        last_verification: freshVerification("later_owned_change"),
+      });
+    }
     if (change.kind === "accessory_placement") {
       return this.#restoreAccessoryPlacement(change);
     }
@@ -4677,7 +4688,8 @@ export class AutomationService {
     return (
       latest ??
       laterRoomDeletion(change, stored, {
-        device: { id: change.target.id, room_id: current.room_id },
+        id: change.target.id,
+        room_id: current.room_id,
       })
     );
   }
@@ -4727,16 +4739,17 @@ export class AutomationService {
         last_verification: freshVerification("conflict"),
       });
     }
+    // Asked before the hub: another room may have the id of a deleted one.
+    const deletion = followRecreatedRooms(change, await this.store.list()).get(
+      "baseline_snapshot",
+    );
+    if (deletion) {
+      return this.#finishLaterOwnedPlacement(change, deletion, current);
+    }
     const baselineRoom = await this.client.getRoom(
       change.baseline_snapshot.room_id,
     );
     if (!baselineRoom) {
-      const deletion = laterRoomDeletion(change, await this.store.list(), {
-        roomId: change.baseline_snapshot.room_id,
-      });
-      if (deletion) {
-        return this.#finishLaterOwnedPlacement(change, deletion, current);
-      }
       return this.#finishNative(change, "conflict", undefined, {
         observed_snapshot: current,
         conflict_reason: "baseline_room_missing",

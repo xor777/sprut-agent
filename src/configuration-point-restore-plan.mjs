@@ -437,9 +437,11 @@ function planHomeRemovedRoom(ctx, item) {
   const { attribution, entries } = itemDetail(ctx, item);
   const active =
     attribution === "agent" ? extractEligibleApplyEntries(ctx, entries) : null;
-  if (active?.length === 1 && active[0].change.kind === ROOM_DELETE) {
-    registerUndoEntries(ctx, active);
-    for (const { id } of active[0].change.devices) {
+  if (active?.[0].change.kind === ROOM_DELETE) {
+    const [deletion, ...edits] = active;
+    registerUndoEntries(ctx, [deletion]);
+    planRoomBeforeDeletion(ctx, item, deletion.change, edits);
+    for (const { id } of deletion.change.devices) {
       ctx.returnedToRoomByUndo.add(
         `${accessoryRef(ctx.serial, id)} ${item.ref}`,
       );
@@ -453,6 +455,32 @@ function planHomeRemovedRoom(ctx, item) {
     message:
       "This room was deleted after the configuration point was saved, not by an undoable room_delete of the agent. room_create makes a room of that name, under a new ref; its devices are then moved with accessory_placement.",
   });
+}
+
+// The undo of a deletion gives the room the name and the visibility it was
+// deleted with; those of the point come back by undoing what changed them.
+function planRoomBeforeDeletion(ctx, item, deletion, edits) {
+  for (const field of ["name", "visible"]) {
+    const deleted = deletion.baseline_snapshot[field];
+    if (deleted === item[field]) continue;
+    const chain = verifyScalarChain(
+      ctx,
+      edits.filter(({ change }) => change.kind === `room_${field}`),
+      item[field],
+      deleted,
+    );
+    if (chain) {
+      registerUndoEntries(ctx, chain);
+      continue;
+    }
+    addNotRestorable(ctx, {
+      entity_ref: item.ref,
+      kind: "room",
+      field,
+      reason: "changed_before_deletion",
+      message: `The room comes back with the ${field} it was deleted with, which is not the point's; set it with room_${field} after the undo.`,
+    });
+  }
 }
 
 function planHomeAddedRoom(ctx, item, currentAccessories) {
