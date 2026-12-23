@@ -6010,7 +6010,10 @@ function writeValue(state, characteristic, value, { linkDelayMs } = {}) {
     characteristic,
     ...applyLampLogic(state, characteristic, previous),
   ];
-  for (const item of new Set(changed)) {
+  for (const item of new Set([
+    ...changed,
+    ...followColorMode(state, characteristic),
+  ])) {
     state.emitAfterReply?.(valueEvent(item));
   }
   const pass = () => {
@@ -6558,7 +6561,8 @@ function valueEvent({ aId, sId, cId, control }) {
 // above 0 turns the lamp on at that level; Brightness 0 turns it off and is
 // not stored, the previous level stays (on an off lamp it changes nothing).
 // An On write leaves the level alone: the lamp comes on at its stored
-// level, even 0.
+// level, even 0. A hue, saturation or color temperature turns an off lamp on
+// too, but only when it changes (2026-12-23-lamp-levels).
 function applyLampLogic(state, characteristic, previous) {
   const { aId, sId } = characteristic;
   const active = state.logics.some(
@@ -6574,7 +6578,19 @@ function applyLampLogic(state, characteristic, previous) {
     service.characteristics.find(({ control }) => control.type === type);
   const on = find("On");
   const brightness = find("Brightness");
-  if (!on || !brightness || characteristic !== brightness) return [];
+  if (!on || !brightness) return [];
+  if (Object.hasOwn(COLOR_MODES, characteristic.control.type)) {
+    if (
+      on.control.value.boolValue ||
+      sameValue(characteristic.control.value, previous)
+    ) {
+      return [];
+    }
+    on.control.value = { boolValue: true };
+    recordFault(state, "lamp_logic", state.currentRequest);
+    return [on];
+  }
+  if (characteristic !== brightness) return [];
   const lit = brightness.control.value.intValue > 0;
   const changed = [];
   if (!lit && !sameValue(brightness.control.value, previous)) {
@@ -6589,6 +6605,20 @@ function applyLampLogic(state, characteristic, previous) {
     recordFault(state, "lamp_logic", state.currentRequest);
   }
   return changed;
+}
+
+const COLOR_MODES = { Hue: 1, Saturation: 1, ColorTemperature: 2 };
+
+// The hub sets a lamp's C_ColorMode by which of its color controls was
+// written last, the same value included; the values of the other control
+// stay (2026-12-23-lamp-levels).
+function followColorMode(state, { aId, sId, control }) {
+  const mode = requireService(state, aId, sId).characteristics.find(
+    (entry) => entry.control.type === "C_ColorMode",
+  );
+  if (!mode || !Object.hasOwn(COLOR_MODES, control.type)) return [];
+  mode.control.value = { intValue: COLOR_MODES[control.type] };
+  return [mode];
 }
 
 // Passes a changed value on through the links of source: a virtual
@@ -6611,6 +6641,9 @@ function propagateVirtualLinks(state, source, value, types = ["IN", "OUT"]) {
         link.type === "IN"
           ? applyLampLogic(state, characteristic, previous)
           : [];
+      for (const item of followColorMode(state, characteristic)) {
+        state.emitAfterReply?.(valueEvent(item));
+      }
       for (const item of new Set([characteristic, ...switched])) {
         state.emitAfterReply?.(valueEvent(item));
         propagateVirtualLinks(

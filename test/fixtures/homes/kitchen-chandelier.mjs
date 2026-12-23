@@ -27,6 +27,9 @@ export const LAMP_CHARACTERISTICS = {
   Saturation: 17,
   ColorTemperature: 18,
 };
+// The control a colour lamp shines by, set by the hub: 1 hue and saturation,
+// 2 color temperature.
+export const COLOR_MODE = 19;
 export const MEMBERS = [41, 42, 43];
 export const OFFLINE_MEMBER = 43;
 export const NEW_LAMP = 45;
@@ -47,9 +50,14 @@ function colourLamp(id, roomId, name, serviceName, values, extra = {}) {
         sId: 13,
         type: "Lightbulb",
         name: serviceName,
-        characteristics: Object.entries(LAMP_CHARACTERISTICS).map(
-          ([type, cId]) => ({ cId, type, value: values[type] }),
-        ),
+        characteristics: [
+          ...Object.entries(LAMP_CHARACTERISTICS).map(([type, cId]) => ({
+            cId,
+            type,
+            value: values[type],
+          })),
+          { cId: COLOR_MODE, type: "C_ColorMode", value: 2 },
+        ],
       },
     ],
   };

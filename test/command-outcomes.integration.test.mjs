@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
+  COLOR_MODE,
   GROUP,
   GROUP_CHARACTERISTICS,
   LAMP_CHARACTERISTICS,
@@ -726,50 +727,188 @@ test("an offline lamp of a group is named, not reported as switched", async (t) 
   assert.deepEqual(lampsOn(hub).slice(0, 2), [false, false]);
 });
 
-test("a group's brightness goes to the group, says which lamps did not take it, and leaves a lamp its own", async (t) => {
-  const { hub, client } = await setup(t, (fixture) => {
-    chandelier({ group: true, on: LAMPS })(fixture);
-    fixtureCharacteristic(fixture, 42, "Brightness").value = 20;
-    return fixture;
-  });
-  const sent = await send(client, [[groupOf("Brightness"), 80]]);
-  assert.equal(sent.status, "incomplete");
-  assert.deepEqual(
-    sent.results[0].lamp_group.unconfirmed.map(({ name, observed_value }) => [
-      name,
-      observed_value,
-    ]),
-    [["Лампа люстры 2 / Свет", 20]],
-  );
-  assert.deepEqual(valueWrites(hub), [GROUP.aId]);
+const lampValues = (hub, type) =>
+  LAMPS.map((aId) => shown(hub, aId, LAMP_CHARACTERISTICS[type]));
+const LAMP_LOGIC = {
+  faults: { lampLogic: LAMPS.map((aId) => ({ aId, sId: 13 })) },
+};
 
-  const dimmed = await send(client, [
+// The chandelier's lamps, online, each with its own level.
+function levels(values, state = { group: true, on: LAMPS }) {
+  return (fixture) => {
+    chandelier(state)(fixture);
+    for (const [index, aId] of LAMPS.entries()) {
+      for (const [type, value] of Object.entries(values)) {
+        fixtureCharacteristic(fixture, aId, type).value = value[index];
+      }
+    }
+    return fixture;
+  };
+}
+
+// The group shows 80% and 370 already, so the hub would tell its lamps
+// nothing.
+for (const [type, value, own] of [
+  ["Brightness", 80, [80, 20, 55]],
+  ["ColorTemperature", 370, [370, 200, 300]],
+]) {
+  test(`a ${type} the group already shows reaches every lamp, and undo gives each its own back`, async (t) => {
+    const { hub, client } = await setup(t, levels({ [type]: own }), LAMP_LOGIC);
+    const sent = await send(client, [[groupOf(type), value]]);
+    hub.settle();
+    assert.equal(sent.status, "ok", JSON.stringify(sent));
+    assert.equal(sent.results[0].restore_supported, true);
+    assert.deepEqual(lampValues(hub, type), [value, value, value]);
+
+    const restored = await undo(client, sent);
+    hub.settle();
+    assert.equal(restored.status, "ok", JSON.stringify(restored));
+    assert.deepEqual(lampValues(hub, type), own);
+    assert.deepEqual(lampsOn(hub), [true, true, true]);
+  });
+}
+
+test("«люстру на 30%, вторую на 70, третью выключи» gives each lamp what was asked, and undo what it had", async (t) => {
+  const own = [80, 20, 55];
+  const { hub, client } = await setup(
+    t,
+    levels({ Brightness: own }),
+    LAMP_LOGIC,
+  );
+  const sent = await send(client, [
     [lampLevel(42), 70],
     [lampOn(43), false],
     [groupOf("Brightness"), 30],
   ]);
   hub.settle();
-  assert.equal(dimmed.status, "ok", JSON.stringify(dimmed));
-  assert.deepEqual(
-    LAMPS.map((aId) => shown(hub, aId, LAMP_CHARACTERISTICS.Brightness)),
-    [30, 70, 30],
-  );
+  assert.equal(sent.status, "ok", JSON.stringify(sent));
+  assert.deepEqual(lampValues(hub, "Brightness"), [30, 70, 30]);
   assert.deepEqual(lampsOn(hub), [true, true, false]);
+
+  const restored = await undo(client, sent);
+  hub.settle();
+  assert.equal(restored.status, "ok", JSON.stringify(restored));
+  assert.deepEqual(lampValues(hub, "Brightness"), own);
+  assert.deepEqual(lampsOn(hub), [true, true, true]);
 });
 
-test("undo of a group's brightness turns off only the lamps it lit", async (t) => {
+test("«включи люстру на 40%, кроме второй» leaves the second lamp as it was", async (t) => {
+  const { hub, client } = await setup(
+    t,
+    chandelier({ group: false }),
+    LAMP_LOGIC,
+  );
+  const sent = await send(client, [
+    [GROUP_ON, true],
+    [groupOf("Brightness"), 40],
+    [lampOn(42), false],
+  ]);
+  hub.settle();
+  assert.equal(sent.status, "ok", JSON.stringify(sent));
+  assert.deepEqual(lampsOn(hub), [true, false, true]);
+  assert.deepEqual(lampValues(hub, "Brightness"), [40, 80, 40]);
+  await undo(client, sent);
+  hub.settle();
+  assert.deepEqual(lampsOn(hub), [false, false, false]);
+});
+
+const leftLamps = ({ results }) =>
+  results.flatMap(({ levels_left: left = [] }) => left.map(({ name }) => name));
+
+test("undo of a group's brightness turns off the lamps it lit and dims back the one that was on", async (t) => {
   const { hub, client } = await setup(
     t,
     chandelier({ group: false, on: [42] }),
-    { faults: { lampLogic: LAMPS.map((aId) => ({ aId, sId: 13 })) } },
+    LAMP_LOGIC,
   );
   const sent = await send(client, [[groupOf("Brightness"), 30]]);
   hub.settle();
   assert.deepEqual(lampsOn(hub), [true, true, true]);
-  await undo(client, sent);
+
+  const restored = await undo(client, sent);
   hub.settle();
   assert.deepEqual(lampsOn(hub), [false, true, false]);
+  assert.deepEqual(lampValues(hub, "Brightness"), [30, 80, 30]);
+  // The level of a lamp that is off cannot be written without lighting it.
+  assert.equal(restored.status, "incomplete", JSON.stringify(restored));
+  assert.deepEqual(leftLamps(restored), [
+    "Лампа люстры 1 / Свет",
+    "Лампа люстры 3 / Свет",
+  ]);
 });
+
+test("undo of a group's brightness does not light the lamp the owner has turned off since", async (t) => {
+  const own = [80, 20, 55];
+  const { hub, client } = await setup(
+    t,
+    levels({ Brightness: own }),
+    LAMP_LOGIC,
+  );
+  const sent = await send(client, [[groupOf("Brightness"), 30]]);
+  hub.settle();
+  setLamp(hub, 41, false);
+
+  const restored = await undo(client, sent);
+  hub.settle();
+  assert.deepEqual(lampsOn(hub), [false, true, true]);
+  assert.deepEqual(lampValues(hub, "Brightness"), [30, 20, 55]);
+  assert.deepEqual(leftLamps(restored), ["Лампа люстры 1 / Свет"]);
+});
+
+// A lamp keeps the values of the control it does not shine by, so the values
+// alone do not bring the former light back.
+for (const [name, mode, commands] of [
+  [
+    "«сделай люстру синей» over a warm white",
+    2,
+    [
+      ["Hue", 240],
+      ["Saturation", 100],
+    ],
+  ],
+  ["«сделай люстру теплее» over a color", 1, [["ColorTemperature", 400]]],
+]) {
+  test(`${name} is undone to the light it had`, async (t) => {
+    const { hub, client } = await setup(
+      t,
+      (fixture) => {
+        levels({ ColorTemperature: [370, 200, 300], Hue: [30, 300, 120] })(
+          fixture,
+        );
+        for (const aId of LAMPS) {
+          fixtureCharacteristic(fixture, aId, "C_ColorMode").value = mode;
+        }
+        return fixture;
+      },
+      LAMP_LOGIC,
+    );
+    const light = () =>
+      LAMPS.map((aId) =>
+        [
+          LAMP_CHARACTERISTICS.Hue,
+          LAMP_CHARACTERISTICS.Saturation,
+          LAMP_CHARACTERISTICS.ColorTemperature,
+          COLOR_MODE,
+        ].map((cId) => shown(hub, aId, cId)),
+      );
+    const before = light();
+    const sent = await send(
+      client,
+      commands.map(([type, value]) => [groupOf(type), value]),
+    );
+    hub.settle();
+    assert.equal(sent.status, "ok", JSON.stringify(sent));
+    assert.deepEqual(
+      light().map((values) => values[3]),
+      LAMPS.map(() => 3 - mode),
+    );
+
+    const restored = await undo(client, sent);
+    hub.settle();
+    assert.equal(restored.status, "ok", JSON.stringify(restored));
+    assert.deepEqual(light(), before);
+  });
+}
 
 test("a single prepared command to a group shows its lamps, reaches each and is undone", async (t) => {
   const { hub, client } = await setup(

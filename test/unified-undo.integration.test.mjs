@@ -345,8 +345,8 @@ test("a breezer that acknowledges «выключи» but keeps running is not re
 
 // With «Связь включения и уровня» a level above 0 switches a lamp that is
 // off on, and switching a lamp on or off leaves its level as stored
-// (2026-10-13-lamp-logic-undo). So undo puts back only a lamp's On and
-// never writes its levels.
+// (2026-10-13-lamp-logic-undo). So undo writes a level back only to a lamp
+// that is on, after its On is back.
 const LAMP_LOGIC = {
   faults: {
     lampLogic: [
@@ -363,7 +363,7 @@ function assertLevelLeft(item) {
   assert.equal(item.next, undefined);
 }
 
-test("«приглуши торшер и прикрой шторы», then «верни как было», opens the curtains and leaves the lamp's level", async (t) => {
+test("«приглуши торшер и прикрой шторы», then «верни как было», puts back the curtains and the lamp's level", async (t) => {
   const { hub, client } = await setup(t, LAMP_LOGIC);
   const sent = await command(
     client,
@@ -379,52 +379,21 @@ test("«приглуши торшер и прикрой шторы», then «в�
   const restored = await call(client, "restore_native_change", {
     change_ref: sent.group_ref,
   });
-  assert.equal(restored.status, "incomplete");
-  const curtainItem = itemFor(restored, curtain.change_ref);
-  assert.equal(curtainItem.status, "restored", JSON.stringify(curtainItem));
-  assert.equal(curtainItem.sent, true);
-  const levelItem = itemFor(restored, level.change_ref);
-  assertLevelLeft(levelItem);
-  assert.equal(levelItem.observed_value, 20);
-  assert.deepEqual(valueWritesSince(hub, before), [["18.16", 100]]);
-  assert.equal(currentValue(hub, CURTAIN_TARGET), 100);
-  assert.equal(currentValue(hub, FLOOR_ON), true);
-  assert.equal(currentValue(hub, FLOOR_LEVEL), 20);
-});
-
-// An agent that reads restore_supported=true would promise the owner the
-// brightness can be put back.
-test("«приглуши торшер и прикрой шторы» reports the lamp's level as not restorable and the curtains as restorable", async (t) => {
-  const { client } = await setup(t, LAMP_LOGIC);
-  const sent = await command(
-    client,
-    [
-      [FLOOR_LEVEL, 20],
-      [CURTAIN_TARGET, 50],
-    ],
-    "Приглушить торшер до 20% и прикрыть шторы",
-  );
-  const [level, curtain] = sent.results;
-  for (const shown of [
-    level,
-    await call(client, "get_native_change", { change_ref: level.change_ref }),
-  ]) {
-    assert.equal(shown.restore_supported, false, JSON.stringify(shown));
-    assert.equal(shown.restore_limitation?.code, "lamp_level_not_restored");
+  assert.equal(restored.status, "ok", JSON.stringify(restored));
+  for (const { change_ref: ref } of [curtain, level]) {
+    const item = itemFor(restored, ref);
+    assert.equal(item.status, "restored", JSON.stringify(item));
+    assert.equal(item.sent, true);
   }
-  for (const shown of [
-    curtain,
-    await call(client, "get_native_change", {
-      change_ref: curtain.change_ref,
-    }),
-  ]) {
-    assert.equal(shown.restore_supported, true, JSON.stringify(shown));
-    assert.equal(shown.restore_limitation, undefined);
-  }
+  assert.deepEqual(valueWritesSince(hub, before).sort(), [
+    ["16.15", 55],
+    ["18.16", 100],
+  ]);
+  assert.deepEqual(homeChanges(hub), []);
 });
 
 for (const route of ["change_ref", "change_refs"]) {
-  test(`«приглуши торшер до 20%» undone by its own ref writes nothing (${route})`, async (t) => {
+  test(`«приглуши торшер до 20%» is undone by its own ref (${route})`, async (t) => {
     const { hub, client } = await setup(t, LAMP_LOGIC);
     const sent = await command(
       client,
@@ -441,25 +410,60 @@ for (const route of ["change_ref", "change_refs"]) {
         ? { change_ref: level.change_ref }
         : { change_refs: [level.change_ref] },
     );
-    if (route === "change_ref") {
-      assert.equal(restored.restore_outcome?.status, "skipped");
-      assert.equal(restored.restore_outcome.reason, "lamp_level_not_restored");
-    } else {
-      assertLevelLeft(itemFor(restored, level.change_ref));
-    }
-    assert.deepEqual(valueWritesSince(hub, before), []);
-    assert.equal(currentValue(hub, FLOOR_ON), true);
-    assert.equal(currentValue(hub, FLOOR_LEVEL), 20);
+    const { status } =
+      route === "change_ref" ? restored : itemFor(restored, level.change_ref);
+    assert.equal(status, "restored", JSON.stringify(restored));
+    assert.deepEqual(valueWritesSince(hub, before), [["16.15", 55]]);
+    assert.deepEqual(homeChanges(hub), []);
   });
 }
 
-// The same promise when the agent goes through the contract and
-// prepare_native_change instead of send_device_commands.
-test("a lamp's level through prepare_native_change reports it is not restorable and the curtains' position that it is", async (t) => {
+test("an undo of a level the hub did not answer is finished by undoing again, unless the lamp is off by then", async (t) => {
+  for (const off of [false, true]) {
+    const { hub, client } = await setup(t, LAMP_LOGIC);
+    const sent = await command(client, [[FLOOR_LEVEL, 20]], "Приглушить");
+    hub.state.faults.droppedReply.push({
+      method: "characteristic.update",
+      aId: 16,
+      cId: 15,
+      remaining: 1,
+      applied: false,
+    });
+    const again = { change_ref: sent.group_ref };
+    const first = await call(client, "restore_native_change", again);
+    const [lost] = first.results;
+    assert.equal(lost.status, "uncertain", JSON.stringify(lost));
+    // A command sent as a new one would light a lamp turned off meanwhile.
+    assert.notEqual(lost.next.tool, "send_device_commands");
+
+    if (off) hub.changeByHand({ ...FLOOR_ON, value: { boolValue: false } });
+    const [item] = (await call(client, "restore_native_change", again)).results;
+    assert.equal(currentValue(hub, FLOOR_ON), !off);
+    assert.equal(currentValue(hub, FLOOR_LEVEL), off ? 20 : 55);
+    if (off) assertLevelLeft(item);
+    else assert.equal(item.status, "restored", JSON.stringify(item));
+  }
+});
+
+test("a level the owner set since the agent's is left as the owner set it", async (t) => {
+  const { hub, client } = await setup(t, LAMP_LOGIC);
+  const sent = await command(client, [[FLOOR_LEVEL, 20]], "Приглушить");
+  hub.changeByHand({ ...FLOOR_LEVEL, value: { intValue: 35 } });
+  const restored = await call(client, "restore_native_change", {
+    change_ref: sent.group_ref,
+  });
+  const [item] = restored.results;
+  assert.equal(item.reason, "changed_since", JSON.stringify(item));
+  assert.equal(currentValue(hub, FLOOR_LEVEL), 35);
+});
+
+// An agent that reads restore_supported=false would tell the owner the
+// brightness cannot be put back.
+test("a lamp's level through prepare_native_change reports it is restorable, as the curtains' position is", async (t) => {
   const { client } = await setup(t, LAMP_LOGIC);
-  for (const [target, value, restorable] of [
-    [FLOOR_LEVEL, 20, false],
-    [CURTAIN_TARGET, 50, true],
+  for (const [target, value] of [
+    [FLOOR_LEVEL, 20],
+    [CURTAIN_TARGET, 50],
   ]) {
     const input = {
       operation: "characteristic_value",
@@ -485,12 +489,10 @@ test("a lamp's level through prepare_native_change reports it is not restorable 
       applied,
       shown,
     })) {
-      const message = `${name}: ${JSON.stringify(answer)}`;
-      assert.equal(answer.restore_supported, restorable, message);
       assert.equal(
-        answer.restore_limitation?.code,
-        restorable ? undefined : "lamp_level_not_restored",
-        message,
+        answer.restore_supported,
+        true,
+        `${name}: ${JSON.stringify(answer)}`,
       );
     }
   }
@@ -562,7 +564,7 @@ test("a lamp switched on at a level and color is undone to off, with no level wr
   assert.equal(currentValue(hub, STRIP_HUE), 200);
 });
 
-test("«верни как было» brings a lamp's On back, on or off, and leaves its level", async (t) => {
+test("«верни как было» puts a lamp's level back once it is on again, and leaves that of a lamp it turns off", async (t) => {
   const { hub, client } = await setup(t, LAMP_LOGIC);
   // The floor lamp is on at 55: dimmed, then switched off.
   const floor = await command(
@@ -588,21 +590,20 @@ test("«верни как было» brings a lamp's On back, on or off, and lea
     change_refs: [floor.group_ref, strip.group_ref],
   });
   assert.equal(restored.status, "incomplete");
-  for (const item of [floor.results[1], strip.results[0]]) {
+  for (const item of [...floor.results, strip.results[0]]) {
     const result = itemFor(restored, item.change_ref);
     assert.equal(result.status, "restored", JSON.stringify(result));
     assert.equal(result.sent, true);
   }
-  for (const item of [floor.results[0], strip.results[1]]) {
-    assertLevelLeft(itemFor(restored, item.change_ref));
-  }
-  // The later call first.
+  assertLevelLeft(itemFor(restored, strip.results[1].change_ref));
+  // No level is written to the strip, not even while it is still on.
   assert.deepEqual(valueWritesSince(hub, before), [
     ["17.14", false],
     ["16.14", true],
+    ["16.15", 55],
   ]);
   assert.equal(currentValue(hub, FLOOR_ON), true);
-  assert.equal(currentValue(hub, FLOOR_LEVEL), 20);
+  assert.equal(currentValue(hub, FLOOR_LEVEL), 55);
   assert.equal(currentValue(hub, STRIP_ON), false);
   assert.equal(currentValue(hub, STRIP_LEVEL), 40);
 });
