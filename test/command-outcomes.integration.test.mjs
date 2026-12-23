@@ -1125,6 +1125,203 @@ test("a color the owner picks after the agent's stays, though the lamp kept it b
   assert.deepEqual(light(hub)[0], [1, 30, 100]);
 });
 
+// The owner has picked the light of a lamp since the command: it stays, the
+// other lamps get theirs back, and a repeat neither writes nor waits.
+for (const [name, mode, commands, picked, after] of [
+  [
+    "white over the agent's blue",
+    1,
+    [["Hue", 240]],
+    ["ColorTemperature", 330],
+    [2, 330],
+  ],
+  [
+    "another hue of the agent's blue",
+    2,
+    [
+      ["Hue", 240],
+      ["Saturation", 60],
+    ],
+    ["Hue", 120],
+    [1, 120, 60],
+  ],
+]) {
+  for (const isGroup of [false, true]) {
+    test(`${name}, picked by the owner on ${isGroup ? "one lamp of the group" : "the lamp"}, stays after undo`, async (t) => {
+      const { hub, client } = await setup(t, shining(mode), LAMP_LOGIC);
+      const before = light(hub);
+      const sent = await send(
+        client,
+        commands.map(([type, value]) => [
+          isGroup ? groupOf(type) : lampColor(42, type),
+          value,
+        ]),
+      );
+      hub.settle();
+      byHand(hub, 42, ...picked);
+
+      const restored = await undo(client, sent);
+      hub.settle();
+      assert.deepEqual(light(hub), [before[0], after, before[2]]);
+      assert.equal(restored.status, "incomplete", JSON.stringify(restored));
+      assert.equal(restored.summary.uncertain, 0, JSON.stringify(restored));
+      for (const item of restored.results) {
+        assert.deepEqual(
+          isGroup
+            ? item.lamps_kept.map(({ name, reason }) => [name, reason])
+            : [item.status, item.reason],
+          isGroup
+            ? [["Лампа люстры 2 / Свет", "changed_since"]]
+            : ["skipped", "changed_since"],
+        );
+      }
+
+      const writes = valueWrites(hub).length;
+      const again = await undo(client, sent);
+      hub.settle();
+      assert.equal(again.summary.uncertain, 0, JSON.stringify(again));
+      assert.equal(valueWrites(hub).length, writes);
+    });
+  }
+}
+
+test("a paler shade the agent set later is undone first, then the white comes back", async (t) => {
+  const { hub, client } = await setup(t, shining(2), LAMP_LOGIC);
+  const before = light(hub);
+  const blue = await send(client, [
+    [groupOf("Hue"), 240],
+    [groupOf("Saturation"), 90],
+  ]);
+  const paler = await send(client, [[groupOf("Saturation"), 40]]);
+  hub.settle();
+  const held = await undo(client, blue);
+  hub.settle();
+  assert.deepEqual(
+    held.results.map(({ reason, later_change_ref: ref }) => [reason, ref]),
+    held.results.map(() => ["later_change", paler.results[0].change_ref]),
+  );
+  await undo(client, paler);
+  hub.settle();
+  await undo(client, blue);
+  hub.settle();
+  assert.deepEqual(light(hub), before);
+});
+
+// A lamp the undo has put back is the owner's again, though the undo is not
+// complete yet: its repeat goes on with the others only.
+for (const [name, state, target, value, touch, after] of [
+  [
+    "switched on again",
+    { group: false },
+    "Brightness",
+    30,
+    (hub) => setLamp(hub, 41, true),
+    [true, false, false],
+  ],
+  [
+    "switched on again after «включи люстру»",
+    { group: false },
+    "On",
+    true,
+    (hub) => setLamp(hub, 41, true),
+    [true, false, false],
+  ],
+  [
+    "set to the agent's level",
+    { group: true, on: LAMPS },
+    "Brightness",
+    30,
+    (hub) => byHand(hub, 41, "Brightness", 30),
+    [true, true, true],
+  ],
+]) {
+  test(`a lamp already put back and ${name} stays so when the undo is finished`, async (t) => {
+    const { hub, client } = await setup(
+      t,
+      levels({ Brightness: [80, 20, 55] }, state),
+      LAMP_LOGIC,
+    );
+    const sent = await send(client, [[groupOf(target), value]]);
+    hub.settle();
+    loseWrite(hub, 42, state.group ? "Brightness" : "On");
+    const first = await undo(client, sent);
+    hub.settle();
+    assert.equal(first.status, "incomplete", JSON.stringify(first));
+    touch(hub);
+    const own = lampValues(hub, "Brightness")[0];
+
+    const again = await undo(client, sent);
+    hub.settle();
+    assert.deepEqual(lampsOn(hub), after);
+    assert.equal(again.summary.uncertain, 0, JSON.stringify(again));
+    if (state.group) {
+      assert.deepEqual(lampValues(hub, "Brightness"), [own, 20, 55]);
+    }
+  });
+}
+
+test("a lamp the owner has set since stays on, the rest of the group goes off, and that settles the undo", async (t) => {
+  const { hub, client } = await setup(
+    t,
+    chandelier({ group: false }),
+    LAMP_LOGIC,
+  );
+  const sent = await send(client, [[groupOf("Brightness"), 30]]);
+  hub.settle();
+  byHand(hub, 42, "Brightness", 70);
+  const restored = await undo(client, sent);
+  hub.settle();
+  assert.deepEqual(lampsOn(hub), [false, true, false]);
+  assert.equal(
+    restored.results[0].status,
+    "restored",
+    JSON.stringify(restored),
+  );
+  assert.equal(restored.results[0].lamps_kept[0].reason, "changed_since");
+  assert.equal(restored.results[0].lamps_kept[0].observed_value, 70);
+
+  setLamp(hub, 41, true);
+  await undo(client, sent);
+  hub.settle();
+  assert.deepEqual(lampsOn(hub), [true, true, false]);
+  assert.deepEqual(lampValues(hub, "Brightness").slice(0, 2), [80, 70]);
+});
+
+for (const type of ["Brightness", "On"]) {
+  test(`undo of a group's ${type} names the lamp whose light before was not read, and settles`, async (t) => {
+    const { hub, client, fault } = await setupWithFault(
+      t,
+      { group: false },
+      "accessory.get",
+      42,
+    );
+    hub.state.faults.lampLogic = LAMP_LOGIC.faults.lampLogic;
+    fault.armed = true;
+    const sent = await send(client, [
+      [groupOf(type), type === "On" ? true : 30],
+    ]);
+    assert.equal(fault.armed, false);
+    hub.settle();
+    assert.deepEqual(lampsOn(hub), [true, true, true]);
+    for (const attempt of ["first", "repeat"]) {
+      const restored = await undo(client, sent);
+      hub.settle();
+      assert.deepEqual(lampsOn(hub), [false, true, false]);
+      const [item] = restored.results;
+      assert.equal(restored.status, "incomplete", JSON.stringify(restored));
+      assert.equal(
+        item.status,
+        "restored",
+        `${attempt} ${JSON.stringify(item)}`,
+      );
+      assert.deepEqual(
+        item.lamps_kept.map(({ name, reason }) => [name, reason]),
+        [["Лампа люстры 2 / Свет", "former_value_unknown"]],
+      );
+    }
+  });
+}
+
 test("undo brings back the white of a lamp that took only the second half of a color", async (t) => {
   const { hub, client } = await setup(t, shining(2), LAMP_LOGIC);
   const before = light(hub);
