@@ -1269,6 +1269,54 @@ test("a saved point takes back a deleted room though the owner has moved a devic
   assert.equal(device.roomId, ROOM.kitchen);
 });
 
+test("a saved point takes back a virtual device deleted before its room", async (t) => {
+  const { hub, client } = await setup(t);
+  await make(client, {
+    operation: "virtual_device",
+    target_ref: HOME_REF,
+    room_ref: roomRef(ROOM.study),
+    name: "Режим работы",
+    value: "Switch",
+  });
+  const { id } = hub.state.accessories.find(
+    ({ name }) => name === "Режим работы",
+  );
+  const before = rooms(hub);
+  const point = await savePoint(client);
+  await make(client, {
+    operation: "virtual_device_delete",
+    target_ref: accessoryRef(id),
+  });
+  await make(client, { ...deleteStudy, room_ref: roomRef(ROOM.bathroom) });
+  await returnToPoint(client, point);
+  assert.deepEqual(rooms(hub), before);
+});
+
+test("a light group is undone after its deleted room came back under another number", async (t) => {
+  const { hub, client } = await setup(t);
+  const before = rooms(hub);
+  const lamps = hub.state.accessories.flatMap(({ id, services }) =>
+    services
+      .filter(({ type }) => type === "Lightbulb")
+      .map(({ sId }) => `${accessoryRef(id)}/service/${sId}`),
+  );
+  const group = await make(client, {
+    operation: "virtual_light_group",
+    target_ref: HOME_REF,
+    room_ref: roomRef(ROOM.study),
+    name: "Две лампы",
+    member_service_refs: lamps.slice(0, 2),
+  });
+  const deleted = await make(client, {
+    ...deleteStudy,
+    room_ref: roomRef(ROOM.bathroom),
+  });
+  assert.equal((await undo(client, deleted)).status, "restored");
+  const undone = await undo(client, group);
+  assert.equal(undone.status, "restored", JSON.stringify(undone));
+  assert.deepEqual(rooms(hub), before);
+});
+
 async function savePoint(client) {
   const point = await call(client, "configuration_point", {
     scope: "home",
@@ -1284,7 +1332,7 @@ async function returnToPoint(client, { point_ref }) {
     point_ref,
     compare: true,
     plan_restore: true,
-    max_bytes: 32_768,
+    max_bytes: 65_536,
   });
   assert.deepEqual(plan.not_restorable, []);
   assert.deepEqual(plan.reapply_from_point, []);
