@@ -1545,7 +1545,7 @@ test("restore keeps the virtual accessory when native IN removal leaves physical
   );
 });
 
-test("a repeated group command reports a member that did not receive the native write", async (t) => {
+test("a repeated group command reaches the member the hub would not tell", async (t) => {
   const { hub, stateDirectory } = await setup(t);
   const client = await startClient(t, hub, stateDirectory);
   const preparedGroup = await prepareGroup(client);
@@ -1577,17 +1577,14 @@ test("a repeated group command reports a member that did not receive the native 
     arguments: { change_ref: preparedCommand.structuredContent.change_ref },
   });
 
-  assert.equal(appliedCommand.structuredContent.status, "uncertain");
-  assert.equal(
-    appliedCommand.structuredContent.conflict_reason,
-    "group_members_not_converged",
-  );
-  assert.equal(appliedCommand.structuredContent.lamp_group.confirmed, 1);
+  assert.equal(appliedCommand.structuredContent.status, "applied");
+  assert.deepEqual(appliedCommand.structuredContent.lamp_group, {
+    lamps: 2,
+    confirmed: 2,
+  });
   assert.deepEqual(
-    appliedCommand.structuredContent.lamp_group.unconfirmed.map(
-      ({ target_ref, observed_value }) => [target_ref, observed_value],
-    ),
-    [[`${memberServiceRefs[1]}/characteristic/21`, 70]],
+    findCharacteristic(hub.state, { aId: 35, sId: 14, cId: 21 }).control.value,
+    { intValue: 10 },
   );
 
   const preparedDifferentCommand = await client.callTool({
