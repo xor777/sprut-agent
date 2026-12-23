@@ -454,7 +454,20 @@ export async function compareHomeSnapshots({
   });
 
   const summary = createAttributionSummary();
-  const roomsDiff = diffRooms(saved.rooms, current.rooms, notCompared);
+  const roomsDiff = diffRooms(
+    saved.rooms,
+    current.rooms,
+    notCompared,
+    // Deleted since; a room there now is another with the freed number.
+    new Set(
+      attribution.entries
+        .filter(
+          ({ change, eventKind }) =>
+            change.kind === ROOM_DELETE && eventKind === "apply",
+        )
+        .map(({ change }) => change.target_ref),
+    ),
+  );
   const accessoriesDiff = diffAccessories(
     saved.accessories,
     current.accessories,
@@ -775,8 +788,12 @@ function appendNotCompared(notCompared, entityRef, kind, entries) {
   }
 }
 
-function diffRooms(savedRooms, currentRooms, notCompared) {
-  const savedByRef = new Map(savedRooms.map((room) => [room.ref, room]));
+function diffRooms(savedRooms, currentRooms, notCompared, deletedRefs) {
+  const savedByRef = new Map(
+    savedRooms
+      .filter(({ ref }) => !deletedRefs.has(ref))
+      .map((room) => [room.ref, room]),
+  );
   const currentByRef = new Map(currentRooms.map((room) => [room.ref, room]));
   const added = [];
   const removed = [];
@@ -807,7 +824,9 @@ function diffRooms(savedRooms, currentRooms, notCompared) {
     }
   }
   for (const room of savedRooms) {
-    if (!currentByRef.has(room.ref)) removed.push(room);
+    if (!currentByRef.has(room.ref) || !savedByRef.has(room.ref)) {
+      removed.push(room);
+    }
   }
   return { added, removed, changed, unchanged };
 }

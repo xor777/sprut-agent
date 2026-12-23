@@ -140,7 +140,7 @@ export function buildRestorePlan({
     notRestorableKeys: new Set(),
     removedByUndoAccessories: new Set(),
     movedOutByUndoAccessories: new Set(),
-    returnedToRoomByUndo: new Set(),
+    returnedToRoomByUndo: new Map(),
     undoneRemovedScenarios: new Map(),
     undoneConfigScenarios: new Map(),
     undoneAddedBridgeExports: new Map(),
@@ -437,13 +437,20 @@ function planHomeRemovedRoom(ctx, item) {
   const { attribution, entries } = itemDetail(ctx, item);
   const active =
     attribution === "agent" ? extractEligibleApplyEntries(ctx, entries) : null;
-  if (active?.[0].change.kind === ROOM_DELETE) {
-    const [deletion, ...edits] = active;
+  // The first deletion since the point took this room; a later one took
+  // another room with the freed number.
+  const first = active?.findLastIndex(
+    ({ change }) => change.kind === ROOM_DELETE,
+  );
+  if (first >= 0) {
+    const deletion = active[first];
+    const edits = active.slice(first + 1);
     registerUndoEntries(ctx, [deletion]);
     planRoomBeforeDeletion(ctx, item, deletion.change, edits);
-    for (const { id } of deletion.change.devices) {
-      ctx.returnedToRoomByUndo.add(
+    for (const { id, room_id: put } of deletion.change.devices) {
+      ctx.returnedToRoomByUndo.set(
         `${accessoryRef(ctx.serial, id)} ${item.ref}`,
+        { deletion, put: roomRef(ctx.serial, put) },
       );
     }
     return;
@@ -777,8 +784,29 @@ function planHomeChangedAccessory(ctx, item, saved, current, currentRooms) {
   );
 
   // The undo of the deletion of its room brings it back there.
-  if (ctx.returnedToRoomByUndo.has(`${item.ref} ${saved?.room_ref}`)) {
-    changedFields.delete("room_ref");
+  const returned = ctx.returnedToRoomByUndo.get(
+    `${item.ref} ${saved?.room_ref}`,
+  );
+  if (returned) {
+    // Moved on after that: those moves are undone first.
+    const later =
+      current.room_ref === returned.put
+        ? []
+        : verifyPlacementChain(
+            ctx,
+            entries.filter(
+              ({ change, eventMs }) =>
+                change.kind === "accessory_placement" &&
+                eventMs > returned.deletion.eventMs,
+            ),
+            { ...saved, room_ref: returned.put },
+            current,
+            currentRooms,
+          );
+    if (later) {
+      registerUndoEntries(ctx, later);
+      changedFields.delete("room_ref");
+    }
   }
   const placementChanged =
     changedFields.has("name") || changedFields.has("room_ref");

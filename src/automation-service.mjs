@@ -273,6 +273,7 @@ import {
   prepareRoomChange,
   restoreRoomChange,
   roomChangeContract,
+  roomDeletedSince,
   unfinishedRoomReturn,
 } from "./room-changes.mjs";
 import {
@@ -2923,6 +2924,12 @@ export class AutomationService {
   }
 
   async #applyNative(change) {
+    if (await roomDeletedSince(change, this.store)) {
+      return this.#finishNative(change, "conflict", undefined, {
+        conflict_reason: "room_deleted_since",
+        last_verification: freshVerification("room_deleted_since"),
+      });
+    }
     if (change.kind === "accessory_placement") {
       return this.#applyAccessoryPlacement(change);
     }
@@ -4297,11 +4304,14 @@ export class AutomationService {
   }
 
   async #restoreByKind(change, options) {
+    const stored = await this.store.list();
     const unfinished = unfinishedRoomReturn(
       change,
-      followRecreatedRooms(change, await this.store.list()),
+      followRecreatedRooms(change, stored),
+      stored,
     );
     if (unfinished) {
+      change.undo_asked = true;
       return this.#finishNative(change, "conflict", undefined, {
         conflict_reason: "later_owned_change",
         restore_first_change_id: unfinished.id,
