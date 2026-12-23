@@ -196,7 +196,7 @@ B22, C6, E8, G5, G13, H1, H2. Частота не менялась. «Итог»
 | G2 | Сведения о хабе; `HubAdminInfo` | `hub.list`, `hub.get` | R | редко | есть: `home_overview` (прошивка) |
 | G3 | Обновить ПО; `HubAdmin` | `hub.upgrade {serial}` | W | редко-админ | нет |
 | G4 | Перезагрузить; `HubAdmin` | `hub.restart {serial}` | W | редко-админ | нет |
-| G5 | Скачать резервную копию; `MenuHubActions` → `SystemDownloadModal` | `file.backups {}`, событие `file`, `file.filePart {path,start,length}`, `file.complete {path}` | R | редко-админ | есть: полный `.zip` без пароля внешнего хранилища (`2026-11-25-backup-and-window-buttons.md`) |
+| G5 | Скачать резервную копию; `MenuHubActions` → `SystemDownloadModal` | `file.backups {}`, событие `file`, `file.filePart {path,start,length}`, `file.complete {path}` | R | редко-админ | есть: `configuration_point` с `hub_backup=create`, полный `.zip` на компьютер (`2026-11-25-backup-and-window-buttons.md`) |
 | G6 | Скачать логи и отладочную информацию; `SystemDownloadModal` | `file.logs {}`, `file.devInfo {}`, тот же поток | R | редко-админ | нет |
 | G7 | Скопировать support info хаба; `MenuHubActions` | `hub.supportInfo {serial}` | R | редко | нет |
 | G8 | Мониторинг системы; `SystemMonitorScreen` | `hub.pool` | R | редко | нет |

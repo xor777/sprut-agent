@@ -213,39 +213,37 @@ export function lampGroupState(change, lamps, shown) {
 }
 
 // The same for the undo of a command to the lamps of a group, or of a lamp's
-// own level: what each lamp still needs to be as before (toRestore, each with
-// the writes for it). A level is written back only to a lamp that is on, as it
-// would light one that is off: those keep it (levelsLeft) until an undo that
-// finds them on. A color is back once the lamp shines again by the
-// control it had (color_before); with its value back but not that control,
-// an undo was cut off midway. A lamp the level lit (lit_by) is turned off
-// instead. A lamp not read may still have the command: writing back an on/off
-// it has already changes nothing.
+// own level, by the light each lamp had, recorded before the command was sent:
+// its value (before), the color control it shone by if not this one
+// (color_before) and its On if it was off (off_before). toRestore: the writes
+// each lamp still needs. One that was off is turned off. A level is written
+// only to a lamp that is on, as it would light one that is off: those keep
+// it (levelsLeft) until an undo finds them on. A lamp shines by the color
+// control written last, so its former color is back with that control. A lamp
+// not read may still have the command: writing back an on/off it has already
+// changes nothing.
 export function lampUndoState(change, lamps, shown) {
   const { type } = change.contract;
   const { kind, value: requested } = change.requested_value;
-  const showsBefore = ({ value, before }) =>
-    value !== undefined && lampTook(value, before, type);
-  const has = (lamp) =>
-    lamp.value === undefined ||
-    (!lamp.isOtherColor &&
-      (lampTook(lamp.value, requested, type) ||
-        Boolean(lamp.color_before && showsBefore(lamp))));
-  const isLevelBack = (lamp) =>
-    showsBefore(lamp) &&
-    (lamp.value !== requested || lamp.before === requested) &&
-    (!lamp.color_before || lamp.isOtherColor);
+  const has = ({ value, isOtherColor }) =>
+    value === undefined || (lampTook(value, requested, type) && !isOtherColor);
+  const isLevelBack = ({ value, before, color_before: color, isOtherColor }) =>
+    color
+      ? isOtherColor
+      : value !== undefined &&
+        lampTook(value, before, type) &&
+        (value !== requested || before === requested);
   const isBack = (lamp) =>
-    lamp.lit_by ? lamp.isLit === false : isLevelBack(lamp);
+    lamp.off_before ? lamp.isLit === false : isLevelBack(lamp);
   const moved = lamps.filter(
-    ({ before, color_before: color, lit_by: litBy }) =>
-      before !== requested || color || litBy,
+    ({ before, color_before: color, off_before: off }) =>
+      before !== requested || color || off,
   );
   const levelsLeft = moved.filter(
     (lamp) => lamp.isLit === false && !isLevelBack(lamp) && has(lamp),
   );
   const rest = moved.filter(
-    (lamp) => lamp.lit_by || !levelsLeft.includes(lamp),
+    (lamp) => lamp.off_before || !levelsLeft.includes(lamp),
   );
   const missing = rest.filter((lamp) => !isBack(lamp));
   const judged = rest.length > 0 ? missing : levelsLeft;
@@ -262,14 +260,21 @@ export function lampUndoState(change, lamps, shown) {
           lamp.before !== undefined &&
           (type === "On" || lamp.isLit === true),
       )
-      .map((lamp) =>
-        lamp.lit_by
-          ? [{ ref: lamp.lit_by, value: { kind: "boolValue", value: false } }]
-          : [
-              { ref: lamp.ref, value: { kind, value: lamp.before } },
-              ...(lamp.color_before ?? []),
-            ],
-      ),
+      .map((lamp) => {
+        if (lamp.off_before) {
+          return [
+            {
+              ref: lamp.off_before,
+              value: { kind: "boolValue", value: false },
+            },
+          ];
+        }
+        return (
+          lamp.color_before ?? [
+            { ref: lamp.ref, value: { kind, value: lamp.before } },
+          ]
+        );
+      }),
     levelsLeft: levelsLeft.map((lamp) => shownLamp(lamp, lamp.value)),
     lamp_group: publicLamps(
       lamps,

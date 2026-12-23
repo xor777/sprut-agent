@@ -135,7 +135,6 @@ import {
   invalidDeviceCommand,
   invalidDeviceCommands,
   isCommandRefusal,
-  isLampColor,
   isLampKeptOff,
   isLampLevelZero,
   isOtherLampColor,
@@ -845,7 +844,6 @@ export class AutomationService {
     if (kind.command) {
       const devices = new Map([[target.aId, { accessory }]]);
       await this.#findLampsOfGroups([{ draft }], devices, new Map());
-      this.#keepLampsLit(draft, devices);
     }
     return {
       ...(name ? { target_name: name } : {}),
@@ -2985,6 +2983,9 @@ export class AutomationService {
       };
       const toSend = items.filter(({ sameWriteAs }) => !sameWriteAs);
       await this.#findLampsOfGroups(toSend, devices, run.asked);
+      for (const { draft } of toSend) {
+        this.#keepLight(draft, devices, run.asked);
+      }
       await this.#runCommands(toSend, run);
       for (const { index, sameWriteAs, shown, note } of items) {
         if (!sameWriteAs) continue;
@@ -2994,7 +2995,7 @@ export class AutomationService {
           note,
         };
       }
-      await this.#settleLamps(items, devices, run);
+      this.#settleLamps(items, devices, run);
       return deviceCommandsResult(
         homeRef,
         run.results,
@@ -3365,57 +3366,28 @@ export class AutomationService {
       }
       draft.value = value;
     }
-    this.#keepColorsBefore(items, devices);
   }
 
-  // Puts into the drafts of color commands the light each lamp had by its
-  // other color control (colorBefore). Of several for one lamp, only the
-  // first sent of each control has it, as it is undone last.
-  #keepColorsBefore(items, devices) {
-    const kept = new Set();
-    const isGroup = ({ draft }) => Array.isArray(draft.fields.lamps);
-    for (const { draft } of [
-      ...items.filter(isGroup),
-      ...items.filter((item) => !isGroup(item)),
-    ]) {
-      const { type } = draft.contract;
-      const { target, lamps } = draft.fields;
-      if (!isLampColor(type) || lamps === null) continue;
-      const own = lamps?.map((lamp) => [
-        lamp,
-        parseCharacteristicRef(lamp.ref, this.hubSerial),
-      ]) ?? [[draft.fields, target]];
-      for (const [lamp, lampTarget] of own) {
-        const color = colorBefore(
-          this.hubSerial,
-          devices.get(lampTarget.aId) ?? {},
-          lampTarget,
-          type,
-        );
-        const key = `${serviceKey(lampTarget)} ${color?.map(({ ref }) => ref)}`;
-        if (!color || kept.has(key)) continue;
-        kept.add(key);
-        lamp.color_before = color;
-      }
-    }
-  }
-
-  // Puts into the draft of a single prepared level the lamps it is to light
-  // (lit_by, the ref of their On), so its undo turns them off.
-  // send_device_commands has a record of its own for each (#settleLamps).
-  #keepLampsLit({ fields, contract }, devices) {
-    for (const lamp of fields.lamps ??
-      (fields.lamps === null ? [] : [fields])) {
-      const target =
-        lamp.target ?? parseCharacteristicRef(lamp.ref, this.hubSerial);
-      const read = devices.get(target.aId);
-      const onTarget = lightLevelOnTarget(
-        read?.accessory,
-        target,
-        contract.type,
-      );
-      if (onTarget && lampOnState(read, onTarget)?.value.value === false) {
-        lamp.lit_by = characteristicRefOf(this.hubSerial, onTarget);
+  // Puts into the draft of a level the light each lamp has right before it, for
+  // its undo (lampUndoState): the color it shines by, if by the other control,
+  // and that it is off, unless the call sends it an on/off of its own (asked).
+  #keepLight({ fields, contract }, devices, asked) {
+    const { type } = contract;
+    const lamps = fields.lamps?.map((lamp) => [
+      lamp,
+      parseCharacteristicRef(lamp.ref, this.hubSerial),
+    ]) ?? [[fields, fields.target]];
+    for (const [lamp, target] of fields.lamps === null ? [] : lamps) {
+      const read = devices.get(target.aId) ?? {};
+      const color = colorBefore(this.hubSerial, read, target, type);
+      if (color) lamp.color_before = color;
+      const on = lightLevelOnTarget(read.accessory, target, type);
+      if (
+        on &&
+        !asked.has(nativeTargetKey(on)) &&
+        lampOnState(read, on)?.value.value === false
+      ) {
+        lamp.off_before = characteristicRefOf(this.hubSerial, on);
       }
     }
   }
@@ -3493,9 +3465,15 @@ export class AutomationService {
           ref: change.target_ref,
           before: change.baseline_value.value,
           color_before: change.color_before,
-          lit_by: change.lit_by,
+          off_before: change.off_before,
         },
       ];
+    }
+    if (isUndo && change.undo_left) {
+      // Only what the undo before left, now as the owner has turned it on.
+      recorded = recorded
+        .filter(({ ref }) => change.undo_left.includes(ref))
+        .map((lamp) => ({ ...lamp, off_before: undefined }));
     }
     if (recorded) {
       const lamps = await mapWithConcurrency(
@@ -3508,8 +3486,7 @@ export class AutomationService {
             ...shownAsLamp(this.hubSerial, read, target, type),
             before: lamp.before,
             color_before: lamp.color_before,
-            // Turned off by the undo; lit since, it is the owner's.
-            lit_by: change.status === "restored" ? undefined : lamp.lit_by,
+            off_before: lamp.off_before,
           };
         },
       );
@@ -3523,6 +3500,7 @@ export class AutomationService {
     }
     return {
       ...state,
+      reads,
       undelivered: reason ? { conflict_reason: reason } : undefined,
     };
   }
@@ -3531,11 +3509,10 @@ export class AutomationService {
   // commands. A level applied to a lamp still off is only stored, so an
   // agent must not report the lamp as lit at that level. A lamp the call
   // switched without an On command (a level above 0 with «Связь включения
-  // и уровня») says so, and that switch is journaled in the call's group,
-  // so undo puts it back too. The results are already final: a lamp whose
-  // On was not read back gets no warning, note or journal entry. A group's
-  // level may have switched any of its lamps (switched).
-  async #settleLamps(items, devices, { results, readbacks, asked, ...run }) {
+  // и уровня») says so. The results are already final: a lamp whose On was
+  // not read back gets no warning or note. A group's level may have switched
+  // any of its lamps (switched).
+  #settleLamps(items, devices, { results, readbacks, asked }) {
     for (const { index, onTarget, switched } of items) {
       const result = results[index];
       const delivered = result.sent === true && result.status !== "rejected";
@@ -3565,36 +3542,6 @@ export class AutomationService {
         }
         asked.set(key, on.value.value);
         if (on.value.value === true) result.note = LAMP_SWITCHED_ON_NOTE;
-        try {
-          const change = await this.#recordValueChange(
-            {
-              operation: "characteristic_value",
-              target_ref: characteristicRefOf(this.hubSerial, target),
-              reason: run.reason,
-            },
-            {
-              fields: { target },
-              contract: on.contract,
-              value: before,
-              requested: on.value,
-            },
-            {
-              group_id: run.groupId,
-              group_index: items.length + asked.size,
-              target_name: deviceCommandName(read.accessory, target),
-              caused_by_change_id: parseNativeChangeRef(result.change_ref),
-            },
-          );
-          await this.#finishNative(change, "applied", on.value, {
-            applied_value_observed: true,
-            last_verification: freshVerification("requested_value_observed"),
-          });
-        } catch {
-          result.local_state = {
-            saved: false,
-            action: "restore_state_storage_then_get_native_change",
-          };
-        }
       }
     }
   }
@@ -3604,7 +3551,7 @@ export class AutomationService {
   // (pending). written: an earlier command of this call went to the device.
   async #sendDeviceCommand(
     item,
-    { changes, devices, homeRef, reason, groupId },
+    { changes, devices, asked, homeRef, reason, groupId },
     written,
   ) {
     const { command, input, draft, name, onTarget, index } = item;
@@ -3642,6 +3589,19 @@ export class AutomationService {
           ? null
           : await this.#uncertainEarlierCommand(changes, draft);
       if (earlier?.held) {
+        // For a group, to the lamps it is for in this call; no level to a lamp
+        // the call turns off, which it would light.
+        const toResend = (
+          draft.fields.lamps?.map(({ ref }) => ({
+            target_ref: ref,
+            value: command.value,
+          })) ?? [command]
+        ).filter(({ target_ref: ref }) => {
+          const lamp = parseCharacteristicRef(ref, this.hubSerial);
+          const { accessory: device } = devices.get(lamp.aId) ?? {};
+          const on = lightLevelOnTarget(device, lamp, draft.contract.type);
+          return !on || asked.get(nativeTargetKey(on)) !== false;
+        });
         return {
           sent: false,
           result: {
@@ -3654,17 +3614,10 @@ export class AutomationService {
             change_ref: earlier.result.change_ref,
             restore_supported: earlier.result.restore_supported === true,
             reason: "earlier_command_unresolved",
-            // For a group, to the lamps it is for in this call.
-            next: resendDeviceCommandsNext(
-              homeRef,
-              isWrittenToLamps({ ...draft.fields, contract: draft.contract })
-                ? draft.fields.lamps.map(({ ref }) => ({
-                    target_ref: ref,
-                    value: command.value,
-                  }))
-                : [command],
-              reason,
-            ),
+            next:
+              toResend.length > 0
+                ? resendDeviceCommandsNext(homeRef, toResend, reason)
+                : nativeChangeNext(earlier.result.change_ref),
           },
         };
       }
@@ -3813,6 +3766,7 @@ export class AutomationService {
       contract,
       accessory,
       lamps = [],
+      reads,
     } = currentState ??
     (await this.#readNativeValueState(change, {
       requireWrite: true,
@@ -3840,13 +3794,20 @@ export class AutomationService {
     const ownerConflict = await this.#finishValueOwnerConflict(change, current);
     if (ownerConflict) return ownerConflict;
 
-    if (accessory && change.lamps === undefined) {
-      // The hub did not tell the device when this was prepared.
-      const { target, requested_value: requested } = change;
-      const draft = { fields: { target }, contract, value: current, requested };
-      const devices = new Map([[target.aId, { accessory }]]);
-      await this.#findLampsOfGroups([{ draft }], devices, new Map());
-      this.#keepLampsLit(draft, devices);
+    if (accessory) {
+      const { target, lamps: known, requested_value: requested } = change;
+      const draft = {
+        fields: { target, ...(known === undefined ? {} : { lamps: known }) },
+        contract,
+        value: current,
+        requested,
+      };
+      if (known === undefined) {
+        // The hub did not tell the device when this was prepared.
+        reads.set(target.aId, { accessory });
+        await this.#findLampsOfGroups([{ draft }], reads, new Map());
+      }
+      this.#keepLight(draft, reads, new Map());
       Object.assign(change, draft.fields, { baseline_value: draft.value });
     }
     const acknowledged = await this.#writeRecordedValue(change, current);
@@ -7198,6 +7159,7 @@ export class AutomationService {
     if (lifecycle.phase === "restore_completed") {
       if (!change.levels_left?.length) return publicStoredNativeChange(change);
       // Lamps it left off may be on by now.
+      change.undo_left = change.levels_left.map(({ target_ref: ref }) => ref);
       currentState = await this.#readNativeValueState(change, {
         requireWrite: true,
         isUndo: true,

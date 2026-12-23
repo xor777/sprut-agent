@@ -122,15 +122,18 @@ export function restoreItem(change, result, before) {
         };
       }
       if (
-        isNativeValueChange(change) &&
-        valuesEqual(change.baseline_value, change.requested_value)
+        change.lamp_level ||
+        (isNativeValueChange(change) &&
+          valuesEqual(change.baseline_value, change.requested_value))
       ) {
+        // Another command of the call may have put the lamp back already.
         return {
           ...base,
           status: "restored",
           sent: false,
-          note: "nothing_to_restore",
+          ...(result.levels_left ? {} : { note: "nothing_to_restore" }),
           ...observed,
+          ...told(result),
         };
       }
       // Back as it was without this restore: someone else undid it.
