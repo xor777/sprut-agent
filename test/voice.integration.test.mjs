@@ -661,8 +661,8 @@ test("a group's command is left to the server, which knows its bulbs", async (t)
   point(60, 15).value = { intValue: 80 };
   point(61, 15).value = { intValue: 20 };
   const dimmed = await control({ brightness: 80 });
-  assert.equal(dimmed.status, "partly_done", JSON.stringify(dimmed));
-  assert.match(dimmed.results[0].reason, /Лампочка бра 1/);
+  assert.equal(dimmed.status, "done", JSON.stringify(dimmed));
+  assert.deepEqual(point(61, 15).value, { intValue: 80 });
 
   // Its bulbs could not be read: what the group shows proves nothing.
   point(61, 14).value = { boolValue: false };

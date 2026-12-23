@@ -815,7 +815,7 @@ test("restore_supported on changeSummary matches undoability across operations a
     true,
   );
   assert.equal(byRef.get(lampOnRef).restore_supported, true);
-  assert.equal(byRef.get(lampBrightnessRef).restore_supported, false);
+  assert.equal(byRef.get(lampBrightnessRef).restore_supported, true);
   assert.equal(
     byRef.get(restoredChange.prepared.change_ref).restore_supported,
     false,

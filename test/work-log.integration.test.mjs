@@ -259,7 +259,6 @@ test("a write the reply does not confirm is an error of the call, by the status 
   const { hub, stateDirectory } = await setup(t);
   const client = await startStateClient(t, hub, stateDirectory);
   const lamp = { aId: 16, sId: 13, cId: 15 };
-  // Undo writes these back; a lamp's level it never does.
   const thermostat = `${homeRef}/accessory/19/service/13/characteristic/17`;
   const curtain = { aId: 18, sId: 13, cId: 16 };
   const curtainRef = `${homeRef}/accessory/18/service/13/characteristic/16`;
@@ -361,9 +360,10 @@ test("a write the reply does not confirm is an error of the call, by the status 
   hub.changeByHand({ ...curtain, value: { intValue: 30 } });
   await expectLine(await restore(movedBeforeUndo), "conflict");
 
-  // The undo skips a lamp's level: the change stays applied, nothing undone.
+  // The undo skips the level of a lamp that is off: the change stays applied.
   const level = await prepare(55);
   await expectFine(await apply(level), "applied");
+  hub.changeByHand({ ...lamp, cId: 14, value: { boolValue: false } });
   await expectLine(await restore(level), "applied", "skipped");
 });
 
