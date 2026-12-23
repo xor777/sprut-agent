@@ -1270,27 +1270,63 @@ test("a saved point takes back a deleted room though the owner has moved a devic
 });
 
 test("a saved point takes back a virtual device deleted before its room", async (t) => {
-  const { hub, client } = await setup(t);
-  await make(client, {
-    operation: "virtual_device",
-    target_ref: HOME_REF,
-    room_ref: roomRef(ROOM.study),
-    name: "Режим работы",
-    value: "Switch",
-  });
-  const { id } = hub.state.accessories.find(
-    ({ name }) => name === "Режим работы",
-  );
+  const { hub, client, mode, removeMode } = await setupWithMode(t);
   const before = rooms(hub);
   const point = await savePoint(client);
-  await make(client, {
-    operation: "virtual_device_delete",
-    target_ref: accessoryRef(id),
-  });
+  await removeMode();
   await make(client, { ...deleteStudy, room_ref: roomRef(ROOM.bathroom) });
   await returnToPoint(client, point);
   assert.deepEqual(rooms(hub), before);
+  assert.equal(mode().roomId, roomNamed(hub, "Кабинет").id);
 });
+
+test("a saved point tells of a virtual device that does not come back to its room", async (t) => {
+  const { hub, client, mode, removeMode } = await setupWithMode(t);
+  const ref = accessoryRef(mode().id);
+  const { point_ref } = await savePoint(client);
+  await make(client, { ...deleteStudy, room_ref: roomRef(ROOM.bathroom) });
+  await removeMode();
+  const { restore_plan: plan } = await call(client, "configuration_point", {
+    point_ref,
+    compare: true,
+    plan_restore: true,
+    max_bytes: 65_536,
+  });
+  assert.deepEqual(
+    plan.not_restorable.map(({ entity_ref: of, field }) => [of, field]),
+    [[ref, "room_ref"]],
+  );
+  for (const { tool, arguments: args } of plan.undo_agent_changes) {
+    await call(client, tool, args);
+  }
+  assert.ok(roomNamed(hub, "Кабинет"));
+  assert.equal(mode().roomId, ROOM.bathroom);
+});
+
+// A virtual switch in the study, and one more, which keeps its number taken.
+async function setupWithMode(t) {
+  const { hub, client } = await setup(t);
+  for (const [name, room] of [
+    ["Режим работы", ROOM.study],
+    ["Режим сна", ROOM.bedroom],
+  ]) {
+    await make(client, {
+      operation: "virtual_device",
+      target_ref: HOME_REF,
+      room_ref: roomRef(room),
+      name,
+      value: "Switch",
+    });
+  }
+  const mode = () =>
+    hub.state.accessories.find(({ name }) => name === "Режим работы");
+  const removeMode = () =>
+    make(client, {
+      operation: "virtual_device_delete",
+      target_ref: accessoryRef(mode().id),
+    });
+  return { hub, client, mode, removeMode };
+}
 
 test("a light group is undone after its deleted room came back under another number", async (t) => {
   const { hub, client } = await setup(t);
