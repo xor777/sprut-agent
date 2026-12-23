@@ -40,27 +40,32 @@ async function setup(t, mutateFixture, hubOptions) {
   const stateDirectory = await mkdtemp(
     path.join(tmpdir(), "sprut-agent-rooms-"),
   );
-  const client = new Client({ name: "rooms-test", version: "1.0.0" });
-  await client.connect(
-    new StdioClientTransport({
-      command: process.execPath,
-      args: ["src/server.mjs"],
-      cwd: projectRoot,
-      env: {
-        PATH: process.env.PATH,
-        ...hub.connectionEnv(),
-        SPRUTHUB_TIMEOUT_MS: "1000",
-        SPRUT_AGENT_STATE_DIR: stateDirectory,
-      },
-      stderr: "pipe",
-    }),
-  );
+  const clients = [];
+  const connect = async () => {
+    const client = new Client({ name: "rooms-test", version: "1.0.0" });
+    clients.push(client);
+    await client.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: ["src/server.mjs"],
+        cwd: projectRoot,
+        env: {
+          PATH: process.env.PATH,
+          ...hub.connectionEnv(),
+          SPRUTHUB_TIMEOUT_MS: "1000",
+          SPRUT_AGENT_STATE_DIR: stateDirectory,
+        },
+        stderr: "pipe",
+      }),
+    );
+    return client;
+  };
   t.after(async () => {
-    await client.close();
+    for (const client of clients) await client.close();
     await hub.close();
     await rm(stateDirectory, { recursive: true, force: true });
   });
-  return { hub, client };
+  return { hub, client: await connect(), connect };
 }
 
 async function callRaw(client, name, args) {
@@ -417,28 +422,23 @@ test("a deletion that cannot be is refused with what to give", async (t) => {
   assert.deepEqual(hub.writes(), []);
 });
 
-test("a deletion whose answer or whose moves are lost is finished by the same call", async (t) => {
+test("a deletion whose moves or whose answer are lost is finished by the same call, the room staying until it is empty", async (t) => {
   const { hub, client } = await setup(t);
   const inStudy = devicesIn(hub, ROOM.study).map(({ id }) => id);
   const prepared = await prepare(client, {
     ...deleteStudy,
     room_ref: roomRef(ROOM.bathroom),
   });
-  // The request never reached the hub: nothing changed, and it says so.
-  hub.loseNext("room.delete");
-  const lost = await apply(client, prepared);
-  assert.equal(lost.status, "uncertain");
-  assert.ok(roomNamed(hub, "Кабинет"));
-  assert.equal(lost.next.tool, "apply_native_change");
-
-  // Done with the answer lost, then a move lost.
-  hub.state.faults.droppedReply.push({ method: "room.delete", remaining: 1 });
+  // One move never reached the hub: the room is not deleted from under it.
   hub.loseNext("accessory.update");
   const partly = await apply(client, prepared);
   assert.equal(partly.status, "uncertain", JSON.stringify(partly));
   assert.equal(partly.next.tool, "apply_native_change");
-  assert.equal(partly.devices_left.length, 1);
-  assert.equal(sent(hub, "room.delete").length, 2);
+  assert.deepEqual(
+    partly.devices_left.map(({ reason, room }) => [reason, room.name]),
+    [["not_confirmed", "Кабинет"]],
+  );
+  assert.equal(sent(hub, "room.delete").length, 0);
 
   const read = await call(client, "get_native_change", {
     change_ref: prepared.change_ref,
@@ -446,9 +446,19 @@ test("a deletion whose answer or whose moves are lost is finished by the same ca
   assert.equal(read.status, "uncertain");
   assert.equal(sent(hub, "accessory.update").length, inStudy.length);
 
+  // The deletion never reached the hub either.
+  hub.loseNext("room.delete");
+  const lost = await apply(client, prepared);
+  assert.equal(lost.status, "uncertain");
+  assert.equal(lost.devices_left, undefined);
+  assert.ok(roomNamed(hub, "Кабинет"));
+  assert.equal(lost.next.tool, "apply_native_change");
+
+  // Done, with the answer lost.
+  hub.state.faults.droppedReply.push({ method: "room.delete", remaining: 1 });
   const done = await apply(client, prepared);
-  assert.equal(done.status, "applied");
-  assert.equal(sent(hub, "room.delete").length, 2);
+  assert.equal(done.status, "applied", JSON.stringify(done));
+  assert.equal(roomNamed(hub, "Кабинет"), undefined);
   for (const id of inStudy) {
     assert.equal(
       hub.state.accessories.find((device) => device.id === id).roomId,
@@ -487,44 +497,127 @@ test("an undo stopped half way is finished by the same call, and never makes two
   assert.deepEqual(rooms(hub), before);
 });
 
-test("a deletion stopped after the room went is undone too", async (t) => {
+test("a deletion stopped half way is undone too, in the room that is still there", async (t) => {
   const { hub, client } = await setup(t);
   const before = rooms(hub);
-  const prepared = await prepare(client, {
-    ...deleteStudy,
-    room_ref: roomRef(ROOM.bathroom),
-  });
-  hub.loseNext("accessory.update");
-  assert.equal((await apply(client, prepared)).status, "uncertain");
-  const undone = await undo(client, prepared);
-  assert.equal(undone.status, "restored", JSON.stringify(undone));
-  assert.deepEqual(rooms(hub), before);
+  const busy = { code: -32000, message: "busy" };
+  for (const stop of [
+    () => hub.loseNext("accessory.update"),
+    () => hub.refuseNext("room.delete", busy),
+  ]) {
+    const prepared = await prepare(client, {
+      ...deleteStudy,
+      room_ref: roomRef(ROOM.bathroom),
+    });
+    stop();
+    assert.equal((await apply(client, prepared)).status, "uncertain");
+    const undone = await undo(client, prepared);
+    assert.equal(undone.status, "restored", JSON.stringify(undone));
+    assert.deepEqual(rooms(hub), before);
+    assert.equal(roomNamed(hub, "Кабинет").id, ROOM.study);
+  }
 });
 
-test("a refused deletion changes nothing, a device the hub refuses to move is named", async (t) => {
+test("a room is not deleted while the hub refuses, and the answer tells what it said", async (t) => {
   const { hub, client } = await setup(t);
   const before = rooms(hub);
-  const prepared = await prepare(client, {
-    ...deleteStudy,
-    room_ref: roomRef(ROOM.bathroom),
-  });
-  hub.refuseNext("room.delete", { code: -32000, message: "busy" });
+  const busy = { code: -32000, message: "busy" };
+  // Nothing was moved yet: nothing was done.
+  const whole = await prepare(client, deleteStudy);
+  hub.refuseNext("room.delete", busy);
   const refused = await callError(client, "apply_native_change", {
-    change_ref: prepared.change_ref,
+    change_ref: whole.change_ref,
   });
   assert.equal(refused.hub_effect, "not_applied");
   assert.deepEqual(rooms(hub), before);
 
-  hub.refuseNext("accessory.update", { code: -32000, message: "busy" });
+  const prepared = await prepare(client, {
+    ...deleteStudy,
+    room_ref: roomRef(ROOM.bathroom),
+  });
+  hub.refuseNext("accessory.update", busy);
   const partly = await apply(client, prepared);
   assert.equal(partly.status, "uncertain");
-  assert.equal(partly.devices_left.length, 1);
-  assert.equal(partly.devices_left[0].reason, "hub_refused");
-  assert.equal(partly.devices_left[0].room.name, "Детская спальня");
+  assert.deepEqual(
+    partly.devices_left.map(({ reason, room }) => [reason, room.name]),
+    [["hub_refused", "Кабинет"]],
+  );
   assert.equal(partly.next.tool, "apply_native_change");
+  hub.refuseNext("room.delete", busy);
+  const still = await apply(client, prepared);
+  assert.equal(still.status, "uncertain");
+  assert.match(JSON.stringify(still.rejection), /busy/);
   const applied = await apply(client, prepared);
   assert.equal(applied.status, "applied");
+  assert.equal(applied.rejection, undefined);
   assert.ok(applied.devices.every(({ room }) => room.name === "Ванная"));
+});
+
+test("a prepared change is not made to another room that got the number since", async (t) => {
+  const { hub, client } = await setup(t);
+  const wardrobe = () => ({
+    operation: "room_create",
+    target_ref: HOME_REF,
+    name: "Гардероб",
+  });
+  await make(client, wardrobe());
+  const target_ref = roomRef(roomNamed(hub, "Гардероб").id);
+  const intoIt = await prepare(client, {
+    ...deleteStudy,
+    room_ref: target_ref,
+  });
+  const hiding = await prepare(client, {
+    operation: "room_visible",
+    target_ref,
+    value: false,
+  });
+  await make(client, { operation: "room_delete", target_ref });
+  await make(client, { ...wardrobe(), name: "Холл" });
+  assert.equal(roomRef(roomNamed(hub, "Холл").id), target_ref);
+  for (const prepared of [intoIt, hiding]) {
+    const stopped = await apply(client, prepared);
+    assert.equal(stopped.status, "conflict", JSON.stringify(stopped));
+    assert.equal(stopped.native_write_sent, false);
+  }
+  assert.ok(roomNamed(hub, "Кабинет"));
+  assert.equal(roomNamed(hub, "Холл").visible, true);
+});
+
+test("the owner's own room with the name and number of a deleted one is not taken for it", async (t) => {
+  const { hub, client } = await setup(t);
+  const hall = { operation: "room_create", target_ref: HOME_REF, name: "Холл" };
+  const created = await make(client, hall);
+  const { id, order } = roomNamed(hub, "Холл");
+  const deleted = await make(client, {
+    operation: "room_delete",
+    target_ref: roomRef(id),
+  });
+  hub.state.rooms.push({ id, name: "Холл", order, visible: true });
+  const undone = await call(client, "restore_native_change", {
+    change_refs: [created.change_ref, deleted.change_ref],
+  });
+  assert.equal(undone.status, "incomplete");
+  assert.ok(roomNamed(hub, "Холл"));
+  assert.equal(undone.results[0].conflict_reason, "room_name_in_use");
+  assert.equal(undone.results[1].conflict_reason, "later_owned_change");
+});
+
+test("a room the owner has shown again stays shown when the undo goes on", async (t) => {
+  const { hub, client } = await setup(t, (fixture) => {
+    fixture.rooms.find(({ id }) => id === ROOM.study).visible = false;
+  });
+  const applied = await make(client, {
+    ...deleteStudy,
+    room_ref: roomRef(ROOM.bathroom),
+  });
+  hub.refuseNext("room.orders", { code: -32000, message: "busy" });
+  const partly = await undo(client, applied);
+  assert.equal(partly.status, "uncertain");
+  assert.deepEqual(partly.settings_not_restored, ["order"]);
+  roomNamed(hub, "Кабинет").visible = true;
+  assert.equal((await undo(client, applied)).status, "restored");
+  assert.equal(roomNamed(hub, "Кабинет").visible, true);
+  assert.equal(names(hub).indexOf("Кабинет"), 6);
 });
 
 test("an undo in which the hub refused to hide the room again is finished by the same call", async (t) => {
@@ -545,32 +638,37 @@ test("an undo in which the hub refused to hide the room again is finished by the
   assert.deepEqual(rooms(hub), before);
 });
 
-test("a device the owner moved before the deletion could be read back stays where they put it", async (t) => {
-  // The connection is lost right after the deletion, before anything is read.
-  let isLost = false;
-  const { hub, client } = await setup(t, undefined, {
-    onRequest: ({ method }) => {
-      if (method !== "room.delete" || isLost) return;
-      isLost = true;
-      hub.loseNext("room.get");
+test("a device the owner moved while the server was down stays where they put it", async (t) => {
+  let crash;
+  const { hub, client, connect } = await setup(
+    t,
+    (fixture) => {
+      const [, ...rest] = fixture.accessories.filter(
+        ({ roomId }) => roomId === ROOM.study,
+      );
+      for (const device of rest) device.roomId = ROOM.living;
     },
-  });
-  const [byOwner, ...others] = devicesIn(hub, ROOM.study);
+    { onRequest: ({ method }) => method === "room.delete" && crash?.() },
+  );
+  const [device] = devicesIn(hub, ROOM.study);
   const prepared = await prepare(client, {
     ...deleteStudy,
     room_ref: roomRef(ROOM.bathroom),
   });
-  assert.equal((await apply(client, prepared)).status, "uncertain");
-  assert.equal(roomNamed(hub, "Кабинет"), undefined);
-  byOwner.roomId = ROOM.kitchen;
-  const done = await apply(client, prepared);
+  crash = () => process.kill(client.transport.pid, "SIGKILL");
+  await assert.rejects(apply(client, prepared));
+  crash = undefined;
+  device.roomId = ROOM.kitchen;
+  const again = await connect();
+  const done = await apply(again, prepared);
   assert.equal(done.status, "applied", JSON.stringify(done));
-  assert.equal(byOwner.roomId, ROOM.kitchen);
-  assert.deepEqual(
-    done.devices_left.map(({ reason, room }) => [reason, room.name]),
-    [["changed_since", "Кухня"]],
-  );
-  for (const { roomId } of others) assert.equal(roomId, ROOM.bathroom);
+  assert.equal(roomNamed(hub, "Кабинет"), undefined);
+  assert.equal(device.roomId, ROOM.kitchen);
+  assert.equal(done.devices[0].room.name, "Кухня");
+  const undone = await undo(again, prepared);
+  assert.equal(undone.status, "restored");
+  assert.equal(undone.devices_left[0].reason, "changed_since");
+  assert.equal(device.roomId, ROOM.kitchen);
 });
 
 test("a room that was to take the devices and is gone stops the deletion", async (t) => {
@@ -643,6 +741,51 @@ test("undoing an order leaves no two rooms in one place", async (t) => {
     "Балкон",
     "Холл",
   ]);
+});
+
+test("undoing an order keeps the order of the rooms made since", async (t) => {
+  const { hub, client } = await setup(t);
+  await make(client, { ...deleteStudy, room_ref: roomRef(ROOM.bathroom) });
+  const order = await make(client, {
+    operation: "room_order",
+    target_ref: HOME_REF,
+    room_refs: [roomRef(ROOM.kitchen)],
+  });
+  for (const name of ["Холл", "Лоджия"]) {
+    await make(client, {
+      operation: "room_create",
+      target_ref: HOME_REF,
+      name,
+    });
+  }
+  assert.equal((await undo(client, order)).status, "restored");
+  assert.deepEqual(names(hub).slice(-3), ["Балкон", "Холл", "Лоджия"]);
+  const orders = hub.state.rooms.map((room) => room.order);
+  assert.equal(new Set(orders).size, orders.length, orders.join());
+});
+
+test("two deletions, one into the other, come back whole after the hub refused", async (t) => {
+  const { hub, client } = await setup(t);
+  const before = rooms(hub);
+  const refs = [];
+  for (const [from, to] of [
+    [ROOM.study, ROOM.bathroom],
+    [ROOM.bathroom, ROOM.kitchen],
+  ]) {
+    const { change_ref } = await make(client, {
+      operation: "room_delete",
+      target_ref: roomRef(from),
+      room_ref: roomRef(to),
+    });
+    refs.push(change_ref);
+  }
+  hub.refuseNext("room.create", { code: -32000, message: "busy" });
+  const all = { change_refs: refs };
+  const partly = await call(client, "restore_native_change", all);
+  assert.equal(partly.status, "incomplete");
+  const whole = await call(client, "restore_native_change", all);
+  assert.equal(whole.status, "ok", JSON.stringify(whole));
+  assert.deepEqual(rooms(hub), before);
 });
 
 test("a request that moved the devices, then deleted the room is undone as a whole", async (t) => {
@@ -867,6 +1010,60 @@ test("a saved point takes back a room renamed and hidden before it was deleted",
   }
   assert.deepEqual(rooms(hub), before);
 });
+
+test("a saved point takes back a device moved on after its room was deleted", async (t) => {
+  const { hub, client } = await setup(t);
+  const before = rooms(hub);
+  const [device] = devicesIn(hub, ROOM.study);
+  const point = await savePoint(client);
+  await make(client, { ...deleteStudy, room_ref: roomRef(ROOM.bathroom) });
+  await make(client, {
+    operation: "accessory_placement",
+    target_ref: accessoryRef(device.id),
+    room_ref: roomRef(ROOM.kitchen),
+  });
+  await returnToPoint(client, point);
+  assert.deepEqual(rooms(hub), before);
+});
+
+test("a saved point tells a room from another that got its number", async (t) => {
+  const { hub, client } = await setup(t);
+  const create = { operation: "room_create", target_ref: HOME_REF };
+  await make(client, { ...create, name: "Гардероб" });
+  const before = rooms(hub);
+  const point = await savePoint(client);
+  const { id } = roomNamed(hub, "Гардероб");
+  await make(client, { operation: "room_delete", target_ref: roomRef(id) });
+  await make(client, { ...create, name: "Холл" });
+  assert.equal(roomNamed(hub, "Холл").id, id);
+  await returnToPoint(client, point);
+  assert.deepEqual(rooms(hub), before);
+});
+
+async function savePoint(client) {
+  const point = await call(client, "configuration_point", {
+    scope: "home",
+    note: "До комнат",
+  });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  return point;
+}
+
+// Follows the plan of return, which must hold all there is to do.
+async function returnToPoint(client, { point_ref }) {
+  const { restore_plan: plan } = await call(client, "configuration_point", {
+    point_ref,
+    compare: true,
+    plan_restore: true,
+    max_bytes: 32_768,
+  });
+  assert.deepEqual(plan.not_restorable, []);
+  assert.deepEqual(plan.reapply_from_point, []);
+  for (const { tool, arguments: args } of plan.undo_agent_changes) {
+    const undone = await call(client, tool, args);
+    assert.equal(undone.status, "ok", JSON.stringify(undone));
+  }
+}
 
 test("history names what was done to which room", async (t) => {
   const { client } = await setup(t);
