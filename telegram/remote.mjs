@@ -117,11 +117,14 @@ function controlsOf(
   const { write, min, max, step, unit, valid_values: options } = capabilities;
   if (!write || available === false) return [];
   if (presets.length > 0) {
+    const off = (preset) => Math.abs(value - preset.value);
+    const closest = Math.min(...presets.map(off));
     return presets.map((preset) => [
       preset.label,
       `=${preset.value}`,
       preset.value,
-      isNear({ type, capabilities }, value, preset.value),
+      off(preset) === closest &&
+        isNear({ type, capabilities }, value, preset.value),
     ]);
   }
   // Active is a switch in numbers: purifiers, valves, fans.
@@ -626,13 +629,30 @@ function unfitFor(ref, entity) {
 
 // Why the device cannot take one of the ready values, for the model.
 function unfitPreset(entity, presets) {
-  const { write, min, max } = entity.capabilities ?? {};
+  const {
+    write,
+    min,
+    max,
+    step,
+    valid_values: options,
+  } = entity.capabilities ?? {};
+  const known = options?.map(({ value }) => value) ?? [];
+  const isOnStep = (value) => {
+    const steps = (value - min) / step;
+    return !(step > 0) || Math.abs(steps - Math.round(steps)) < 1e-6;
+  };
   for (const { label, value } of presets) {
-    if (!write || min == null || max == null) {
+    if (!write || (known.length === 0 && (min == null || max == null))) {
       return `«${label}»: готовое значение можно дать только числу, которое меняется`;
     }
-    if (value < min || value > max) {
+    if (known.length > 0 && !known.includes(value)) {
+      return `«${label}»: ${value} не подходит, прибор знает ${known.join(", ")}`;
+    }
+    if (known.length === 0 && (value < min || value > max)) {
       return `«${label}»: ${value} не подходит, нужно от ${min} до ${max}`;
+    }
+    if (known.length === 0 && !isOnStep(value)) {
+      return `«${label}»: ${value} не подходит, шаг прибора ${step}, считая от ${min}`;
     }
   }
   return undefined;
