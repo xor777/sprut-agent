@@ -40,6 +40,7 @@ import {
   publicRoom,
   tilesAfterRename,
 } from "./placement-rooms.mjs";
+import { isRoomChangeKind, publicRoomChange } from "./room-changes.mjs";
 import {
   isRoomServiceOrderKind,
   publicRoomServiceOrderChange,
@@ -294,6 +295,9 @@ function describedChange(
   }
   if (isRoomServiceOrderKind(change.kind)) {
     return publicRoomServiceOrderChange(change, { verification });
+  }
+  if (isRoomChangeKind(change.kind)) {
+    return publicRoomChange(change, { verification });
   }
   if (isCatalogChangeKind(change.kind)) {
     return publicCatalogChange(change, { verification });

@@ -109,7 +109,11 @@ import {
   restoreItem,
   undoOrder,
 } from "./change-restore.mjs";
-import { compareApplication, isPendingApplyIntent } from "./change-write.mjs";
+import {
+  compareApplication,
+  isPendingApplyIntent,
+  isPendingRestoreIntent,
+} from "./change-write.mjs";
 import {
   applyDashboardChange,
   dashboardContract,
@@ -260,6 +264,16 @@ import {
   roomCreationOutcomeUnknown,
   roomSnapshot,
 } from "./placement-rooms.mjs";
+import {
+  applyRoomChange,
+  followRecreatedRooms,
+  getRoomChange,
+  isRoomChangeKind,
+  laterRoomDeletion,
+  prepareRoomChange,
+  restoreRoomChange,
+  roomChangeContract,
+} from "./room-changes.mjs";
 import {
   applyRoomServiceOrder,
   getRoomServiceOrder,
@@ -524,6 +538,13 @@ export class AutomationService {
         contract: dashboardContract(input.operation),
       };
     }
+    if (isRoomChangeKind(input.operation)) {
+      return {
+        status: "ok",
+        operation: input.operation,
+        contract: roomChangeContract(input.operation),
+      };
+    }
     if (isRoomServiceOrderKind(input.operation)) {
       if (input.target_ref === undefined) {
         return {
@@ -722,6 +743,9 @@ export class AutomationService {
     }
     if (isRoomServiceOrderKind(input.operation)) {
       return prepareRoomServiceOrder(this.#dashboardContext(), input);
+    }
+    if (isRoomChangeKind(input.operation)) {
+      return prepareRoomChange(this.#dashboardContext(), input);
     }
     if (isCatalogChangeKind(input.operation)) {
       return prepareCatalogChange(this.#dashboardContext(), input);
@@ -2919,6 +2943,9 @@ export class AutomationService {
     if (isRoomServiceOrderKind(change.kind)) {
       return applyRoomServiceOrder(this.#dashboardContext(), change);
     }
+    if (isRoomChangeKind(change.kind)) {
+      return applyRoomChange(this.#dashboardContext(), change);
+    }
     if (isCatalogChangeKind(change.kind)) {
       return applyCatalogChange(this.#dashboardContext(), change);
     }
@@ -4073,6 +4100,7 @@ export class AutomationService {
   }
 
   async #getNative(change) {
+    followRecreatedRooms(change, await this.store.list());
     if (change.kind === "accessory_placement") {
       return this.#getAccessoryPlacement(change);
     }
@@ -4093,6 +4121,9 @@ export class AutomationService {
     }
     if (isRoomServiceOrderKind(change.kind)) {
       return getRoomServiceOrder(this.#dashboardContext(), change);
+    }
+    if (isRoomChangeKind(change.kind)) {
+      return getRoomChange(this.#dashboardContext(), change);
     }
     if (isCatalogChangeKind(change.kind)) {
       return getCatalogChange(this.#dashboardContext(), change);
@@ -4265,6 +4296,7 @@ export class AutomationService {
   }
 
   async #restoreByKind(change, options) {
+    followRecreatedRooms(change, await this.store.list());
     if (change.kind === "accessory_placement") {
       return this.#restoreAccessoryPlacement(change);
     }
@@ -4295,6 +4327,11 @@ export class AutomationService {
     if (isRoomServiceOrderKind(change.kind)) {
       return this.#undoOrUnknown(change, () =>
         restoreRoomServiceOrder(this.#dashboardContext(), change),
+      );
+    }
+    if (isRoomChangeKind(change.kind)) {
+      return this.#undoOrUnknown(change, () =>
+        restoreRoomChange(this.#dashboardContext(options), change),
       );
     }
     if (isCatalogChangeKind(change.kind)) {
@@ -4615,11 +4652,12 @@ export class AutomationService {
     });
   }
 
-  // The agent's own later move or rename of the same accessory that left
-  // it as it is now.
+  // The agent's own later move or rename of the same accessory, or deletion
+  // of a room, that left it as it is now.
   async #laterOwnedPlacement(change, current) {
     let latest;
-    for (const candidate of await this.store.list()) {
+    const stored = await this.store.list();
+    for (const candidate of stored) {
       if (
         candidate.id === change.id ||
         candidate.kind !== "accessory_placement" ||
@@ -4636,7 +4674,12 @@ export class AutomationService {
         latest = candidate;
       }
     }
-    return latest;
+    return (
+      latest ??
+      laterRoomDeletion(change, stored, {
+        device: { id: change.target.id, room_id: current.room_id },
+      })
+    );
   }
 
   async #finishLaterOwnedPlacement(change, later, current) {
@@ -4688,6 +4731,12 @@ export class AutomationService {
       change.baseline_snapshot.room_id,
     );
     if (!baselineRoom) {
+      const deletion = laterRoomDeletion(change, await this.store.list(), {
+        roomId: change.baseline_snapshot.room_id,
+      });
+      if (deletion) {
+        return this.#finishLaterOwnedPlacement(change, deletion, current);
+      }
       return this.#finishNative(change, "conflict", undefined, {
         observed_snapshot: current,
         conflict_reason: "baseline_room_missing",
@@ -4897,7 +4946,8 @@ export class AutomationService {
       });
     }
     const snapshot = roomSnapshot(room);
-    if (!isDeepStrictEqual(snapshot, change.applied_snapshot)) {
+    // Its place in the order and its visibility are no part of the creation.
+    if (snapshot.name !== change.applied_snapshot.name) {
       return this.#finishChangedRoom(change, snapshot);
     }
     return this.#finishNative(change, "applied", undefined, {
@@ -4919,16 +4969,13 @@ export class AutomationService {
   // The agent's own later room_name change explains a new name of the
   // created room; restoring it first lets this change delete the room.
   async #appliedRoomRename(change, snapshot) {
-    const { name, ...rest } = snapshot;
-    const { name: _createdName, ...created } = change.applied_snapshot;
-    if (!isDeepStrictEqual(rest, created)) return undefined;
     return (await this.store.list()).find(
       (candidate) =>
         candidate.kind === "room_name" &&
         candidate.home_ref === change.home_ref &&
         candidate.target?.id === change.created_room_id &&
         candidate.status === "applied" &&
-        candidate.requested_value?.value === name,
+        candidate.requested_value?.value === snapshot.name,
     );
   }
 
@@ -4975,7 +5022,8 @@ export class AutomationService {
       });
     }
     const snapshot = roomSnapshot(room);
-    if (!isDeepStrictEqual(snapshot, change.applied_snapshot)) {
+    // Its place in the order and its visibility are no part of the creation.
+    if (snapshot.name !== change.applied_snapshot.name) {
       return this.#finishChangedRoom(change, snapshot);
     }
     const contents = await this.client.listAccessoriesInRoom(
@@ -9070,6 +9118,11 @@ function hubStepsSent(change, direction) {
   }
   if (isRoomServiceOrderKind(change.kind)) {
     return roomServiceOrderHubStepsSent(change, direction);
+  }
+  if (isRoomChangeKind(change.kind)) {
+    return direction === "apply"
+      ? isPendingApplyIntent(change)
+      : isPendingRestoreIntent(change);
   }
   if (isCatalogChangeKind(change.kind)) {
     return catalogHubStepsSent(change, direction);

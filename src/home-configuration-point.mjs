@@ -12,6 +12,7 @@ import {
   changeOperation,
   LIGHT_GROUP_MEMBERS,
 } from "./light-group-members.mjs";
+import { ROOM_DELETE } from "./room-changes.mjs";
 import {
   accessoryRef,
   characteristicRef,
@@ -1530,22 +1531,26 @@ function attributeRoomItem(context, action, item) {
     return buildVerdict(context, matched, matched.length > 0);
   }
   if (action === "removed") {
-    const matched = context.entries.filter(
-      ({ change, refs, eventKind }) =>
-        eventKind === "restore" &&
-        change.kind === "room_create" &&
-        refs.has(item.ref),
+    const matched = context.entries.filter(({ change, refs, eventKind }) =>
+      eventKind === "restore"
+        ? change.kind === "room_create" && refs.has(item.ref)
+        : change.kind === ROOM_DELETE && change.target_ref === item.ref,
     );
     return buildVerdict(context, matched, matched.length > 0);
   }
   const matched = context.entries.filter(
     ({ change }) =>
-      change.kind === "room_name" && change.target_ref === item.ref,
+      ["room_name", "room_visible"].includes(change.kind) &&
+      change.target_ref === item.ref,
   );
-  const allCovered = (item.changes ?? []).every((changeDiff) => {
-    if (changeDiff.path[0] !== "name") return false;
-    return scalarMatchesLatest(matched, changeDiff.to);
-  });
+  const allCovered = (item.changes ?? []).every((changeDiff) =>
+    scalarMatchesLatest(
+      matched.filter(
+        ({ change }) => change.kind === `room_${changeDiff.path[0]}`,
+      ),
+      changeDiff.to,
+    ),
+  );
   return buildVerdict(context, matched, allCovered);
 }
 
@@ -1589,7 +1594,15 @@ function attributeAccessoryItem(context, action, item) {
       (change.kind === "service_name" || change.kind === "service_visible") &&
       changedServiceRefs.has(change.target_ref),
   );
-  const matched = [...placementMatches, ...serviceMatches];
+  // A deletion of a room moved its devices.
+  const deletionMatches = (item.changes ?? []).some(
+    ({ path: [field] }) => field === "room_ref",
+  )
+    ? context.entries.filter(
+        ({ change, refs }) => change.kind === ROOM_DELETE && refs.has(ref),
+      )
+    : [];
+  const matched = [...placementMatches, ...deletionMatches, ...serviceMatches];
 
   let allCovered =
     (item.added_services?.length ?? 0) === 0 &&
@@ -1608,6 +1621,12 @@ function attributeAccessoryItem(context, action, item) {
         const roomEdits = placementMatches.filter(({ change }) =>
           placementChangedField(change, "room_id"),
         );
+        const [latest] = [...roomEdits, ...deletionMatches].sort(
+          compareEntriesNewestFirst,
+        );
+        if (latest?.change.kind === ROOM_DELETE) {
+          return movedByRoomDeletion(latest.change, ref, changeDiff.to);
+        }
         return placementRoomMatchesLatest(
           roomEdits,
           context.serial,
@@ -1643,6 +1662,14 @@ function attributeAccessoryItem(context, action, item) {
   }
 
   return buildVerdict(context, matched, allCovered);
+}
+
+function movedByRoomDeletion(change, accessoryRef, room) {
+  return change.devices.some(
+    ({ id, place }) =>
+      accessoryRef === `${change.home_ref}/accessory/${id}` &&
+      room === `${change.home_ref}/room/${place?.room_id}`,
+  );
 }
 
 function attributeScenarioItem(context, action, item, currentConfig = null) {

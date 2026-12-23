@@ -476,8 +476,16 @@ export const NATIVE_VALUE_KINDS = {
       roomNameWithinLimit(change.requested_value.value),
     read: (service, change) => readRoomName(service.client, change.target),
     write: (service, change, value) =>
-      service.client.renameRoom(change.target.id, value.value),
+      service.client.updateRoom(change.target.id, { name: value.value }),
     limitations: nativeNameLimitations,
+  },
+  room_visible: {
+    restoration: scalarValueRestoration,
+    knownSetting: () => false,
+    inspect: inspectRoomVisible,
+    read: (service, change) => readRoomVisible(service.client, change.target),
+    write: (service, change, value) =>
+      service.client.updateRoom(change.target.id, { visible: value.value }),
   },
   service_name: {
     hubName: true,
@@ -620,6 +628,8 @@ export const OTHER_NATIVE_CHANGE_KINDS = new Set([
   "logic_assignment",
   "accessory_placement",
   "room_create",
+  "room_delete",
+  "room_order",
   "virtual_light_group",
   "virtual_device",
   "virtual_device_delete",
@@ -788,6 +798,23 @@ export function generalNativeValueContractFields(operation) {
           },
           scope: "one_room",
           restore: "writes back the saved baseline room name while unchanged",
+        },
+        restore_supported: true,
+      };
+    case "room_visible":
+      return {
+        contract: {
+          type: "RoomVisible",
+          kind: "boolValue",
+          write: "room.update({id,visible})",
+          fields: {
+            target_ref: "room ref from home_overview",
+            value: "boolean (true to show, false to hide)",
+            reason: "why the owner asked",
+          },
+          scope: "one_room; its devices keep working and keep their own tiles",
+          confirmation: "separate_room_get_readback",
+          restore: "writes back the saved baseline visibility while unchanged",
         },
         restore_supported: true,
       };
@@ -1681,15 +1708,46 @@ export async function prepareRoomName(service, input) {
   };
 }
 
-export async function readRoomName(client, target) {
-  const room = await client.getRoom(target.id);
-  if (!room) {
+async function inspectRoomVisible(service, input) {
+  const target = { id: parseRoomRef(input.target_ref, service.hubSerial) };
+  const { name } = await requireRoom(service.client, target);
+  return {
+    fields: { target, target_name: name },
+    ...(await readRoomVisible(service.client, target)),
+  };
+}
+
+async function readRoomVisible(client, target) {
+  const { visible } = await requireRoom(client, target);
+  // As for a service: an omitted flag is unknown, not shown.
+  if (typeof visible !== "boolean") {
     throw new SprutHubError(
-      "room_not_found",
-      "The selected room was not found.",
-      "home_overview",
+      "room_visibility_unknown",
+      "SprutHub did not report whether this room is visible, so it cannot be hidden, shown or restored safely.",
     );
   }
+  return {
+    value: { value: visible, kind: "boolValue" },
+    contract: {
+      type: "RoomVisible",
+      kind: "boolValue",
+      confirmation: "separate_room_get_readback",
+    },
+  };
+}
+
+async function requireRoom(client, target) {
+  const room = await client.getRoom(target.id);
+  if (room) return room;
+  throw new SprutHubError(
+    "room_not_found",
+    "The selected room was not found.",
+    "home_overview",
+  );
+}
+
+export async function readRoomName(client, target) {
+  const room = await requireRoom(client, target);
   return {
     value: { value: room.name, kind: "stringValue" },
     contract: {

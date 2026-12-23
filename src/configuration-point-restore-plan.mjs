@@ -32,8 +32,10 @@ import {
   isTelegramWindowKey,
 } from "./native-option-contract.mjs";
 import { roomNameWithinLimit } from "./native-values.mjs";
+import { ROOM_DELETE } from "./room-changes.mjs";
 import {
   accessoryMentions,
+  accessoryRef,
   homeRef as homeRefOf,
   isSensitiveNativeNode,
   parseEntityRef,
@@ -138,6 +140,7 @@ export function buildRestorePlan({
     notRestorableKeys: new Set(),
     removedByUndoAccessories: new Set(),
     movedOutByUndoAccessories: new Set(),
+    returnedToRoomByUndo: new Set(),
     undoneRemovedScenarios: new Map(),
     undoneConfigScenarios: new Map(),
     undoneAddedBridgeExports: new Map(),
@@ -375,7 +378,12 @@ function planHomeRestore(ctx, savedSnapshot, currentSnapshot, comparison) {
     planHomeChangedBridge(ctx, item);
   }
 
-  // 3. Accessories (after scenarios/bridges, before rooms.added).
+  // 3. Deleted rooms (before accessories: bringing one back returns those the
+  // deletion moved), then accessories (after scenarios/bridges, before
+  // rooms.added).
+  for (const item of comparison.rooms.removed) {
+    planHomeRemovedRoom(ctx, item);
+  }
   for (const item of comparison.accessories.added) {
     planHomeAddedAccessory(ctx, item, currentSnapshot);
   }
@@ -393,15 +401,6 @@ function planHomeRestore(ctx, savedSnapshot, currentSnapshot, comparison) {
     const saved = savedRooms.get(item.ref);
     const current = currentRooms.get(item.ref);
     planHomeChangedRoom(ctx, item, saved, current);
-  }
-  for (const item of comparison.rooms.removed) {
-    addNotRestorable(ctx, {
-      entity_ref: item.ref,
-      kind: "room",
-      reason: "room_removed",
-      message:
-        "This room was deleted after the configuration point was saved and cannot be restored with its original room ID automatically.",
-    });
   }
   for (const item of comparison.rooms.added) {
     planHomeAddedRoom(ctx, item, currentSnapshot.accessories);
@@ -432,6 +431,28 @@ function planHomeRestore(ctx, savedSnapshot, currentSnapshot, comparison) {
   for (const entry of comparison.not_compared ?? []) {
     accountNotComparedEntry(ctx, entry);
   }
+}
+
+function planHomeRemovedRoom(ctx, item) {
+  const { attribution, entries } = itemDetail(ctx, item);
+  const active =
+    attribution === "agent" ? extractEligibleApplyEntries(ctx, entries) : null;
+  if (active?.length === 1 && active[0].change.kind === ROOM_DELETE) {
+    registerUndoEntries(ctx, active);
+    for (const { id } of active[0].change.devices) {
+      ctx.returnedToRoomByUndo.add(
+        `${accessoryRef(ctx.serial, id)} ${item.ref}`,
+      );
+    }
+    return;
+  }
+  addNotRestorable(ctx, {
+    entity_ref: item.ref,
+    kind: "room",
+    reason: "room_removed",
+    message:
+      "This room was deleted after the configuration point was saved, not by an undoable room_delete of the agent. room_create makes a room of that name, under a new ref; its devices are then moved with accessory_placement.",
+  });
 }
 
 function planHomeAddedRoom(ctx, item, currentAccessories) {
@@ -538,6 +559,47 @@ function planHomeChangedRoom(ctx, item, saved, current) {
           "The saved room name is missing or redacted and cannot be reapplied automatically.",
       });
     }
+  }
+
+  if (changedFields.has("visible") && typeof saved?.visible === "boolean") {
+    const visibleEntries = entries.filter(
+      ({ change }) => change.kind === "room_visible",
+    );
+    const undoChain =
+      attribution === "agent"
+        ? verifyScalarChain(
+            ctx,
+            visibleEntries,
+            saved.visible,
+            current?.visible,
+          )
+        : null;
+    if (undoChain) {
+      registerUndoEntries(ctx, undoChain);
+    } else {
+      addReapply(ctx, {
+        entity_ref: item.ref,
+        kind: "room",
+        field: "visible",
+        attribution,
+        manual_override_warning: !isPureAgentRestoreTransitionScalar(
+          ctx,
+          attribution,
+          visibleEntries,
+          saved.visible,
+          current?.visible,
+        ),
+        from_current: current?.visible ?? null,
+        to_point: saved.visible,
+        arguments: {
+          operation: "room_visible",
+          target_ref: item.ref,
+          value: saved.visible,
+          reason: rollbackReason(ctx, "room visibility"),
+        },
+      });
+    }
+    changedFields.delete("visible");
   }
 
   for (const field of changedFields) {
@@ -686,6 +748,10 @@ function planHomeChangedAccessory(ctx, item, saved, current, currentRooms) {
     (item.changes ?? []).map((diff) => diff.path[0]),
   );
 
+  // The undo of the deletion of its room brings it back there.
+  if (ctx.returnedToRoomByUndo.has(`${item.ref} ${saved?.room_ref}`)) {
+    changedFields.delete("room_ref");
+  }
   const placementChanged =
     changedFields.has("name") || changedFields.has("room_ref");
   if (placementChanged) {

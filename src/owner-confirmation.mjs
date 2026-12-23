@@ -1,4 +1,5 @@
 import { CATALOG_TEMPLATE_DELETE } from "./catalog-changes.mjs";
+import { ROOM_DELETE } from "./room-changes.mjs";
 import { SCENARIO_DELETE } from "./scenario-delete.mjs";
 import { sanitizeAgentOutput } from "./spruthub-client.mjs";
 import {
@@ -17,8 +18,9 @@ const MAX_NAME_LENGTH = 60;
 const PAIR_AGAIN = "Вернуть можно, только подключив устройство заново.";
 
 // The one rule of which changes wait for the owner's yes: a deletion that
-// breaks something else, or may (what could not be read), and the other
-// changes marked requires_confirmation. That a deletion does not come back is
+// breaks something else, or may (what could not be read), or leaves it to the
+// hub where the devices of a room go, and the other changes marked
+// requires_confirmation. That a deletion does not come back is
 // no reason to ask: the owner named what to delete.
 function needsOwner(change) {
   const device = change.device_remove;
@@ -27,6 +29,8 @@ function needsOwner(change) {
       return Object.keys(change.dependencies ?? {}).length > 0;
     case VIRTUAL_DEVICE_DELETE:
       return hasDependencies(change.dependencies);
+    case ROOM_DELETE:
+      return change.devices.length > 0 && change.destination === undefined;
     case CATALOG_TEMPLATE_DELETE:
       return change.requires_confirmation === true;
     case WINDOW_BUTTON:
@@ -76,6 +80,15 @@ function questionLines(change) {
         change.physical
           ? PAIR_AGAIN
           : "Само устройство потом можно вернуть, эти связи нет.",
+      ];
+    case ROOM_DELETE:
+      return [
+        `Удалить комнату ${quoted(change.room_name)}?`,
+        say(
+          change.devices.map(({ id, name }) => ({ ref: `${id}`, name })),
+          "В ней устройств{о|а:} %. Хаб сам перенесёт {его|их} в другую комнату.",
+        ),
+        "Потом можно вернуть.",
       ];
     case CATALOG_TEMPLATE_DELETE:
       return [

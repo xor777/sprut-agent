@@ -1725,10 +1725,10 @@ export class SprutHubClient {
     return room;
   }
 
-  // RoomUpdateRequest also carries visible; only the name is sent here.
-  async renameRoom(id, name) {
+  // Sends only the named fields: name, visible.
+  async updateRoom(id, fields) {
     const response = await this.#request(
-      { room: { update: { id, name } } },
+      { room: { update: { id, ...fields } } },
       Date.now() + this.timeoutMs,
     );
     const container = response.result?.room;
@@ -1736,6 +1736,24 @@ export class SprutHubClient {
       throw new SprutHubError(
         "incompatible_response",
         "SprutHub did not acknowledge the room update.",
+        "get_native_change",
+        { requestSent: true },
+      );
+    }
+  }
+
+  // [{id, order}]: only these rooms change; one the hub lacks is passed over
+  // (2026-12-23-rooms), so the caller reads the order back.
+  async orderRooms(orders) {
+    const response = await this.#request(
+      { room: { orders: { orders } } },
+      Date.now() + this.timeoutMs,
+    );
+    const container = response.result?.room;
+    if (!container || !Object.hasOwn(container, "orders")) {
+      throw new SprutHubError(
+        "incompatible_response",
+        "SprutHub did not acknowledge the order of the rooms.",
         "get_native_change",
         { requestSent: true },
       );
@@ -3209,6 +3227,7 @@ export class SprutHubClient {
       kind: "room",
       ref: roomRef(parsed.serial, room.id),
       name: room.name,
+      ...(room.visible === false ? { hidden: true } : {}),
     };
     if (serviceCount > ROOM_LISTING_SERVICE_LIMIT) {
       return {
@@ -6365,6 +6384,12 @@ function validateServiceOrder(entry) {
       "SprutHub returned an incompatible service order message.",
     );
   }
+}
+
+// Rooms in the order the owner sees them; the hub lists them by id.
+export function compareRooms(left, right) {
+  const last = Number.MAX_SAFE_INTEGER;
+  return (left.order ?? last) - (right.order ?? last) || left.id - right.id;
 }
 
 export function roomVisibleTiles(accessories, serial) {

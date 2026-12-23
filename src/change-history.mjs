@@ -29,6 +29,11 @@ import {
   nativeValueRestoration,
 } from "./native-values.mjs";
 import {
+  isRoomChangeKind,
+  roomChangeAffectedRefs,
+  roomChangeRestoreSupported,
+} from "./room-changes.mjs";
+import {
   isRoomServiceOrderKind,
   roomServiceOrderAffectedRefs,
   roomServiceOrderRestoreSupported,
@@ -133,6 +138,7 @@ export function summaryRestoreSupported(change) {
       isConflict,
     });
   }
+  if (isRoomChangeKind(change.kind)) return roomChangeRestoreSupported(change);
   if (isCatalogChangeKind(change.kind)) {
     return catalogRestoreSupported(change, { activeStatus, isConflict });
   }
@@ -775,6 +781,8 @@ export function nativeAffectedRefs(change, homeRef) {
     refs.push(
       ...roomServiceOrderAffectedRefs(change, homeRef, canonicalAncestors),
     );
+  } else if (isRoomChangeKind(change.kind)) {
+    refs.push(...roomChangeAffectedRefs(change, homeRef));
   } else if (isCatalogChangeKind(change.kind)) {
     refs.push(...catalogAffectedRefs(change));
   }

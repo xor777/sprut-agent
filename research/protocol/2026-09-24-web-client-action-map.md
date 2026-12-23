@@ -125,9 +125,9 @@ B22, C6, E8, G5, G13, H1, H2. Частота не менялась. «Итог»
 | --- | --- | --- | --- | --- | --- |
 | C1 | Создать комнату; `CreateRoomModal` | `room.create {name}` | W | настройка | есть: `room_create`; проверено на хабе |
 | C2 | Переименовать комнату; `UpdateRoomModal` | `room.update {id, name}` | W | настройка | есть: `room_name`; проверено на хабе |
-| C3 | Удалить комнату; `UpdateRoomModal` | `room.delete {id}` | W | редко | частично: только restore комнаты, созданной агентом |
-| C4 | Показывать комнату; `UpdateRoomModal` | `room.update {id, visible}` | W | редко | вне цели (вид UI) |
-| C5 | Порядок комнат; `Rooms` | `room.orders {orders:[{id,order}]}`, order с 1 | W | редко | вне цели (вид UI) |
+| C3 | Удалить комнату; `UpdateRoomModal` | `room.delete {id}` | W | редко | есть: `room_delete` с выбором комнаты для устройств и отменой (`2026-12-23-rooms.md`) |
+| C4 | Показывать комнату; `UpdateRoomModal` | `room.update {id, visible}` | W | редко | есть: `room_visible` (`2026-12-23-rooms.md`) |
+| C5 | Порядок комнат; `Rooms` | `room.orders {orders:[{id,order}]}`, order с 1 | W | редко | есть: `room_order` (`2026-12-23-rooms.md`) |
 | C6 | Порядок карточек в комнате; `ServiceGrid` | `service.orders {orders:[{aId,sId,grid:{order}}]}`, order с 1 | W | редко | есть: `room_service_order`, проверено на хабе |
 | C7 | Группировка и скрытые устройства; `RoomViewConfigModal` | локальные настройки клиента | — | редко | вне цели (вид UI) |
 

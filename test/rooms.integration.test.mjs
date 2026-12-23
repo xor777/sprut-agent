@@ -432,7 +432,7 @@ test("a deletion whose answer or whose moves are lost is finished by the same ca
   assert.equal(lost.next.tool, "apply_native_change");
 
   // Done with the answer lost, then a move lost.
-  hub.state.faults.droppedReply.push({ method: "room.delete" });
+  hub.state.faults.droppedReply.push({ method: "room.delete", remaining: 1 });
   hub.loseNext("accessory.update");
   const partly = await apply(client, prepared);
   assert.equal(partly.status, "uncertain", JSON.stringify(partly));
@@ -465,7 +465,7 @@ test("an undo stopped half way is finished by the same call, and never makes two
     room_ref: roomRef(ROOM.bathroom),
   });
   // The hub made the room, its answer was lost: it may be the owner's own.
-  hub.state.faults.droppedReply.push({ method: "room.create" });
+  hub.state.faults.droppedReply.push({ method: "room.create", remaining: 1 });
   const unknown = await undo(client, applied);
   assert.equal(unknown.status, "uncertain");
   assert.equal(unknown.candidate_rooms.length, 1);

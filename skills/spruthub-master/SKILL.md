@@ -87,6 +87,8 @@ description: Инженерное руководство к MCP-серверу s
   - `room_service_order` — меняет порядок видимых плиток в комнате (`get_entity`
     комнаты показывает `tile_order`), сохраняя размеры `service_grid` и откатывая
     точный исходный порядок через `restore_native_change`.
+  - `room_delete`, `room_order`, `room_visible` — удалить комнату, расставить
+    комнаты, скрыть или показать (подробно в `references/changes.md`).
 - **Окна (`window_option`, `window_button`):**
   - `window_option` — видимые типовые опции, `TEXT` с `validValues`
     (`joinRoom`), несекретные настройки Telegram (`BotApiUrl`, `ProxyHost`,

@@ -13,6 +13,7 @@ import {
   LIGHT_GROUP_MEMBERS,
 } from "./light-group-members.mjs";
 import { isNativeValueChange } from "./native-values.mjs";
+import { isRoomChangeKind, roomChangeName } from "./room-changes.mjs";
 import {
   isRoomServiceOrderKind,
   roomServiceOrderChangeName,
@@ -362,7 +363,9 @@ export function changeName(change) {
           ? roomServiceOrderChangeName(change)
           : isCatalogChangeKind(change.kind)
             ? catalogChangeName(change)
-            : undefined;
+            : isRoomChangeKind(change.kind)
+              ? roomChangeName(change)
+              : undefined;
   }
 }
 
@@ -375,6 +378,7 @@ export const SUMMARY_VALUE_KINDS = new Set([
   "logic_active",
   "scenario_active",
   "service_visible",
+  "room_visible",
   "service_grid",
   "room_name",
   "service_name",
@@ -409,6 +413,8 @@ const TOLD_FIELDS = new Set([
   "recreated_column_ref",
   "recreated_widget_ref",
   "restored_catalog_ref",
+  "recreated_room",
+  "devices_left",
   "not_restored",
   "settings_not_restored",
   "levels_left",

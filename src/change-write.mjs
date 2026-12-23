@@ -173,6 +173,7 @@ const CANDIDATE_FIELDS = [
   "candidate_columns",
   "candidate_widgets",
   "candidate_templates",
+  "candidate_rooms",
 ];
 
 export function candidatesOf(change) {

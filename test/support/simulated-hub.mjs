@@ -3664,8 +3664,8 @@ function buildState(fixture, hubTime) {
     rooms: fixture.rooms.map((room, index) => ({
       id: room.id,
       name: room.name,
-      order: index + 1,
-      visible: true,
+      order: room.order ?? index + 1,
+      visible: room.visible ?? true,
     })),
     accessories: [],
     characteristicOptions: {},

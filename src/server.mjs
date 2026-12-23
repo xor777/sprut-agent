@@ -395,19 +395,19 @@ registerTool(
       operation: z
         .enum(NATIVE_CHANGE_OPERATIONS)
         .describe(
-          "Device: characteristic_value (a value or setpoint), characteristic_option, window_option (a typed setting by option_key; a scenario's Name, Desc, OnStart, Sync; a service's export to a bridge; safe Telegram/listed TEXT), window_button (allowlisted BUTTON/BUTTON_DANGER by option_key: Telegram Login/Logout, thermostat valve calibration, ZigBee child Repair, Xiaomi child joinButton, ZigBee/Xiaomi child Remove), characteristic_notify (SprutHub's notification on any change; C_Online: offline). Logic: logic_assignment, logic_active, logic_option, logic_source_create, logic_source_update (code of a LOGIC, whose info sets name, description and start, or of a GLOBAL). Scenarios: block_create, block_data_update, block_action_pause, scenario_active, scenario_run (once), scenario_delete. Home: accessory_placement (rename or move a device; its tile shows the service's name: service_name), room_create, room_name, service_name, service_visible, service_grid (tile size 1x1..3x3), room_service_order (tile order in a room), virtual_light_group (a lamp group: create, or set its lamps), virtual_device (a virtual switch, button or sensor: create), virtual_device_delete. Dashboards: dashboard_create, dashboard_update, dashboard_delete, dashboard_column_create, dashboard_column_update, dashboard_column_delete, dashboard_widget_create, dashboard_widget_update, dashboard_widget_delete, dashboard_widget_move. Catalog: catalog_template_create, catalog_template_update, catalog_template_delete.",
+          "Device: characteristic_value (a value or setpoint), characteristic_option, window_option (a typed setting by option_key; a scenario's Name, Desc, OnStart, Sync; a service's export to a bridge; safe Telegram/listed TEXT), window_button (allowlisted BUTTON/BUTTON_DANGER by option_key: Telegram Login/Logout, thermostat valve calibration, ZigBee child Repair, Xiaomi child joinButton, ZigBee/Xiaomi child Remove), characteristic_notify (SprutHub's notification on any change; C_Online: offline). Logic: logic_assignment, logic_active, logic_option, logic_source_create, logic_source_update (code of a LOGIC, whose info sets name, description and start, or of a GLOBAL). Scenarios: block_create, block_data_update, block_action_pause, scenario_active, scenario_run (once), scenario_delete. Home: accessory_placement (rename or move a device; its tile shows the service's name: service_name), room_create, room_name, room_visible (show or hide), room_order (of the rooms), room_delete (its devices go to room_ref), service_name, service_visible, service_grid (tile size 1x1..3x3), room_service_order (tile order in a room), virtual_light_group (a lamp group: create, or set its lamps), virtual_device (a virtual switch, button or sensor: create), virtual_device_delete. Dashboards: dashboard_create, dashboard_update, dashboard_delete, dashboard_column_create, dashboard_column_update, dashboard_column_delete, dashboard_widget_create, dashboard_widget_update, dashboard_widget_delete, dashboard_widget_move. Catalog: catalog_template_create, catalog_template_update, catalog_template_delete.",
         ),
       target_ref: z
         .string()
         .min(1)
         .describe(
-          "The entity to change; a lamp group's service to set its lamps; the home ref to create a room, BLOCK, virtual light, device, dashboard or catalog template; a dashboard/column ref to add columns/widgets.",
+          "The entity to change; a lamp group's service to set its lamps; the home ref to create or order rooms, to create a BLOCK, virtual light, device, dashboard or catalog template; a dashboard/column ref to add columns/widgets.",
         ),
       value: z
         .union([z.boolean(), z.number(), z.string()])
         .optional()
         .describe(
-          'The new value; true or false for *_active, service_visible and characteristic_notify; "1x1".."3x3" for service_grid; a virtual_device\'s service type; controller name for catalog_template_create.',
+          'The new value; true or false for *_active, room_visible, service_visible and characteristic_notify; "1x1".."3x3" for service_grid; a virtual_device\'s service type; controller name for catalog_template_create.',
         ),
       option_key: z
         .string()
@@ -416,6 +416,11 @@ registerTool(
         .describe("For *_option and window_button."),
       name: z.string().min(1).optional(),
       room_ref: z.string().min(1).optional(),
+      room_refs: z
+        .array(z.string().min(1))
+        .min(1)
+        .optional()
+        .describe("For room_order: rooms to place in this order."),
       member_service_refs: z
         .array(z.string().min(1))
         .min(1)
@@ -488,7 +493,7 @@ registerTool(
         .min(0)
         .optional()
         .describe(
-          "0-based index: destination column for dashboard_widget_move, or remaining room tiles for room_service_order (default 0).",
+          "0-based index: destination column for dashboard_widget_move, remaining room tiles for room_service_order or remaining rooms for room_order (default 0).",
         ),
       reason: z.string().min(1).describe("Why the owner asked; saved."),
     },

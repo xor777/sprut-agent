@@ -15,6 +15,7 @@ import {
   characteristicNotifyOffered,
   characteristicNotifyOn,
   characteristicRef,
+  compareRooms,
   dashboardRef,
   extractTypedValue,
   homeRef,
@@ -1591,10 +1592,11 @@ function roomsWithDeviceCounts(serial, rooms, accessories) {
   }
   const known = new Set(rooms.map(({ id }) => id));
   return [
-    ...rooms.map((room) => ({
+    ...rooms.toSorted(compareRooms).map((room) => ({
       ref: roomRef(serial, room.id),
       name: room.name,
       device_count: counts.get(room.id) ?? 0,
+      ...(room.visible === false ? { hidden: true } : {}),
     })),
     ...[...counts]
       .filter(([roomId]) => !known.has(roomId))
