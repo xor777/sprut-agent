@@ -3260,6 +3260,7 @@ test("a ready value the device cannot take is told to the model, not sent to the
   for (const [preset, complaint] of [
     [{ ref: brightness, label: "Ярче", value: 120 }, /«Ярче».*0.*100/s],
     [{ ref: on, label: "Включить", value: 1 }, /«Включить»/],
+    [{ ref: brightness, label: "Чуть", value: 10.5 }, /«Чуть».*шаг.*1/s],
     [{ ref: FLOOR_LAMP.refs[1], label: "Торшер", value: 10 }, /«Торшер»/],
     [{ ref: brightness, value: 10 }, /presets/],
     [{ ref: brightness, label: "Ночь", value: "10" }, /presets/],
@@ -3271,7 +3272,51 @@ test("a ready value the device cannot take is told to the model, not sent to the
     assert.equal(result.success, false, JSON.stringify(preset));
     assert.match(result.contentItems[0].text, complaint);
   }
+  // The air conditioner knows modes 0 to 3.
+  const mode = pointRef(19, 15);
+  const unknown = await bot.show({
+    title: "Климат",
+    rows: [
+      {
+        label: "Кондиционер",
+        refs: [mode],
+        presets: [{ ref: mode, label: "Сушка", value: 7 }],
+      },
+    ],
+  });
+  assert.equal(unknown.success, false, JSON.stringify(unknown));
+  assert.match(unknown.contentItems[0].text, /«Сушка».*0, 1, 2, 3/s);
   assert.deepEqual(bot.richCalls(), []);
+});
+
+test("of ready values close to each other only the one that is set is lit", async (t) => {
+  const bot = await startRemoteBot(t);
+  const [, brightness] = CHANDELIER.refs;
+  const lit = async (value) => {
+    bot.point(15, 15).control.value = { intValue: value };
+    await bot.show({
+      title: "Свет",
+      rows: [
+        {
+          label: "Люстра",
+          refs: [brightness],
+          presets: [1, 3, 10].map((level) => ({
+            ref: brightness,
+            label: `Уровень ${level}`,
+            value: level,
+          })),
+        },
+      ],
+    });
+    return [...bot.html().matchAll(/style="success"[^>]*>([^<]*)</g)].map(
+      ([, text]) => text,
+    );
+  };
+  assert.deepEqual(await lit(1), ["Уровень 1"]);
+  assert.deepEqual(await lit(3), ["Уровень 3"]);
+  // Rounded by the lamp.
+  assert.deepEqual(await lit(9), ["Уровень 10"]);
+  assert.deepEqual(await lit(50), []);
 });
 
 test("the model is told which rows to fix, and nothing goes to the chat", async (t) => {
