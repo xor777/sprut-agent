@@ -33,10 +33,10 @@ const ROOM = {
 const roomRef = (id) => `${HOME_REF}/room/${id}`;
 const accessoryRef = (id) => `${HOME_REF}/accessory/${id}`;
 
-async function setup(t, mutateFixture) {
+async function setup(t, mutateFixture, hubOptions) {
   const fixture = await loadHomeFixture("apartment");
   mutateFixture?.(fixture);
-  const hub = await startSimulatedHub(fixture);
+  const hub = await startSimulatedHub(fixture, hubOptions);
   const stateDirectory = await mkdtemp(
     path.join(tmpdir(), "sprut-agent-rooms-"),
   );
@@ -546,21 +546,22 @@ test("an undo in which the hub refused to hide the room again is finished by the
 });
 
 test("a device the owner moved before the deletion could be read back stays where they put it", async (t) => {
-  const { hub, client } = await setup(t);
+  // The connection is lost right after the deletion, before anything is read.
+  let isLost = false;
+  const { hub, client } = await setup(t, undefined, {
+    onRequest: ({ method }) => {
+      if (method !== "room.delete" || isLost) return;
+      isLost = true;
+      hub.loseNext("room.get");
+    },
+  });
   const [byOwner, ...others] = devicesIn(hub, ROOM.study);
   const prepared = await prepare(client, {
     ...deleteStudy,
     room_ref: roomRef(ROOM.bathroom),
   });
-  // Deleted, and the connection is gone before the devices are read.
-  hub.state.faults.droppedReply.push({ method: "room.delete", remaining: 1 });
-  hub.loseNext("accessory.list");
-  hub.requests.length = 0;
-  const first = await apply(client, prepared);
-  if (first.status === "conflict") assert.fail(JSON.stringify(first));
-  if (first.status === "applied") {
-    assert.fail("the lost read was not the one after the deletion");
-  }
+  assert.equal((await apply(client, prepared)).status, "uncertain");
+  assert.equal(roomNamed(hub, "Кабинет"), undefined);
   byOwner.roomId = ROOM.kitchen;
   const done = await apply(client, prepared);
   assert.equal(done.status, "applied", JSON.stringify(done));
@@ -713,6 +714,46 @@ test("undo of a whole request goes on after the hub refused to make the room aga
   const whole = await call(client, "restore_native_change", all);
   assert.equal(whole.status, "ok", JSON.stringify(whole));
   assert.deepEqual(rooms(hub), before);
+});
+
+test("a device is not taken back to another room that got the number of the deleted one", async (t) => {
+  const { hub, client } = await setup(t);
+  const [device] = devicesIn(hub, ROOM.study);
+  await make(client, {
+    operation: "room_create",
+    target_ref: HOME_REF,
+    name: "Мастерская",
+  });
+  const workshop = roomNamed(hub, "Мастерская").id;
+  device.roomId = workshop;
+  const moved = await make(client, {
+    operation: "accessory_placement",
+    target_ref: accessoryRef(device.id),
+    room_ref: roomRef(ROOM.kitchen),
+  });
+  const deleted = await make(client, {
+    operation: "room_delete",
+    target_ref: roomRef(workshop),
+  });
+  await make(client, {
+    operation: "room_create",
+    target_ref: HOME_REF,
+    name: "Холл",
+  });
+  assert.equal(roomNamed(hub, "Холл").id, workshop);
+  const read = await call(client, "get_native_change", {
+    change_ref: deleted.change_ref,
+  });
+  assert.equal(read.status, "applied");
+
+  const refused = await undo(client, moved);
+  assert.equal(refused.status, "conflict");
+  assert.equal(refused.conflict_reason, "later_owned_change");
+  assert.equal(device.roomId, ROOM.kitchen);
+
+  assert.equal((await undo(client, deleted)).status, "restored");
+  assert.equal((await undo(client, moved)).status, "restored");
+  assert.equal(device.roomId, roomNamed(hub, "Мастерская").id);
 });
 
 test("undo of a whole request says it left a device the owner has moved", async (t) => {
