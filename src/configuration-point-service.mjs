@@ -18,6 +18,7 @@ import {
   homeSnapshotCounts,
   isHidden,
   isPlainObject,
+  loadAttributionContext,
   redactedMarker,
   withHiddenHomeSnapshotUrls,
 } from "./home-configuration-point.mjs";
@@ -335,7 +336,7 @@ export class ConfigurationPointService {
     });
     const comparedAt = new Date().toISOString();
     const attributionDetails = planRestore ? new Map() : null;
-    const comparison = await compareHomeSnapshots({
+    const { comparison, saved, entries } = await compareHomeSnapshots({
       point,
       currentCapture,
       comparedAt,
@@ -355,9 +356,10 @@ export class ConfigurationPointService {
     const restorePlan = planRestore
       ? buildRestorePlan({
           pointRef,
-          point,
+          point: { ...point, home_snapshot: saved },
           comparison,
           currentSnapshot: currentCapture.home_snapshot,
+          journal: entries,
           attributionDetails,
           serial,
           sensitiveValues,
@@ -374,14 +376,36 @@ export class ConfigurationPointService {
     sensitiveValues,
     { planRestore = false } = {},
   ) {
+    const reads = [];
+    for (const { entity_ref: ref } of point.captured) {
+      reads.push(await this.#captureEntity(serial, ref, sensitiveValues));
+    }
+    const comparedAt = new Date().toISOString();
+    const attribution = await loadAttributionContext({
+      stateDirectory: this.stateDirectory,
+      hubUrl: this.hubUrl,
+      serial,
+      homeRef: point.home_ref,
+      captureStartedAt: point.capture_started_at,
+      comparedAt,
+      sensitiveValues,
+    });
+    // As saved, with the refs its rooms have now.
+    const saved = point.captured.map((captured) =>
+      captured.kind === "accessory"
+        ? {
+            ...captured,
+            settings: {
+              ...captured.settings,
+              room_ref: attribution.roomNow(captured.settings.room_ref),
+            },
+          }
+        : captured,
+    );
     const entities = [];
     const currentByRef = new Map();
-    for (const captured of point.captured) {
-      const current = await this.#captureEntity(
-        serial,
-        captured.entity_ref,
-        sensitiveValues,
-      );
+    for (const [at, captured] of saved.entries()) {
+      const current = reads[at];
       if (!current.captured) {
         const reason = current.not_captured[0]?.reason ?? "read_error";
         if (
@@ -427,17 +451,11 @@ export class ConfigurationPointService {
         ...currentObservationFrom(current.captured),
       });
     }
-    const comparedAt = new Date().toISOString();
     const attributionDetails = planRestore ? new Map() : null;
-    const attributed = await attributeSelectedComparison({
-      point,
+    const attributed = attributeSelectedComparison({
+      attribution,
       entities,
       currentByRef,
-      comparedAt,
-      stateDirectory: this.stateDirectory,
-      hubUrl: this.hubUrl,
-      serial,
-      sensitiveValues,
       attributionDetails,
     });
     const comparison = {
@@ -457,7 +475,7 @@ export class ConfigurationPointService {
     const restorePlan = planRestore
       ? buildRestorePlan({
           pointRef,
-          point,
+          point: { ...point, captured: saved },
           comparison,
           currentByRef,
           attributionDetails,

@@ -32,7 +32,7 @@ import {
   isTelegramWindowKey,
 } from "./native-option-contract.mjs";
 import { roomNameWithinLimit } from "./native-values.mjs";
-import { ROOM_DELETE } from "./room-changes.mjs";
+import { publicRoomRef, ROOM_DELETE } from "./room-changes.mjs";
 import {
   accessoryMentions,
   accessoryRef,
@@ -98,6 +98,7 @@ export function buildRestorePlan({
   currentScenarioIndexes = null,
   scenarioOptionsWindows = null,
   liveVirtualLightGroups = null,
+  journal = [],
 }) {
   const coverage =
     comparison.coverage === "home" ? "home" : "selected_entities";
@@ -128,6 +129,7 @@ export function buildRestorePlan({
     captureStartedMs: Date.parse(point?.capture_started_at ?? ""),
     attributionUnavailable: comparison.attribution_unavailable === true,
     attributionDetails: attributionDetails ?? new Map(),
+    journal,
     taintedChangeIds: collectTaintedChangeIds(comparison, attributionDetails),
     currentRooms: homeCurrentRooms,
     currentAccessoryIds: homeCurrentAccessoryIds,
@@ -139,8 +141,9 @@ export function buildRestorePlan({
     notRestorable: [],
     notRestorableKeys: new Set(),
     removedByUndoAccessories: new Set(),
-    movedOutByUndoAccessories: new Set(),
-    returnedToRoomByUndo: new Map(),
+    // The rooms the undo puts devices in, and the deletions it takes back.
+    placedByUndo: new Map(),
+    undoneDeletions: [],
     undoneRemovedScenarios: new Map(),
     undoneConfigScenarios: new Map(),
     undoneAddedBridgeExports: new Map(),
@@ -209,7 +212,10 @@ function collectTaintedChangeIds(comparison, attributionDetails) {
     const entries = detail?.entries ?? [];
     if (detail?.attribution !== "agent") {
       for (const entry of entries) {
-        if (entry?.change?.id) tainted.add(entry.change.id);
+        // The undo of a deletion leaves a device moved since where it is.
+        if (entry?.change?.id && entry.change.kind !== ROOM_DELETE) {
+          tainted.add(entry.change.id);
+        }
       }
       continue;
     }
@@ -384,16 +390,36 @@ function planHomeRestore(ctx, savedSnapshot, currentSnapshot, comparison) {
   for (const item of comparison.rooms.removed) {
     planHomeRemovedRoom(ctx, item);
   }
+  ctx.undoneDeletions.sort((left, right) => right.eventMs - left.eventMs);
   for (const item of comparison.accessories.added) {
     planHomeAddedAccessory(ctx, item, currentSnapshot);
   }
   for (const item of comparison.accessories.removed) {
-    planHomeRemovedAccessory(ctx, item, currentRooms);
+    const saved = savedAccessories.get(item.ref);
+    planHomeRemovedAccessory(ctx, item, saved, currentRooms);
   }
   for (const item of comparison.accessories.changed) {
     const saved = savedAccessories.get(item.ref);
     const current = currentAccessories.get(item.ref);
     planHomeChangedAccessory(ctx, item, saved, current, currentRooms);
+  }
+  // Those as in the point that the undo of a deletion takes elsewhere.
+  const changed = new Set(comparison.accessories.changed.map(({ ref }) => ref));
+  for (const [ref, current] of currentAccessories) {
+    const saved = savedAccessories.get(ref);
+    if (!saved || changed.has(ref) || !leavesByUndo(ctx, current)) continue;
+    const entries = ctx.journal.filter(({ change }) =>
+      isPlacementOf(change, ref),
+    );
+    planAccessoryPlacement(ctx, {
+      entityRef: ref,
+      attribution: entries.length > 0 ? "agent" : "manual_or_external",
+      entries,
+      changedFields: new Set(),
+      saved,
+      current,
+      currentRooms,
+    });
   }
 
   // 4. Rooms (after accessories so room_create checks emptiness accurately).
@@ -434,25 +460,12 @@ function planHomeRestore(ctx, savedSnapshot, currentSnapshot, comparison) {
 }
 
 function planHomeRemovedRoom(ctx, item) {
-  const { attribution, entries } = itemDetail(ctx, item);
-  const active =
-    attribution === "agent" ? extractEligibleApplyEntries(ctx, entries) : null;
-  // The first deletion since the point took this room; a later one took
-  // another room with the freed number.
-  const first = active?.findLastIndex(
-    ({ change }) => change.kind === ROOM_DELETE,
-  );
-  if (first >= 0) {
-    const deletion = active[first];
-    const edits = active.slice(first + 1);
+  const { entries } = itemDetail(ctx, item);
+  const deletion = entries.find(({ change }) => change.kind === ROOM_DELETE);
+  if (deletion && isEligibleApplyEntry(ctx, deletion)) {
     registerUndoEntries(ctx, [deletion]);
-    planRoomBeforeDeletion(ctx, item, deletion.change, edits);
-    for (const { id, room_id: put } of deletion.change.devices) {
-      ctx.returnedToRoomByUndo.set(
-        `${accessoryRef(ctx.serial, id)} ${item.ref}`,
-        { deletion, put: roomRef(ctx.serial, put) },
-      );
-    }
+    ctx.undoneDeletions.push(deletion);
+    planRoomBeforeDeletion(ctx, item, deletion.change, entries);
     return;
   }
   addNotRestorable(ctx, {
@@ -463,6 +476,35 @@ function planHomeRemovedRoom(ctx, item) {
       "This room was deleted after the configuration point was saved, not by an undoable room_delete of the agent. room_create makes a room of that name, under a new ref; its devices are then moved with accessory_placement.",
   });
 }
+
+const isPlacementOf = (change, ref) =>
+  change.kind === "accessory_placement" && change.target_ref === ref;
+
+// Where a deletion put the device, if it did.
+function placeOfDeletion(ctx, { change }, ref) {
+  return change.devices.find(({ id }) => accessoryRef(ctx.serial, id) === ref)
+    ?.room_ref;
+}
+
+// The room a device is in after the undo of the deletions alone.
+function roomAfterDeletions(ctx, { ref, room_ref: current }) {
+  return ctx.undoneDeletions.reduce(
+    (room, deletion) =>
+      placeOfDeletion(ctx, deletion, ref) === room
+        ? deletion.change.about_room
+        : room,
+    current,
+  );
+}
+
+const leavesByUndo = (ctx, accessory) =>
+  roomAfterDeletions(ctx, accessory) !== accessory.room_ref;
+
+// Whether the room is there, or comes back by the undo.
+const isRoomForUndo = (ctx, currentRooms, ref) =>
+  roomRefExists(currentRooms, ref) || isRoomComingBack(ctx, ref);
+const isRoomComingBack = (ctx, ref) =>
+  ctx.undoneDeletions.some(({ change }) => change.about_room === ref);
 
 // The undo of a deletion gives the room the name and the visibility it was
 // deleted with; those of the point come back by undoing what changed them.
@@ -505,9 +547,9 @@ function planHomeAddedRoom(ctx, item, currentAccessories) {
         change.applied_snapshot.visible === item.visible;
       const blockingAccessories = currentAccessories.filter(
         (acc) =>
-          acc.room_ref === item.ref &&
           !ctx.removedByUndoAccessories.has(acc.ref) &&
-          !ctx.movedOutByUndoAccessories.has(acc.ref),
+          (ctx.placedByUndo.get(acc.ref) ?? roomAfterDeletions(ctx, acc)) ===
+            item.ref,
       );
       if (nameMatches && visibleMatches && blockingAccessories.length === 0) {
         registerUndoEntries(ctx, createEntries);
@@ -681,8 +723,8 @@ function planHomeAddedAccessory(ctx, item, currentSnapshot) {
       const matchesCreated =
         snapshot &&
         snapshot.name === item.name &&
-        typeof snapshot.room_id === "number" &&
-        roomRef(ctx.serial, snapshot.room_id) === item.room_ref;
+        snapshot.room_ref !== undefined &&
+        snapshot.room_ref === roomAfterDeletions(ctx, item);
       if (matchesCreated) {
         if (
           hasBlockingVirtualDeviceDependency(
@@ -740,7 +782,7 @@ function planHomeAddedAccessory(ctx, item, currentSnapshot) {
   });
 }
 
-function planHomeRemovedAccessory(ctx, item, currentRooms) {
+function planHomeRemovedAccessory(ctx, item, saved, currentRooms) {
   const { attribution, entries } = itemDetail(ctx, item);
   if (attribution === "agent" && entries.length > 0) {
     const active = extractEligibleApplyEntries(ctx, entries);
@@ -749,10 +791,8 @@ function planHomeRemovedAccessory(ctx, item, currentRooms) {
         change.kind === "virtual_device_delete" && !change.physical,
     );
     if (active && deleteEntries.length === 1 && active.length === 1) {
-      const baseRoomId =
-        deleteEntries[0].change.baseline_snapshot?.room_id ??
-        deleteEntries[0].change.room_id;
-      if (!roomIdExists(currentRooms, ctx.serial, baseRoomId)) {
+      const room = deletedDeviceRoom(ctx, deleteEntries[0].change);
+      if (!isRoomForUndo(ctx, currentRooms, room)) {
         addNotRestorable(ctx, {
           entity_ref: item.ref,
           kind: "accessory",
@@ -763,6 +803,16 @@ function planHomeRemovedAccessory(ctx, item, currentRooms) {
         return;
       }
       registerUndoEntries(ctx, deleteEntries);
+      if (room !== saved.room_ref) {
+        addNotRestorable(ctx, {
+          entity_ref: item.ref,
+          kind: "accessory",
+          field: "room_ref",
+          reason: "moved_before_deletion",
+          message:
+            "This device was moved, or its room deleted, before the device was. It comes back in the room it was deleted from, under a new ref; move it with accessory_placement after the undo.",
+        });
+      }
       return;
     }
   }
@@ -783,31 +833,7 @@ function planHomeChangedAccessory(ctx, item, saved, current, currentRooms) {
     (item.changes ?? []).map((diff) => diff.path[0]),
   );
 
-  // The undo of the deletion of its room brings it back there.
-  const returned = ctx.returnedToRoomByUndo.get(
-    `${item.ref} ${saved?.room_ref}`,
-  );
-  if (returned) {
-    // Moved on after that: those moves are undone first.
-    const later =
-      current.room_ref === returned.put
-        ? []
-        : verifyPlacementChain(
-            ctx,
-            entries.filter(
-              ({ change, eventMs }) =>
-                change.kind === "accessory_placement" &&
-                eventMs > returned.deletion.eventMs,
-            ),
-            { ...saved, room_ref: returned.put },
-            current,
-            currentRooms,
-          );
-    if (later) {
-      registerUndoEntries(ctx, later);
-      changedFields.delete("room_ref");
-    }
-  }
+  if (leavesByUndo(ctx, current)) changedFields.add("room_ref");
   const placementChanged =
     changedFields.has("name") || changedFields.has("room_ref");
   if (placementChanged) {
@@ -881,9 +907,8 @@ function planAccessoryPlacement(
     currentRooms,
   },
 ) {
-  const placementEntries = entries.filter(
-    ({ change }) =>
-      change.kind === "accessory_placement" && change.target_ref === entityRef,
+  const placementEntries = entries.filter(({ change }) =>
+    isPlacementOf(change, entityRef),
   );
   const undoChain =
     attribution === "agent"
@@ -897,14 +922,13 @@ function planAccessoryPlacement(
       : null;
   if (undoChain) {
     registerUndoEntries(ctx, undoChain);
-    if (changedFields.has("room_ref")) {
-      ctx.movedOutByUndoAccessories.add(entityRef);
-    }
+    ctx.placedByUndo.set(entityRef, saved.room_ref);
     return;
   }
 
+  const placed = roomAfterDeletions(ctx, current);
   const nameChanged = changedFields.has("name");
-  const roomChanged = changedFields.has("room_ref");
+  const roomChanged = placed !== saved?.room_ref;
 
   let canRestoreRoom = false;
   if (roomChanged) {
@@ -928,8 +952,9 @@ function planAccessoryPlacement(
         kind: "accessory",
         field: "room_ref",
         reason: "target_room_missing",
-        message:
-          "The room this device belonged to in the saved point no longer exists on the hub, so the device cannot be moved back there automatically.",
+        message: isRoomComingBack(ctx, saved?.room_ref)
+          ? "The undo brings back the room this device belonged to, under a new ref, but not the device, which was moved since. Move it there with accessory_placement after the undo."
+          : "The room this device belonged to in the saved point no longer exists on the hub, so the device cannot be moved back there automatically.",
       });
     }
   }
@@ -954,7 +979,7 @@ function planAccessoryPlacement(
 
   // prepare_native_change accessory_placement requires BOTH name and room_ref.
   const targetName = canRestoreName ? saved.name : current?.name;
-  const targetRoomRef = canRestoreRoom ? saved.room_ref : current?.room_ref;
+  const targetRoomRef = canRestoreRoom ? saved.room_ref : placed;
 
   if (!isCleanNonEmptyString(targetName)) {
     addNotRestorable(ctx, {
@@ -993,10 +1018,10 @@ function planAccessoryPlacement(
         : "room_ref";
   const fromCurrent =
     canRestoreName && canRestoreRoom
-      ? { name: current?.name ?? null, room_ref: current?.room_ref ?? null }
+      ? { name: current?.name ?? null, room_ref: publicRoomRef(placed) ?? null }
       : canRestoreName
         ? (current?.name ?? null)
-        : (current?.room_ref ?? null);
+        : (publicRoomRef(placed) ?? null);
   const toPoint =
     canRestoreName && canRestoreRoom
       ? { name: saved.name, room_ref: saved.room_ref }
@@ -1869,9 +1894,6 @@ function planSelectedMissingEntity(ctx, entity) {
         change.kind === "virtual_device_delete" && !change.physical,
     );
     if (active && deleteEntries.length === 1 && active.length === 1) {
-      const baseRoomId =
-        deleteEntries[0].change.baseline_snapshot?.room_id ??
-        deleteEntries[0].change.room_id;
       if (ctx.currentRooms?.unavailable) {
         addNotRestorable(ctx, {
           entity_ref: entity.entity_ref,
@@ -1882,7 +1904,12 @@ function planSelectedMissingEntity(ctx, entity) {
         });
         return;
       }
-      if (!roomIdExists(ctx.currentRooms, ctx.serial, baseRoomId)) {
+      if (
+        !roomRefExists(
+          ctx.currentRooms,
+          deletedDeviceRoom(ctx, deleteEntries[0].change),
+        )
+      ) {
         addNotRestorable(ctx, {
           entity_ref: entity.entity_ref,
           kind: entity.kind,
@@ -2386,9 +2413,10 @@ function isPureAgentRestoreTransitionScalar(
   );
 }
 
-function placementStateFromSnapshot(serial, snap) {
-  if (!snap || typeof snap.room_id !== "number") return null;
-  return { name: snap.name, room_ref: roomRef(serial, snap.room_id) };
+function placementStateFromSnapshot(snap) {
+  return snap?.room_ref === undefined
+    ? null
+    : { name: snap.name, room_ref: snap.room_ref };
 }
 
 function isPureAgentRestoreTransitionPlacement(
@@ -2408,14 +2436,12 @@ function isPureAgentRestoreTransitionPlacement(
     {
       beforeOf: (entry) =>
         placementStateFromSnapshot(
-          ctx.serial,
           entry.eventKind === "restore"
             ? (entry.change.applied_snapshot ?? entry.change.requested_snapshot)
             : entry.change.baseline_snapshot,
         ),
       afterOf: (entry) =>
         placementStateFromSnapshot(
-          ctx.serial,
           entry.eventKind === "restore"
             ? entry.change.baseline_snapshot
             : (entry.change.applied_snapshot ??
@@ -2563,50 +2589,58 @@ function verifyScalarChain(ctx, entries, savedValue, currentValue) {
   return active;
 }
 
+// The moves of a device since the point, those of the deletions to be undone
+// among them, when they lead from what it is now back to the point.
 function verifyPlacementChain(ctx, entries, saved, current, currentRooms) {
   if (!saved || !current || currentRooms?.unavailable) return null;
-  const active = extractEligibleApplyEntries(ctx, entries);
-  if (!active) return null;
+  const { ref } = current;
+  const deletions = ctx.undoneDeletions.filter((entry) =>
+    placeOfDeletion(ctx, entry, ref),
+  );
+  const own =
+    deletions.length === 0
+      ? entries
+      : entries.filter((entry) => !isUndoneSincePoint(ctx, entry));
+  const placements =
+    own.length === 0 && deletions.length > 0
+      ? []
+      : extractEligibleApplyEntries(ctx, own);
+  if (!placements) return null;
 
-  const newestSnap =
-    active[0].change.applied_snapshot ?? active[0].change.requested_snapshot;
-  if (
-    !newestSnap ||
-    newestSnap.name !== current.name ||
-    typeof newestSnap.room_id !== "number" ||
-    roomRef(ctx.serial, newestSnap.room_id) !== current.room_ref
-  ) {
-    return null;
-  }
-
-  for (let index = 0; index < active.length; index += 1) {
-    const base = active[index].change.baseline_snapshot;
-    if (!base || typeof base.room_id !== "number") return null;
-    if (!roomIdExists(currentRooms, ctx.serial, base.room_id)) {
+  let { name, room_ref: room } = current;
+  const moves = [...placements, ...deletions].sort(
+    (left, right) => right.eventMs - left.eventMs,
+  );
+  for (const entry of moves) {
+    const { change } = entry;
+    if (change.kind === ROOM_DELETE) {
+      if (placeOfDeletion(ctx, entry, ref) !== room) return null;
+      room = change.about_room;
+      continue;
+    }
+    const after = placementStateFromSnapshot(
+      change.applied_snapshot ?? change.requested_snapshot,
+    );
+    const before = placementStateFromSnapshot(change.baseline_snapshot);
+    if (
+      after?.name !== name ||
+      after.room_ref !== room ||
+      before === null ||
+      !isRoomForUndo(ctx, currentRooms, before.room_ref)
+    ) {
       return null;
     }
-    if (index < active.length - 1) {
-      const olderSnap =
-        active[index + 1].change.applied_snapshot ??
-        active[index + 1].change.requested_snapshot;
-      if (
-        !olderSnap ||
-        base.name !== olderSnap.name ||
-        base.room_id !== olderSnap.room_id
-      ) {
-        return null;
-      }
-    }
+    ({ name, room_ref: room } = before);
   }
+  return name === saved.name && room === saved.room_ref ? moves : null;
+}
 
-  const oldestBase = active.at(-1).change.baseline_snapshot;
-  if (
-    oldestBase.name !== saved.name ||
-    roomRef(ctx.serial, oldestBase.room_id) !== saved.room_ref
-  ) {
-    return null;
-  }
-  return active;
+// Made and undone since the point: nothing of it is left.
+function isUndoneSincePoint(ctx, entry) {
+  return (
+    entry.change.status === "restored" &&
+    !oldestRestoreWasPreSnapshot(ctx, entry)
+  );
 }
 
 function verifyBlockChain(ctx, entries, savedData, currentData) {
@@ -3095,9 +3129,10 @@ function roomRefExists(currentRooms, targetRoomRef) {
   return currentRooms.has(targetRoomRef);
 }
 
-function roomIdExists(currentRooms, serial, roomId) {
-  if (typeof roomId !== "number") return false;
-  return roomRefExists(currentRooms, roomRef(serial, roomId));
+function deletedDeviceRoom(ctx, change) {
+  return (
+    change.baseline_snapshot?.room_ref ?? roomRef(ctx.serial, change.room_id)
+  );
 }
 
 function createdScenarioMatchesCurrent(

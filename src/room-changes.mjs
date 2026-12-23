@@ -687,66 +687,188 @@ async function placeDevices(
 // ---- Rooms under new ids ---------------------------------------------------
 
 // The undo of a deletion makes the room anew, and the hub gives it the next id
-// after the largest: often a new one, sometimes one another room had. So an id
-// a change saved means the room that had it then, and is followed through the
-// deletions made after that, by their time. The change gets the ids the rooms
-// have now. Returned are the deletions still in effect met on the way, under
-// the part of the change whose room they took.
+// after the largest: often a new one, sometimes one another room had. So a
+// saved id means the room that had it then, and is followed through the rooms
+// the agent did away with after that, by a deletion or the undo of a creation.
+function departedRooms(stored, homeRef) {
+  return stored
+    .filter(({ home_ref: home }) => home === homeRef)
+    .flatMap((change) => {
+      const { recreated_room_id: became, write_intent: intent } = change;
+      if (change.kind === ROOM_DELETE) {
+        return became !== undefined || changeStillInEffect(change)
+          ? [
+              {
+                change,
+                room_id: change.room_id,
+                at: applicationTime(change),
+                became,
+                became_at: intent?.at,
+              },
+            ]
+          : [];
+      }
+      return change.kind === "room_create" &&
+        change.status === "restored" &&
+        change.created_room_id !== undefined &&
+        intent?.direction === "restore"
+        ? [{ change, room_id: change.created_room_id, at: intent.at }]
+        : [];
+    })
+    .toSorted(
+      (left, right) =>
+        left.at.localeCompare(right.at) ||
+        compareApplication(left.change, right.change),
+    );
+}
+
+// The id the room has now, since when, the changes that took it on the way,
+// and the one it is gone with, if it is.
+function followRoom(id, departed, isSince) {
+  const met = [];
+  let since;
+  for (;;) {
+    const next = departed.find(
+      (departure) =>
+        departure.room_id === id &&
+        (since === undefined ? isSince(departure) : departure.at > since),
+    );
+    if (next) met.push(next.change);
+    if (next?.became === undefined) return { id, since, met, gone: next };
+    id = next.became;
+    since = next.became_at;
+  }
+}
+
+// Gives the change the ids the rooms have now. Returned are the deletions
+// still in effect met on the way, under the part of the change whose room they
+// took.
 export function followRecreatedRooms(change, stored) {
-  const deletions = stored
-    .filter(
-      (other) =>
-        other.kind === ROOM_DELETE &&
-        other.home_ref === change.home_ref &&
-        other.id !== change.id &&
-        (other.recreated_room_id !== undefined || changeStillInEffect(other)),
-    )
-    .toSorted(compareApplication);
+  const deletions = departedRooms(stored, change.home_ref).filter(
+    ({ change: other }) => other.kind === ROOM_DELETE && other.id !== change.id,
+  );
   const taken = new Map();
   if (deletions.length === 0) return taken;
   // When an id already followed became true.
   const followed = { ...change.rooms_followed };
-  const follow = (name, part, field = "room_id") => {
-    if (part?.[field] === undefined) return;
-    for (;;) {
-      const deletion = deletions.find(
-        (other) =>
-          other.room_id === part[field] &&
-          (followed[name] === undefined
-            ? isAppliedAfter(other, change)
-            : applicationTime(other) > followed[name]),
-      );
-      if (!deletion) return;
-      if (changeStillInEffect(deletion)) taken.set(name, deletion);
-      if (deletion.recreated_room_id === undefined) return;
-      part[field] = deletion.recreated_room_id;
-      followed[name] = deletion.write_intent.at;
+  for (const [name, part, field] of roomParts(change)) {
+    const { id, since, met } = followRoom(
+      part[field],
+      deletions,
+      (departure) =>
+        followed[name] === undefined
+          ? isAppliedAfter(departure.change, change)
+          : departure.at > followed[name],
+    );
+    const deletion = met.findLast(changeStillInEffect);
+    if (deletion) taken.set(name, deletion);
+    if (since !== undefined) {
+      part[field] = id;
+      followed[name] = since;
     }
-  };
-  if (change.kind !== ROOM_DELETE) follow("room", change);
-  follow("created_room", change, "created_room_id");
-  for (const name of [
-    "baseline_snapshot",
-    "requested_snapshot",
-    "applied_snapshot",
-    "created_snapshot",
-  ]) {
-    follow(name, change[name]);
-  }
-  for (const list of ["orders", "devices"]) {
-    for (const [at, entry] of (change[list] ?? []).entries()) {
-      follow(`${list}.${at}`, entry);
-    }
-  }
-  if (change.kind === "room_create") {
-    follow("applied_room", change.applied_snapshot, "id");
-  }
-  if (["room_name", "room_visible"].includes(change.kind)) {
-    follow("target", change.target, "id");
   }
   if (Object.keys(followed).length > 0) change.rooms_followed = followed;
   return taken;
 }
+
+// Where a change names a room: [name of the part, the part, its field].
+function roomParts(change) {
+  const { kind } = change;
+  return [
+    ...(kind === ROOM_DELETE ? [] : [["room", change, "room_id"]]),
+    ["created_room", change, "created_room_id"],
+    ...ROOM_SNAPSHOTS.map((name) => [name, change[name], "room_id"]),
+    ["applied_accessory", change.applied_snapshot?.accessory, "room_id"],
+    ...["orders", "devices"].flatMap((list) =>
+      (change[list] ?? []).map((entry, at) => [
+        `${list}.${at}`,
+        entry,
+        "room_id",
+      ]),
+    ),
+    ...(kind === "room_create"
+      ? [["applied_room", change.applied_snapshot, "id"]]
+      : []),
+    ...(isRoomSetting(kind) ? [["target", change.target, "id"]] : []),
+  ].filter(([, part, field]) => part?.[field] !== undefined);
+}
+
+const ROOM_SNAPSHOTS = [
+  "baseline_snapshot",
+  "requested_snapshot",
+  "applied_snapshot",
+  "created_snapshot",
+  "created_accessory_snapshot",
+];
+const isRoomSetting = (kind) => ["room_name", "room_visible"].includes(kind);
+
+// ---- Rooms of a saved point ------------------------------------------------
+
+// For the comparison of a saved point: a room gone since has a ref of its own,
+// as another room may have its number by now.
+const goneRoomRef = ({ change, room_id: id }) =>
+  `${change.home_ref}/room/${id}#${change.id}`;
+export const formerRoomRef = (ref) => ref.replace(/#.*$/, "");
+export const publicRoomRef = (ref) => ref?.replace(/#.*$/, " (deleted)");
+
+// The ref now of a room that had the ref at the time.
+export function savedRoomRefs(stored, homeRef, time) {
+  const departed = departedRooms(seenDeleted(stored), homeRef);
+  const prefix = `${homeRef}/room/`;
+  return (ref) => {
+    if (!ref?.startsWith(prefix)) return ref;
+    const { id, gone } = followRoom(
+      Number(ref.slice(prefix.length)),
+      departed,
+      ({ at }) => at >= time,
+    );
+    return gone ? goneRoomRef(gone) : `${prefix}${id}`;
+  };
+}
+
+// A copy of the change with a room_ref beside each room id: in its snapshots
+// and devices, and, as about_room, of the room it made, named, hid or deleted.
+export function withRoomRefs(change, stored) {
+  const departed = departedRooms(seenDeleted(stored), change.home_ref);
+  const own = structuredClone(change);
+  const taken = followRecreatedRooms(own, seenDeleted(stored));
+  const refOf = (name, id) => {
+    const deletion = taken.get(name);
+    return deletion && deletion.recreated_room_id === undefined
+      ? goneRoomRef({ change: deletion, room_id: deletion.room_id })
+      : `${own.home_ref}/room/${id}`;
+  };
+  for (const [name, part, field] of roomParts(own)) {
+    const ref = refOf(name, part[field]);
+    // The accessory of a light group is compared whole, so it stays as it is.
+    if (
+      field === "room_id" &&
+      part !== own &&
+      part !== own.applied_snapshot?.accessory
+    ) {
+      part.room_ref = ref;
+    }
+    if (["created_room", "target"].includes(name)) own.about_room = ref;
+  }
+  const itself = departed.find(({ change: { id } }) => id === own.id);
+  if (itself) {
+    const { id, gone } = followRoom(
+      itself.room_id,
+      departed,
+      (departure) => departure === itself,
+    );
+    own.about_room = gone ? goneRoomRef(gone) : `${own.home_ref}/room/${id}`;
+  } else if (own.kind === ROOM_DELETE) {
+    own.about_room = `${own.home_ref}/room/${own.room_id}`;
+  }
+  return own;
+}
+
+// A deletion whose outcome is unknown is told by whether the room is there.
+const seenDeleted = (stored) =>
+  stored.filter(
+    (change) => change.kind !== ROOM_DELETE || !isPendingApplyIntent(change),
+  );
 
 // The change to undo before this one: a deletion that took the room this one
 // made, named or hid; one whose undo was asked for and has not brought back a
@@ -782,30 +904,23 @@ export function unfinishedRoomReturn(change, taken, stored) {
   ]);
 }
 
-// Whether a room a prepared change names was deleted since: its id may be of
-// another room by now.
+// Whether a room that a change not made yet names is gone since: its id may be
+// of another room by now, however often the change is asked for.
 export async function roomDeletedSince(change, store) {
-  if (change.status !== "prepared") return false;
+  if (
+    !["prepared", "conflict", "not_applied"].includes(change.status) ||
+    changeStillInEffect(change)
+  ) {
+    return false;
+  }
   const named = new Set([
-    change.room_id,
     change.destination?.room_id,
-    change.baseline_snapshot?.room_id,
-    change.requested_snapshot?.room_id,
-    ...(["room_name", "room_visible"].includes(change.kind)
-      ? [change.target.id]
-      : []),
-    ...(change.orders ?? []).map(({ room_id: id }) => id),
+    ...roomParts(change).map(([, part, field]) => part[field]),
+    ...(change.kind === ROOM_DELETE ? [change.room_id] : []),
   ]);
-  named.delete(undefined);
-  if (named.size === 0) return false;
-  return (await store.list()).some(
-    (other) =>
-      other.kind === ROOM_DELETE &&
-      other.id !== change.id &&
-      other.home_ref === change.home_ref &&
-      named.has(other.room_id) &&
-      (other.recreated_room_id !== undefined || changeStillInEffect(other)) &&
-      isAppliedAfter(other, change),
+  return departedRooms(await store.list(), change.home_ref).some(
+    ({ change: { id }, room_id: gone, at }) =>
+      id !== change.id && named.has(gone) && at > applicationTime(change),
   );
 }
 
@@ -846,7 +961,7 @@ const CONFLICT_MESSAGES = {
   destination_room_missing:
     "The room its devices were to go to is no longer there. Nothing was written; prepare the deletion again with another room_ref.",
   room_deleted_since:
-    "A room it names was deleted since this was prepared, and another room may have its number. Nothing was written; read home_overview and prepare it again.",
+    "A room it names was deleted since this was prepared, and another room may have its number. Nothing was written; read home_overview and prepare a new change.",
   room_name_in_use:
     "A room of this name is there again, so no second one was created. Move the devices to it with accessory_placement; or rename it and restore this change again.",
 };

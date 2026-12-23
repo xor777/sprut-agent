@@ -12,7 +12,13 @@ import {
   changeOperation,
   LIGHT_GROUP_MEMBERS,
 } from "./light-group-members.mjs";
-import { ROOM_DELETE } from "./room-changes.mjs";
+import {
+  formerRoomRef,
+  publicRoomRef,
+  ROOM_DELETE,
+  savedRoomRefs,
+  withRoomRefs,
+} from "./room-changes.mjs";
 import {
   accessoryRef,
   characteristicRef,
@@ -420,7 +426,16 @@ export async function compareHomeSnapshots({
   sensitiveValues = [],
   attributionDetails = null,
 }) {
-  const saved = point.home_snapshot;
+  const attribution = await loadAttributionContext({
+    stateDirectory,
+    hubUrl,
+    serial,
+    homeRef: point.home_ref,
+    captureStartedAt: point.capture_started_at,
+    comparedAt,
+    sensitiveValues,
+  });
+  const saved = withRoomsNow(point.home_snapshot, attribution.roomNow);
   const current = currentCapture.home_snapshot;
   const notCompared = [];
 
@@ -443,31 +458,8 @@ export async function compareHomeSnapshots({
     notCompared,
   );
 
-  const attribution = await loadAttributionContext({
-    stateDirectory,
-    hubUrl,
-    serial,
-    homeRef: point.home_ref,
-    captureStartedAt: point.capture_started_at,
-    comparedAt,
-    sensitiveValues,
-  });
-
   const summary = createAttributionSummary();
-  const roomsDiff = diffRooms(
-    saved.rooms,
-    current.rooms,
-    notCompared,
-    // Deleted since; a room there now is another with the freed number.
-    new Set(
-      attribution.entries
-        .filter(
-          ({ change, eventKind }) =>
-            change.kind === ROOM_DELETE && eventKind === "apply",
-        )
-        .map(({ change }) => change.target_ref),
-    ),
-  );
+  const roomsDiff = diffRooms(saved.rooms, current.rooms, notCompared);
   const accessoriesDiff = diffAccessories(
     saved.accessories,
     current.accessories,
@@ -494,13 +486,19 @@ export async function compareHomeSnapshots({
 
   const rooms = attributeCategoryDiff(
     roomsDiff,
-    (action, item) => attributeRoomItem(attribution, action, item),
+    (action, item) => ({
+      item: { ...item, ref: formerRoomRef(item.ref) },
+      verdict: attributeRoomItem(attribution, action, item),
+    }),
     summary,
     attributionDetails,
   );
   const accessories = attributeCategoryDiff(
     accessoriesDiff,
-    (action, item) => attributeAccessoryItem(attribution, action, item),
+    (action, item) => ({
+      item: withPublicRooms(item),
+      verdict: attributeAccessoryItem(attribution, action, item),
+    }),
     summary,
     attributionDetails,
   );
@@ -552,7 +550,7 @@ export async function compareHomeSnapshots({
     0,
   );
 
-  return {
+  const comparison = {
     compared_at: comparedAt,
     coverage: "home",
     house_complete: false,
@@ -582,28 +580,15 @@ export async function compareHomeSnapshots({
     attribution_note: ATTRIBUTION_NOTE,
     ...(attribution.unavailable ? { attribution_unavailable: true } : {}),
   };
+  return { comparison, saved, entries: attribution.entries };
 }
 
-export async function attributeSelectedComparison({
-  point,
+export function attributeSelectedComparison({
+  attribution,
   entities,
   currentByRef,
-  comparedAt,
-  stateDirectory,
-  hubUrl,
-  serial,
-  sensitiveValues = [],
   attributionDetails = null,
 }) {
-  const attribution = await loadAttributionContext({
-    stateDirectory,
-    hubUrl,
-    serial,
-    homeRef: point.home_ref,
-    captureStartedAt: point.capture_started_at,
-    comparedAt,
-    sensitiveValues,
-  });
   const summary = createAttributionSummary();
 
   const attributed = entities.map((entity) => {
@@ -618,7 +603,12 @@ export async function attributeSelectedComparison({
       action,
       current,
     );
-    return decorateAttribution(entity, verdict, summary, attributionDetails);
+    return decorateAttribution(
+      entity.kind === "accessory" ? withPublicRooms(entity) : entity,
+      verdict,
+      summary,
+      attributionDetails,
+    );
   });
 
   return {
@@ -688,6 +678,34 @@ export function redactedMarker() {
 
 export function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// The snapshot of a point with the refs its rooms have now.
+function withRoomsNow(snapshot, roomNow) {
+  return {
+    ...snapshot,
+    rooms: snapshot.rooms.map((room) => ({ ...room, ref: roomNow(room.ref) })),
+    accessories: snapshot.accessories.map((accessory) => ({
+      ...accessory,
+      room_ref: roomNow(accessory.room_ref),
+    })),
+  };
+}
+
+function withPublicRooms(item) {
+  return {
+    ...item,
+    ...(item.room_ref ? { room_ref: publicRoomRef(item.room_ref) } : {}),
+    ...(item.changes
+      ? {
+          changes: item.changes.map((change) =>
+            change.path[0] === "room_ref"
+              ? { ...change, from: publicRoomRef(change.from) }
+              : change,
+          ),
+        }
+      : {}),
+  };
 }
 
 // --- Internal capture & diff helpers ---
@@ -788,12 +806,8 @@ function appendNotCompared(notCompared, entityRef, kind, entries) {
   }
 }
 
-function diffRooms(savedRooms, currentRooms, notCompared, deletedRefs) {
-  const savedByRef = new Map(
-    savedRooms
-      .filter(({ ref }) => !deletedRefs.has(ref))
-      .map((room) => [room.ref, room]),
-  );
+function diffRooms(savedRooms, currentRooms, notCompared) {
+  const savedByRef = new Map(savedRooms.map((room) => [room.ref, room]));
   const currentByRef = new Map(currentRooms.map((room) => [room.ref, room]));
   const added = [];
   const removed = [];
@@ -824,9 +838,7 @@ function diffRooms(savedRooms, currentRooms, notCompared, deletedRefs) {
     }
   }
   for (const room of savedRooms) {
-    if (!currentByRef.has(room.ref) || !savedByRef.has(room.ref)) {
-      removed.push(room);
-    }
+    if (!currentByRef.has(room.ref)) removed.push(room);
   }
   return { added, removed, changed, unchanged };
 }
@@ -1218,7 +1230,7 @@ function diffValues(path, previous, current, changes, notCompared) {
 
 // --- Journal attribution ---
 
-async function loadAttributionContext({
+export async function loadAttributionContext({
   stateDirectory,
   hubUrl,
   serial,
@@ -1243,6 +1255,7 @@ async function loadAttributionContext({
       serial,
       sensitiveValues,
       entries: [],
+      roomNow: (ref) => ref,
     };
   }
 
@@ -1282,7 +1295,7 @@ async function loadAttributionContext({
         }
       }
     }
-    entries.push({ change, refs, ...event });
+    entries.push({ change: withRoomRefs(change, rawChanges), refs, ...event });
   }
   entries.sort(compareEntriesNewestFirst);
   return {
@@ -1291,6 +1304,7 @@ async function loadAttributionContext({
     serial,
     sensitiveValues,
     entries,
+    roomNow: savedRoomRefs(rawChanges, homeRef, captureStartedAt),
   };
 }
 
@@ -1541,26 +1555,26 @@ function isScenarioRemovedEvent(entry) {
 
 function attributeRoomItem(context, action, item) {
   if (context.unavailable) return { attribution: "unavailable" };
-  if (action === "added") {
-    const matched = context.entries.filter(
-      ({ change, refs, eventKind }) =>
-        eventKind === "apply" &&
-        change.kind === "room_create" &&
-        refs.has(item.ref),
+  const own = context.entries.filter(
+    ({ change }) => change.about_room === item.ref,
+  );
+  const events = (kind, wanted) =>
+    own.filter(
+      ({ change, eventKind }) => change.kind === kind && eventKind === wanted,
     );
+  if (action === "added") {
+    const made = events("room_create", "apply");
+    const matched = made.length > 0 ? made : events(ROOM_DELETE, "restore");
     return buildVerdict(context, matched, matched.length > 0);
   }
-  const edits = context.entries.filter(
-    ({ change }) =>
-      ["room_name", "room_visible"].includes(change.kind) &&
-      change.target_ref === item.ref,
+  const edits = own.filter(({ change }) =>
+    ["room_name", "room_visible"].includes(change.kind),
   );
   if (action === "removed") {
-    const matched = context.entries.filter(({ change, refs, eventKind }) =>
-      eventKind === "restore"
-        ? change.kind === "room_create" && refs.has(item.ref)
-        : change.kind === ROOM_DELETE && change.target_ref === item.ref,
-    );
+    const matched = [
+      ...events("room_create", "restore"),
+      ...events(ROOM_DELETE, "apply"),
+    ];
     // What the room was before it went, for the undo of all of it.
     return buildVerdict(
       context,
@@ -1645,7 +1659,7 @@ function attributeAccessoryItem(context, action, item) {
       }
       if (field === "room_ref") {
         const roomEdits = placementMatches.filter(({ change }) =>
-          placementChangedField(change, "room_id"),
+          placementChangedField(change, "room_ref"),
         );
         const [latest] = [...roomEdits, ...deletionMatches].sort(
           compareEntriesNewestFirst,
@@ -1653,9 +1667,9 @@ function attributeAccessoryItem(context, action, item) {
         if (latest?.change.kind === ROOM_DELETE) {
           return movedByRoomDeletion(latest.change, ref, changeDiff.to);
         }
-        return placementRoomMatchesLatest(
+        return placementFieldMatchesLatest(
           roomEdits,
-          context.serial,
+          "room_ref",
           changeDiff.to,
         );
       }
@@ -1692,9 +1706,8 @@ function attributeAccessoryItem(context, action, item) {
 
 function movedByRoomDeletion(change, accessoryRef, room) {
   return change.devices.some(
-    ({ id, room_id: put }) =>
-      accessoryRef === `${change.home_ref}/accessory/${id}` &&
-      room === `${change.home_ref}/room/${put}`,
+    ({ id, room_ref: put }) =>
+      accessoryRef === `${change.home_ref}/accessory/${id}` && room === put,
   );
 }
 
@@ -2075,20 +2088,6 @@ function placementFieldMatchesLatest(entries, field, liveValue) {
   const valid = candidates.filter((value) => value !== undefined);
   if (valid.length === 0) return false;
   return valid.some((candidate) => isDeepStrictEqual(candidate, liveValue));
-}
-
-function placementRoomMatchesLatest(entries, serial, liveRoomRef) {
-  if (entries.length === 0) return false;
-  const { change, eventKind } = entries[0];
-  const candidates =
-    eventKind === "restore"
-      ? [change.baseline_snapshot?.room_id]
-      : [change.applied_snapshot?.room_id, change.requested_snapshot?.room_id];
-  const valid = candidates
-    .filter((id) => typeof id === "number")
-    .map((id) => roomRef(serial, id));
-  if (valid.length === 0) return false;
-  return valid.includes(liveRoomRef);
 }
 
 function bridgeExportAccessoryRef(change) {
