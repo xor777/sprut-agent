@@ -342,9 +342,16 @@ test("undo repeated after the hub refused a lamp puts every lamp back", async (t
 
 // The hub answers the first request of this method about the device with a
 // refusal, or loses it, once armed.
-async function setupWithFault(t, state, method, aId, { lost = false } = {}) {
+async function setupWithFault(
+  t,
+  state,
+  method,
+  aId,
+  { lost = false, ...hubOptions } = {},
+) {
   const fault = { armed: false };
   const context = await setup(t, chandelier(state), {
+    ...hubOptions,
     onRequest: ({ method: asked, params }) => {
       if (!fault.armed || asked !== method) return;
       if (!JSON.stringify(params).includes(`:${aId}`)) return;
@@ -1287,6 +1294,21 @@ test("a lamp the owner has set since stays on, the rest of the group goes off, a
   assert.deepEqual(lampValues(hub, "Brightness").slice(0, 2), [80, 70]);
 });
 
+test("a lamp lit at the level it had is turned off by undo, though another lamp missed the level", async (t) => {
+  const { hub, client } = await setup(
+    t,
+    levels({ Brightness: [20, 80, 80] }, { group: false, on: [41] }),
+    LAMP_LOGIC,
+  );
+  loseWrite(hub, 41, "Brightness");
+  const sent = await send(client, [[groupOf("Brightness"), 80]]);
+  hub.settle();
+  assert.deepEqual(lampsOn(hub), [true, true, true]);
+  await undo(client, sent);
+  hub.settle();
+  assert.deepEqual(lampsOn(hub), [true, false, false]);
+});
+
 for (const type of ["Brightness", "On"]) {
   test(`undo of a group's ${type} names the lamp whose light before was not read, and settles`, async (t) => {
     const { hub, client, fault } = await setupWithFault(
@@ -1294,8 +1316,8 @@ for (const type of ["Brightness", "On"]) {
       { group: false },
       "accessory.get",
       42,
+      LAMP_LOGIC,
     );
-    hub.state.faults.lampLogic = LAMP_LOGIC.faults.lampLogic;
     fault.armed = true;
     const sent = await send(client, [
       [groupOf(type), type === "On" ? true : 30],
