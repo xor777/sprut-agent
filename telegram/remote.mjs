@@ -213,7 +213,8 @@ function renderRemote(remote) {
     }
     if (lines.some(({ buttons }) => buttons.length > 0)) {
       for (const { texts, buttons } of lines) {
-        devices += `<p>${texts.join(", ")}</p>${buttonRows(buttons)}`;
+        const line = texts.length > 0 ? `<p>${texts.join(", ")}</p>` : "";
+        devices += `${line}${buttonRows(buttons)}`;
       }
     } else if (values.length > 0) {
       const text = esc([...new Set(values)].join(", "));
