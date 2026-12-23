@@ -4651,31 +4651,6 @@ test("an action-only BLOCK can be created without running and restoration remove
     ({ index }) => index !== "all-off-command",
   );
   const client = await startClient(t, hub, stateDirectory);
-  const unsupportedData = structuredClone(fixture.data);
-  unsupportedData.targets[0].characteristics[0].value = "true";
-  const unsupportedCreate = await client.callTool({
-    name: "prepare_native_change",
-    arguments: {
-      operation: "block_create",
-      target_ref: homeRef,
-      name: "Неподдержанная action-only команда",
-      description: "Не расширять проверенный OFF-срез",
-      active: true,
-      on_start: false,
-      sync: false,
-      data: unsupportedData,
-      reason: "Проверить границу безопасного запуска",
-    },
-  });
-  assert.equal(unsupportedCreate.isError, true);
-  assert.equal(
-    JSON.parse(unsupportedCreate.content[0].text).error.code,
-    "invalid_block_data",
-  );
-  assert.equal(
-    hub.requests.some(({ scenario }) => scenario?.create),
-    false,
-  );
   const unsafeAutostart = await client.callTool({
     name: "prepare_native_change",
     arguments: {
@@ -4752,6 +4727,100 @@ test("an action-only BLOCK can be created without running and restoration remove
     hub.state.scenarios.some(({ index }) => index === "created-1"),
     false,
   );
+});
+
+test("a scene of several settings is saved without a trigger, set by hand and removed", async (t) => {
+  const { hub, stateDirectory } = await setup(t);
+  installNativeCommandFixture(hub);
+  const client = await startClient(t, hub, stateDirectory);
+  const call = async (name, args) => {
+    const result = await client.callTool({ name, arguments: args });
+    return result.structuredContent ?? JSON.parse(result.content[0].text);
+  };
+  const prepare = (args) =>
+    call("prepare_native_change", {
+      operation: "block_create",
+      target_ref: homeRef,
+      name: "Кино",
+      description: "Приглушить свет, когда попросят",
+      active: true,
+      on_start: false,
+      sync: false,
+      reason: "Сцена для просмотра кино",
+      ...args,
+    });
+  const lamp = (aId, characteristics) => ({
+    type: "service",
+    aId,
+    sId: 13,
+    hs: "Lightbulb",
+    characteristics,
+  });
+  const set = (cId, hc, value) => ({ type: "set", cId, hc, value });
+  const scene = {
+    targets: [
+      lamp(34, [set(15, "On", "false")]),
+      lamp(36, [set(15, "On", "true"), set(16, "Brightness", "20")]),
+    ],
+  };
+  const prepared = await prepare({ data: scene });
+  assert.equal(prepared.status, "prepared", JSON.stringify(prepared));
+  assert.equal(prepared.block_action_preview.triggers.status, "none");
+  const created = await call("apply_native_change", {
+    change_ref: prepared.change_ref,
+  });
+  assert.equal(created.status, "applied");
+  const nowAt = (aId, cId) =>
+    currentCharacteristicValue(
+      hub,
+      `${homeRef}/accessory/${aId}/service/13/characteristic/${cId}`,
+    );
+  assert.deepEqual(nowAt(36, 16), { intValue: 80 }, "saving runs nothing");
+
+  const run = await call("prepare_native_change", {
+    operation: "scenario_run",
+    target_ref: created.scenario_ref,
+    reason: "Включить кино",
+  });
+  const ran = await call("apply_native_change", { change_ref: run.change_ref });
+  assert.equal(ran.status, "applied", JSON.stringify(ran));
+  assert.deepEqual(nowAt(34, 15), { boolValue: false });
+  assert.deepEqual(nowAt(36, 15), { boolValue: true });
+  assert.deepEqual(nowAt(36, 16), { intValue: 20 });
+
+  // A condition nothing fires is a rule that never works, not a scene.
+  const [first] = scene.targets;
+  const silent = await prepare({
+    data: {
+      targets: [
+        {
+          type: "if",
+          if: {
+            type: "characteristic",
+            aId: 36,
+            sId: 13,
+            hs: "Lightbulb",
+            cId: 15,
+            hc: "On",
+            trigger: false,
+            cond: "=",
+            value: "true",
+            timeCond: "",
+            time: 0,
+          },
+          // biome-ignore lint/suspicious/noThenProperty: BLOCK schema field.
+          then: [first],
+          else: [],
+        },
+      ],
+    },
+  });
+  assert.equal(silent.error.code, "invalid_block_data");
+  assert.match(JSON.stringify(silent.problems), /trigger/);
+  const restored = await call("restore_native_change", {
+    change_ref: prepared.change_ref,
+  });
+  assert.equal(restored.status, "restored");
 });
 
 async function blockStateDirectory(t, stateDirectory) {
