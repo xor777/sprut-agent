@@ -9,6 +9,7 @@ import { escapeHtmlAttr as esc } from "./format-html.mjs";
 
 const MAX_ROWS = 12;
 const MAX_REFS = 4;
+const MAX_PRESETS = 12;
 // Of the ordinary ones, and as many of those kept for notifications.
 const MAX_REMOTES = 50;
 const MAX_NAME_CHARS = 60;
@@ -25,12 +26,12 @@ const UNITS = { lux: "лк", arcdegrees: "°", W: "Вт", V: "В", kWh: "кВт�
 
 // Raised when a conversation needs the changed tool: Codex gives it only to a
 // new one.
-export const REMOTE_TOOL_VERSION = 2;
+export const REMOTE_TOOL_VERSION = 3;
 export const REMOTE_TOOL = {
   type: "function",
   name: "show_remote",
   description:
-    "Sends the owner a remote: a chat message with live values and buttons that work the home at once, without you. Use it when the owner asks for a remote, buttons or control of something («дай управление светом»), or keeps adjusting the same thing. One row is one device: refs of its characteristics from find_devices, On first, then what is adjusted (Brightness, TargetTemperature, a mode) and its readings worth seeing. A sensor is a row of its own. No colour (hue, saturation, colour temperature) unless asked: − and + suit it badly. A row with one scenario ref is a button that runs it. The bot picks the buttons and shows the values itself: do not list them in your reply.",
+    "Sends the owner a remote: a chat message with live values and buttons that work the home at once, without you. Use it when the owner asks for a remote, buttons or control of something («дай управление светом»), or keeps adjusting the same thing. One row is one device: refs of its characteristics from find_devices, On first, then what is adjusted (Brightness, TargetTemperature, a mode) and its readings worth seeing. A sensor is a row of its own. No colour (hue, saturation, colour temperature) unless asked: − and + suit it badly, give presets. A row with one scenario ref is a button that runs it. All of this lives in the chat: never add devices or scenarios to the hub for a button. If a button is impossible without them, say what would appear on the hub and ask first. The bot picks the buttons and shows the values itself: do not list them in your reply.",
   inputSchema: {
     type: "object",
     properties: {
@@ -55,6 +56,30 @@ export const REMOTE_TOOL = {
               items: { type: "string" },
               description: "Characteristics of one device, or one scenario",
             },
+            presets: {
+              type: "array",
+              maxItems: MAX_PRESETS,
+              description:
+                "Buttons with a ready value instead of − and +, for «несколько оттенков», «ночь / день». Give a characteristic two to six.",
+              items: {
+                type: "object",
+                properties: {
+                  ref: {
+                    type: "string",
+                    description: "One of this row's refs, a number",
+                  },
+                  label: {
+                    type: "string",
+                    description: "Short, in Russian: «Тёплый»",
+                  },
+                  value: {
+                    type: "number",
+                    description: "Within the min and max of the characteristic",
+                  },
+                },
+                required: ["ref", "label", "value"],
+              },
+            },
           },
           required: ["label", "refs"],
         },
@@ -72,13 +97,33 @@ const refsOf = ({ rows }) => rows.flatMap(({ refs }) => refs);
 const oneLine = (text) => text.trim().replace(/\s+/g, " ");
 const labelOf = ({ rows }, ref) =>
   rows.find(({ refs }) => refs.includes(ref))?.label;
+const presetsOf = ({ rows }, ref) =>
+  rows.flatMap(({ presets = [] }) => presets).filter((own) => own.ref === ref);
+
+// Lamps round the percents and the colour temperature they are given.
+const isNear = ({ type, capabilities }, value, asked) =>
+  value === asked ||
+  ((capabilities.unit === "%" || type === "ColorTemperature") &&
+    Math.abs(value - asked) <= 2);
 
 // The buttons of a characteristic, by what the hub says of it: [text, action,
-// the value it asks for, whether that is so now].
-function controlsOf({ type, available, capabilities, current_value }) {
+// the value it asks for, whether that is so now]. Ready values asked for take
+// the place of the ordinary ones.
+function controlsOf(
+  { type, available, capabilities, current_value },
+  presets = [],
+) {
   const { value } = current_value;
   const { write, min, max, step, unit, valid_values: options } = capabilities;
   if (!write || available === false) return [];
+  if (presets.length > 0) {
+    return presets.map((preset) => [
+      preset.label,
+      `=${preset.value}`,
+      preset.value,
+      isNear({ type, capabilities }, value, preset.value),
+    ]);
+  }
   // Active is a switch in numbers: purifiers, valves, fans.
   if (typeof value === "boolean" || type === "Active") {
     const isOn = Boolean(value);
@@ -124,7 +169,8 @@ function valueText({ capabilities, current_value: { value, enum: named } }) {
 
 // The whole look of a remote. A device with controls is a line of text with
 // its buttons below; readings go to one table, scenarios to the last row.
-function renderRemote({ id, title, rows, points, note }) {
+function renderRemote(remote) {
+  const { id, title, rows, points, note } = remote;
   const button = ([text, action, , isOn], at) =>
     `<tg-button type="callback_data"${isOn ? ' style="success"' : ""} data="r:${id}:${at}:${esc(action)}">${esc(text)}</tg-button>`;
   // Three buttons fit a phone; four go two by two.
@@ -147,7 +193,8 @@ function renderRemote({ id, title, rows, points, note }) {
       }
       const point = points.get(ref);
       const isThere = point && point.available !== false;
-      const controls = isThere ? controlsOf(point) : [];
+      const presets = presetsOf(remote, ref);
+      const controls = isThere ? controlsOf(point, presets) : [];
       const value = isThere ? valueText(point) : "нет связи";
       values.push(value);
       const taken = lines.at(-1).buttons.length;
@@ -156,8 +203,11 @@ function renderRemote({ id, title, rows, points, note }) {
       }
       const { texts, buttons } = lines.at(-1);
       buttons.push(...controls.map((control) => button(control, at)));
-      // A switch says it all by itself.
+      // A switch says it all by itself, and so do ready values of something
+      // without a unit: a colour temperature of 370 tells nobody anything.
       if (controls.length === 1) continue;
+      if (controls.length > 0 && presets.length > 0 && !point.capabilities.unit)
+        continue;
       const name = (point?.name ?? "").replace(/^./, (c) => c.toLowerCase());
       texts.push(esc(`${name}${/^-?\d/.test(value) ? "" : ":"} ${value}`));
     }
@@ -208,7 +258,7 @@ export class Remotes {
       // Not what is kept in memory only.
       [
         ...["version", "remotes", "id", "chatId", "title", "onNotification"],
-        ...["rows", "label", "refs"],
+        ...["rows", "label", "refs", "presets", "ref", "value"],
       ],
     );
     this.#saving = this.#saving
@@ -222,15 +272,21 @@ export class Remotes {
   async show(chatId, args) {
     const isList = (list, most) =>
       Array.isArray(list) && list.length > 0 && list.length <= most;
-    const isRow = ({ label, refs }) =>
-      label?.trim?.() && isList(refs, MAX_REFS);
+    const isPreset = ({ ref, label, value }) =>
+      typeof ref === "string" && label?.trim?.() && Number.isFinite(value);
+    const isRow = ({ label, refs, presets = [] }) =>
+      label?.trim?.() &&
+      isList(refs, MAX_REFS) &&
+      Array.isArray(presets) &&
+      presets.length <= MAX_PRESETS &&
+      presets.every(isPreset);
     if (
       !args?.title?.trim?.() ||
       !isList(args.rows, MAX_ROWS) ||
       !args.rows.every(isRow)
     ) {
       throw new Error(
-        `нужны title и rows, от 1 до ${MAX_ROWS} строк, в каждой label и refs, от 1 до ${MAX_REFS} ссылок.`,
+        `нужны title и rows, от 1 до ${MAX_ROWS} строк, в каждой label и refs, от 1 до ${MAX_REFS} ссылок. В presets до ${MAX_PRESETS} готовых значений, у каждого ref, label и число value.`,
       );
     }
     const short = (text) => text.trim().slice(0, MAX_NAME_CHARS);
@@ -240,15 +296,33 @@ export class Remotes {
       chatId,
       title: notification || short(args.title),
       onNotification: notification !== "",
-      rows: args.rows.map(({ label, refs }) => ({ label: short(label), refs })),
+      rows: args.rows.map(({ label, refs, presets = [] }) => ({
+        label: short(label),
+        refs,
+        presets: presets.map((preset) => ({
+          ref: preset.ref,
+          label: short(preset.label),
+          value: preset.value,
+        })),
+      })),
     });
-    const checks = remote.rows.flatMap(({ label, refs }) => {
+    const checks = remote.rows.flatMap(({ label, refs, presets }) => {
       if (new Set(refs.map(deviceOf)).size > 1) {
         return `«${label}»: в строке одно устройство или один сценарий, а здесь ${refs.join(", ")}`;
       }
+      const strange = presets.filter(({ ref }) => !refs.includes(ref));
+      if (strange.length > 0) {
+        return strange.map(
+          (preset) =>
+            `«${preset.label}»: ${preset.ref} нет в refs строки «${label}»`,
+        );
+      }
       return refs.map(async (ref) => {
         const { error, entity } = await this.#readPoint(remote, ref);
-        const problem = error?.message ?? unfitFor(ref, entity);
+        const problem =
+          error?.message ??
+          (unfitFor(ref, entity) ||
+            unfitPreset(entity, presetsOf(remote, ref)));
         return problem && `«${label}», ${ref}: ${problem}`;
       });
     });
@@ -264,7 +338,8 @@ export class Remotes {
     this.#remotes.set(remote.id, remote);
     await this.#save();
     const hasButtons = (ref) =>
-      isScenario(ref) || controlsOf(remote.points.get(ref)).length > 0;
+      isScenario(ref) ||
+      controlsOf(remote.points.get(ref), presetsOf(remote, ref)).length > 0;
     const readings = remote.rows
       .filter(({ refs }) => !refs.some(hasButtons))
       .map(({ label }) => `«${label}»`);
@@ -383,9 +458,10 @@ export class Remotes {
     const point = remote.points.get(ref);
     if (!point || point.available === false) return `${label}: нет связи.`;
     const from = sent ?? point.current_value;
-    const control = controlsOf({ ...point, current_value: from }).find(
-      ([, name]) => name === action,
-    );
+    const control = controlsOf(
+      { ...point, current_value: from },
+      presetsOf(remote, ref),
+    ).find(([, name]) => name === action);
     if (!control) return undefined;
     const value = control[2];
     // Pressing again after a lost command is the owner asking for it again.
@@ -420,9 +496,7 @@ export class Remotes {
       const { value, before } = remote.sent.get(ref);
       const point = remote.points.get(ref);
       const now = point?.current_value.value;
-      // Lamps round the percents they are given.
-      const rounds = point?.capabilities.unit === "%" && now !== before;
-      return now === value || (rounds && Math.abs(now - value) <= 2);
+      return now === value || (now !== before && isNear(point, now, value));
     };
     const isUnseen = (ref) => {
       const { isSeen, missed } = remote.sent.get(ref);
@@ -547,6 +621,20 @@ function unfitFor(ref, entity) {
     entity.kind !== "characteristic" &&
     `это ${entity.kind}, а нужна характеристика (On, Brightness) или сценарий`
   );
+}
+
+// Why the device cannot take one of the ready values, for the model.
+function unfitPreset(entity, presets) {
+  const { write, min, max } = entity.capabilities ?? {};
+  for (const { label, value } of presets) {
+    if (!write || min == null || max == null) {
+      return `«${label}»: готовое значение можно дать только числу, которое меняется`;
+    }
+    if (value < min || value > max) {
+      return `«${label}»: ${value} не подходит, нужно от ${min} до ${max}`;
+    }
+  }
+  return undefined;
 }
 
 // A saved remote with what is kept of it in memory: the characteristics as

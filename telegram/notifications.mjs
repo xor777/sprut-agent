@@ -15,9 +15,16 @@ const NOT_SET_UP = new Set([
   "no_homes_available",
 ]);
 
+// The hub's own word on a device that came or went: what the owner or the bot
+// has just done (2026-12-22-notifications N5).
+const isAboutDevices = ({ text, icon }) =>
+  icon === "shs shs-sprut" && /^(Добавлен|Удалён) - /.test(text);
 // A message with a level is how the web client reports its own operations.
-const isForOwner = ({ text, level }) =>
-  typeof text === "string" && text.trim() !== "" && level == null;
+const isForOwner = ({ text, level, icon }) =>
+  typeof text === "string" &&
+  text.trim() !== "" &&
+  level == null &&
+  !isAboutDevices({ text, icon });
 
 export class Notifications {
   #bot;
