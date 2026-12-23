@@ -191,16 +191,19 @@ export function isPassedOnByHub({ lamps, group_behind: isBehind }) {
 export function lampGroupState(change, lamps, shown) {
   const { type } = change.contract;
   const requested = change.requested_value;
-  const has = ({ value }) => lampTook(value, requested.value, type);
+  const has = ({ value, isOtherColor }) =>
+    lampTook(value, requested.value, type) && !isOtherColor;
   const moved = lamps.filter(
-    ({ before }) => !lampTook(before, requested.value, type),
+    ({ before, color_before: color }) =>
+      color || !lampTook(before, requested.value, type),
   );
   const judged = moved.length > 0 ? moved : lamps;
   return {
     value:
       lamps.length === 0 || judged.some(has)
         ? requested
-        : (oppositeOnOff(change, judged) ?? shown),
+        : (oppositeOnOff(change, judged) ??
+          levelOfLamps(change, judged, shown)),
     lamps,
     lamp_group: publicLamps(
       lamps,
@@ -210,53 +213,81 @@ export function lampGroupState(change, lamps, shown) {
 }
 
 // The same for the undo of a command to the lamps of a group, or of a lamp's
-// own level: what each lamp still needs to be as before. A level is written
-// back only to a lamp that is on, as it would light one that is off
-// (levelsLeft: once the others are back, only its previous_value is told). A
-// color is back once the lamp shines again by the control it had
-// (color_before); one that shines by the other control now has been changed
-// since. A lamp not read may still have the command: writing back an on/off
+// own level: what each lamp still needs to be as before (toRestore, each with
+// the writes for it). A level is written back only to a lamp that is on, as it
+// would light one that is off: those keep it (levelsLeft) until an undo that
+// finds them on. A color is back once the lamp shines again by the
+// control it had (color_before); with its value back but not that control,
+// an undo was cut off midway. A lamp the level lit (lit_by) is turned off
+// instead. A lamp not read may still have the command: writing back an on/off
 // it has already changes nothing.
 export function lampUndoState(change, lamps, shown) {
   const { type } = change.contract;
-  const requested = change.requested_value;
-  const has = ({ value, isOtherColor }) =>
-    value === undefined ||
-    (lampTook(value, requested.value, type) && !isOtherColor);
-  const isBack = ({ value, before, color_before: color, isOtherColor }) =>
-    value !== undefined &&
-    lampTook(value, before, type) &&
-    (value !== requested.value || before === requested.value) &&
-    (!color || isOtherColor);
+  const { kind, value: requested } = change.requested_value;
+  const showsBefore = ({ value, before }) =>
+    value !== undefined && lampTook(value, before, type);
+  const has = (lamp) =>
+    lamp.value === undefined ||
+    (!lamp.isOtherColor &&
+      (lampTook(lamp.value, requested, type) ||
+        Boolean(lamp.color_before && showsBefore(lamp))));
+  const isLevelBack = (lamp) =>
+    showsBefore(lamp) &&
+    (lamp.value !== requested || lamp.before === requested) &&
+    (!lamp.color_before || lamp.isOtherColor);
+  const isBack = (lamp) =>
+    lamp.lit_by ? lamp.isLit === false : isLevelBack(lamp);
   const moved = lamps.filter(
-    ({ before, color_before: color }) => before !== requested.value || color,
+    ({ before, color_before: color, lit_by: litBy }) =>
+      before !== requested || color || litBy,
   );
-  const isLeft = (lamp) => lamp.isLit === false && !isBack(lamp) && has(lamp);
-  const levelsLeft = type === "On" ? [] : moved.filter(isLeft);
-  const rest = moved.filter((lamp) => !levelsLeft.includes(lamp));
+  const levelsLeft = moved.filter(
+    (lamp) => lamp.isLit === false && !isLevelBack(lamp) && has(lamp),
+  );
+  const rest = moved.filter(
+    (lamp) => lamp.lit_by || !levelsLeft.includes(lamp),
+  );
   const missing = rest.filter((lamp) => !isBack(lamp));
   const judged = rest.length > 0 ? missing : levelsLeft;
   let value = oppositeOnOff(change, judged) ?? shown;
   if (judged.length === 0) value = change.baseline_value;
-  else if (judged.some(has)) value = requested;
+  else if (judged.some(has)) value = change.requested_value;
   return {
     value,
     lamps,
-    toRestore: missing.filter(
-      (lamp) =>
-        has(lamp) &&
-        lamp.before !== undefined &&
-        (type === "On" || lamp.isLit === true),
-    ),
-    levelsLeft: levelsLeft.map((lamp) => ({
-      ...shownLamp(lamp, lamp.value),
-      previous_value: lamp.before,
-    })),
+    toRestore: missing
+      .filter(
+        (lamp) =>
+          has(lamp) &&
+          lamp.before !== undefined &&
+          (type === "On" || lamp.isLit === true),
+      )
+      .map((lamp) =>
+        lamp.lit_by
+          ? [{ ref: lamp.lit_by, value: { kind: "boolValue", value: false } }]
+          : [
+              { ref: lamp.ref, value: { kind, value: lamp.before } },
+              ...(lamp.color_before ?? []),
+            ],
+      ),
+    levelsLeft: levelsLeft.map((lamp) => shownLamp(lamp, lamp.value)),
     lamp_group: publicLamps(
       lamps,
       rest.filter((lamp) => lamp.offline || !isBack(lamp)),
     ),
   };
+}
+
+// The group may show another level than its lamps do: the one asked for that
+// none of them has, or one of its own while they all have the one asked for.
+function levelOfLamps({ requested_value: requested }, lamps, shown) {
+  const known = lamps.filter(({ value }) => value !== undefined);
+  if (known.length === 0) return shown;
+  const other = known.find(({ value }) => value !== requested.value);
+  if (!other) return requested;
+  return shown.value === requested.value
+    ? { ...requested, value: other.value }
+    : shown;
 }
 
 // An on/off none of these lamps shows is the opposite one.
@@ -276,6 +307,7 @@ function publicLamps(lamps, unconfirmed) {
           unconfirmed: unconfirmed.map((lamp) => ({
             ...shownLamp(lamp, lamp.value),
             ...(lamp.offline ? { device_offline: true } : {}),
+            ...(lamp.isLit === false ? { lamp_off: true } : {}),
           })),
         }
       : {}),

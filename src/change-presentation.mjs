@@ -984,7 +984,8 @@ function describedChange(
 }
 
 // The lamps of a group that did not take its command or its undo: those
-// online can still be sent the value themselves.
+// online can still be sent the value themselves, but for a level to a lamp
+// that is off, which it would light.
 function unconfirmedLamps(change) {
   const { unconfirmed = [] } = change.lamp_group ?? {};
   if (change.conflict_reason !== "group_members_not_converged") return {};
@@ -997,7 +998,7 @@ function unconfirmedLamps(change) {
   }
   const { value } = change.requested_value;
   const commands = unconfirmed
-    .filter((lamp) => !lamp.device_offline)
+    .filter((lamp) => !lamp.device_offline && !lamp.lamp_off)
     .map(({ target_ref }) => ({ target_ref, value }));
   return commands.length > 0
     ? { next: deviceCommandsNext(change.home_ref, commands, change.reason) }

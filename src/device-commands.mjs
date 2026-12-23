@@ -289,6 +289,15 @@ export function isLampColor(type) {
   return Object.hasOwn(COLOR_MODES, type);
 }
 
+// Hue or Saturation against ColorTemperature: a lamp shines by one of them.
+export function isOtherLampColor(type, other) {
+  return (
+    isLampColor(type) &&
+    isLampColor(other) &&
+    COLOR_MODES[type] !== COLOR_MODES[other]
+  );
+}
+
 function colorMode(accessory, target) {
   return lampControl(accessory, target, "C_ColorMode")?.value.value;
 }

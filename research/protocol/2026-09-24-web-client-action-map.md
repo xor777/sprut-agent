@@ -5,9 +5,10 @@ S20260924-web-client-action-map, 2026-09-24. Цель: перечислить, �
 и что из этого агент может сделать через sprut-agent. Доказательство RPC везде
 `S` (client code). Живой хаб и облако не вызывались.
 
-Колонка sprut-agent сверена с кодом на `main` a311bb6 (2026-11-06), живой хаб
-при сверке не вызывался: есть 44, частично 22, нет 17, вне цели 15. Частота не
-менялась. «Итог», п. 4 процедуры и «Ограничения» описывают прежний срез 1bd4c68.
+Колонка sprut-agent сверена с кодом 2026-12-23 (`0.14.0`): есть 50, частично 23,
+нет 14, вне цели 11. С прошлой сверки (a311bb6, 2026-11-06) изменились строки B18,
+B22, C6, E8, G5, G13, H1, H2. Частота не менялась. «Итог», п. 4 процедуры и
+«Ограничения» описывают прежний срез 1bd4c68.
 
 Пометки о проверке взяты из заметок `research/protocol/`: «проверено на хабе» —
 запись на своих временных объектах; «хаб только сохранил» — запись прочитана как
@@ -112,11 +113,11 @@ S20260924-web-client-action-map, 2026-09-24. Цель: перечислить, �
 | B15 | Обработка связей (последнее, мин., макс., среднее, синхронизация); `CharacteristicLinksScreen` | `characteristic.update {linkProcessing}` | W | редко | нет (`linkProcessing` только читается) |
 | B16 | Создать виртуальное устройство; `VirtualMainScreen`, `VirtualServiceConfigScreen` | `accessory.create {name, roomId, services:[{type,name,optional}]}` | W | настройка | частично: `virtual_device` (12 типов, один сервис, без дополнительных характеристик) и `virtual_light_group`, проверено на хабе; остальных несистемных типов и нескольких сервисов нет |
 | B17 | Пределы и допустимые значения виртуальной характеристики; `CharacteristicVirtualSettingsScreen` | `characteristic.update {control:{minValue,maxValue,minStep}}` или `{control:{validValues}}` | W | редко | нет |
-| B18 | Удалить устройство; `DeleteAccessory` | `accessory.delete {id}` | W | редко | частично: `virtual_device_delete` для виртуальных и для карточки, оставшейся от физического после `Remove` (`2026-12-22-device-card-delete.md`), проверено на хабе; физическое в контроллере — отказ `device_in_controller` |
+| B18 | Удалить устройство; `DeleteAccessory` | `accessory.delete {id}` | W | редко | есть: виртуальное и карточку, оставшуюся от физического, удаляет `virtual_device_delete`; физическое из ZigBee — `window_button` `Remove`, потом карточка (`2026-12-22-device-card-delete.md`) |
 | B19 | Характеристики в строке состояния; `StatusBarSettingsScreen` | `characteristic.update {statusVisible}` | W | настройка | вне цели (вид UI) |
 | B20 | Характеристика как опция на экране управления; `ShowAsOptionScreen` | `characteristic.update {option}` | W | настройка | вне цели (вид UI) |
 | B21 | Порядок сервисов в устройстве; `ReorderScreen` | `service.orders {orders:[{aId,sId,order}]}`, order с 0 | W | редко | вне цели (вид UI) |
-| B22 | Размер плитки камеры; `GridTileSizeScreen` | `service.update {aId,sId,grid:{width,height}}` | W | редко | вне цели (вид UI) |
+| B22 | Размер плитки камеры; `GridTileSizeScreen` | `service.update {aId,sId,grid:{width,height}}` | W | редко | есть: `service_grid` (`1x1`…`3x3`), проверено на хабе |
 
 ## C. Комнаты
 
@@ -127,7 +128,7 @@ S20260924-web-client-action-map, 2026-09-24. Цель: перечислить, �
 | C3 | Удалить комнату; `UpdateRoomModal` | `room.delete {id}` | W | редко | частично: только restore комнаты, созданной агентом |
 | C4 | Показывать комнату; `UpdateRoomModal` | `room.update {id, visible}` | W | редко | вне цели (вид UI) |
 | C5 | Порядок комнат; `Rooms` | `room.orders {orders:[{id,order}]}`, order с 1 | W | редко | вне цели (вид UI) |
-| C6 | Порядок карточек в комнате; `ServiceGrid` | `service.orders {orders:[{aId,sId,grid:{order}}]}`, order с 1 | W | редко | вне цели (вид UI) |
+| C6 | Порядок карточек в комнате; `ServiceGrid` | `service.orders {orders:[{aId,sId,grid:{order}}]}`, order с 1 | W | редко | есть: `room_service_order`, проверено на хабе |
 | C7 | Группировка и скрытые устройства; `RoomViewConfigModal` | локальные настройки клиента | — | редко | вне цели (вид UI) |
 
 ## D. Сценарии
@@ -175,7 +176,7 @@ S20260924-web-client-action-map, 2026-09-24. Цель: перечислить, �
 | E5 | Окно устройства контроллера; `ExtensionChild` | `window.get`/`window.update {windowKey: child.optionsWindow}` | W | настройка | частично: скаляры `window_option`; TEXT и кнопок нет |
 | E6 | Кнопки пространства: поиск, сопряжение, переключатели; `ExtensionSpaceGeneric` | `extension.action {extensionKey, spaceKey, actionId, state?}` | W | настройка | частично: `device_search` (старт и стоп `ACTION_DISCOVERY` вкладки `main`), `get_device_search`; старт и стоп проверены на хабе без устройства, настоящее сопряжение нет; ZLL-поиск — отказ, остальных кнопок нет; нужен и физический шаг |
 | E7 | Диалог действия `ACTION_OPTIONS`; `ExtensionSpaceGeneric` → `WindowScreen(action.windowKey)` | `window.get`/`window.update` | W | настройка | частично: `get_entity` отдаёт `window_ref` действия, скаляры `window_option`; TEXT и кнопок нет; только по коду клиента, окно на хабе не открывалось |
-| E8 | Кнопки окон (`BUTTON`, `BUTTON_DANGER`): удалить, лечить, прошивка, проверка; `OptionControl` | `window.update {windowKey, options:[{key,value}]}` | W | редко | нет: `get_entity` показывает кнопки в `commands`, `window_option` отказывает (`unsupported_input_type`) |
+| E8 | Кнопки окон (`BUTTON`, `BUTTON_DANGER`): удалить, лечить, прошивка, проверка; `OptionControl` | `window.update {windowKey, options:[{key,value}]}` | W | редко | частично: `window_button` — `Remove` и `Repair` ZigBee, подключение Xiaomi, калибровка клапана, вход и выход Telegram; прошивка, лечение сети и проверки — нет |
 | E9 | Установить расширение из магазина; `BundlesModal`, `BundleListScreen` | `bundle.install {bundleId}`; корень `bundle` в proto помечен удалённым | W | редко-админ | нет |
 | E10 | Обновить расширение, добавить экземпляр, перезапуск; `BundleConfigScreen` | `bundle.update {bundleId}`; `bundle.createInstance {bundleId}`; `hub.restart {}` | W | редко-админ | нет |
 
@@ -195,7 +196,7 @@ S20260924-web-client-action-map, 2026-09-24. Цель: перечислить, �
 | G2 | Сведения о хабе; `HubAdminInfo` | `hub.list`, `hub.get` | R | редко | есть: `home_overview` (прошивка) |
 | G3 | Обновить ПО; `HubAdmin` | `hub.upgrade {serial}` | W | редко-админ | нет |
 | G4 | Перезагрузить; `HubAdmin` | `hub.restart {serial}` | W | редко-админ | нет |
-| G5 | Скачать резервную копию; `MenuHubActions` → `SystemDownloadModal` | `file.backups {}`, событие `file`, `file.filePart {path,start,length}`, `file.complete {path}` | R | редко-админ | нет |
+| G5 | Скачать резервную копию; `MenuHubActions` → `SystemDownloadModal` | `file.backups {}`, событие `file`, `file.filePart {path,start,length}`, `file.complete {path}` | R | редко-админ | есть: полный `.zip` без пароля внешнего хранилища (`2026-11-25-backup-and-window-buttons.md`) |
 | G6 | Скачать логи и отладочную информацию; `SystemDownloadModal` | `file.logs {}`, `file.devInfo {}`, тот же поток | R | редко-админ | нет |
 | G7 | Скопировать support info хаба; `MenuHubActions` | `hub.supportInfo {serial}` | R | редко | нет |
 | G8 | Мониторинг системы; `SystemMonitorScreen` | `hub.pool` | R | редко | нет |
@@ -203,7 +204,7 @@ S20260924-web-client-action-map, 2026-09-24. Цель: перечислить, �
 | G10 | Записать строку в журнал; `SystemLogger` | `log.print {level:"LOG_LEVEL_INFO", path:"", message}` | W | редко | нет |
 | G11 | Справка по разделу; `MenuHubActions` | `window.get {windowKey:"Help<путь>"}` | R | редко | нет: `get_entity` прочитал бы окно, но ключ `Help…` ни один инструмент не выдаёт |
 | G12 | Справочник типов; `ServiceTypes`, `ServiceType` | `service.types`, `characteristic.types` | R | редко | частично: типы видны у сущностей; `service.types` только внутри создания виртуальных, справочника нет |
-| G13 | Шаблоны устройств; `Catalogs`, `CatalogTemplate`, `CatalogCreateModal` | `catalog.list/get/types/scheme`; `catalog.create {controller, template}`; `catalog.update {template, store, controller, file}`; `catalog.delete {store, controller, file}` | W | редко-админ | нет |
+| G13 | Шаблоны устройств; `Catalogs`, `CatalogTemplate`, `CatalogCreateModal` | `catalog.list/get/types/scheme`; `catalog.create {controller, template}`; `catalog.update {template, store, controller, file}`; `catalog.delete {store, controller, file}` | W | редко-админ | есть: `catalog_template_create`, `_update`, `_delete` в `INTERNAL`, проверено на хабе |
 | G14 | Отвязать хаб от аккаунта; `HubAdmin` | `hub.delete {serial}` | W | редко | вне цели (разрушительно для доступа) |
 | G15 | Привязать хаб по QR; `Hubs`, `NewHubListener` | `hub.addCheck`, `hub.add {hwMac, hwSerial}` | W | настройка | вне цели (облако, QR на корпусе) |
 
@@ -211,8 +212,8 @@ S20260924-web-client-action-map, 2026-09-24. Цель: перечислить, �
 
 | № | Действие, компонент | RPC и payload | R/W | Частота | sprut-agent |
 | --- | --- | --- | --- | --- | --- |
-| H1 | Дашборды; `CreateDashboardModal`, `UpdateDashboardModal` | `dashboard.create/update/delete` | W | редко | вне цели |
-| H2 | Колонки и виджеты; `Dashboard`, `WidgetConfigModal`, `ReorderScreen` | `dashboardColumn.create/delete/orders`, `dashboardWidget.create/update/delete/orders` | W | редко | вне цели |
+| H1 | Дашборды; `CreateDashboardModal`, `UpdateDashboardModal` | `dashboard.create/update/delete` | W | редко | есть: `dashboard_create`, `_update`, `_delete` (`2026-11-26-dashboards.md`) |
+| H2 | Колонки и виджеты; `Dashboard`, `WidgetConfigModal`, `ReorderScreen` | `dashboardColumn.create/delete/orders`, `dashboardWidget.create/update/delete/orders` | W | редко | частично: колонки и виджеты создаются, меняются, переносятся и удаляются; порядка самих колонок и дашбордов нет (`2026-11-26-dashboards.md`) |
 | H3 | Вход, профиль, выход; `LoginForm`, `SettingsUser` | `account.auth`, `account.answer`, `account.get` | W | редко | вне цели |
 | H4 | Тема, язык, уведомления браузера, имя клиента; `SettingsPersonal`, `SettingsNotifications`, `SettingsOther` | `server.clientName`, `server.clientInfo`, `server.notificationDisabled`, `server.enableProto`, локально | W | редко | вне цели |
 
