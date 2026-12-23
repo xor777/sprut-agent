@@ -100,6 +100,7 @@ export async function validateBlockData(
     delays: [],
     intervals: [],
     triggers: 0,
+    ifs: 0,
     scenarioRuns: [],
     notifications: [],
     notificationServices: [],
@@ -120,6 +121,7 @@ export async function validateBlockData(
     data,
     (node, kind, path) => {
       if (isBlockTrigger(node, kind, path)) context.triggers += 1;
+      if (kind === "if") context.ifs += 1;
       validateBlockNode(node, kind, path, context);
       if (edit !== null && !kept(node)) {
         reportUnknownNodeFields(
@@ -185,10 +187,12 @@ export async function validateBlockData(
           "this edit removes the last trigger of the BLOCK; keep a characteristic or interval with trigger=true, or a time_trigger cron",
         );
       }
-    } else if (!(allowActionOnly && isLiteralActionOnlyBlock(data))) {
+    } else if (!allowActionOnly || context.ifs > 0) {
+      // Actions alone are a scene, run by hand; an if that nothing fires is
+      // a rule that never works.
       report(
         "root.targets",
-        "at least one trigger is required: trigger=true or a time_trigger cron",
+        "at least one trigger is required: trigger=true or a time_trigger cron; a scene run by hand has actions only, without if",
       );
     }
   }
@@ -293,27 +297,11 @@ export async function validateBlockData(
   if (feedback) {
     throw invalidBlock(
       feedback.path,
-      "a condition cannot write the same characteristic in this slice",
+      "sprut-agent does not save an action on a characteristic that a condition of the same BLOCK reads: it could fire itself again",
     );
   }
   context.conditions = context.conditions.filter(({ unchecked }) => !unchecked);
   context.actions = context.actions.filter(({ unchecked }) => !unchecked);
-  if (
-    edit === null &&
-    context.triggers === 0 &&
-    context.actions.some(
-      (action) =>
-        action.hs !== "Lightbulb" ||
-        action.hc !== "On" ||
-        action.contract_kind !== "boolValue" ||
-        action.parsed_value !== false,
-    )
-  ) {
-    throw invalidBlock(
-      "root.targets",
-      "action-only BLOCK supports only literal Lightbulb On=false actions",
-    );
-  }
   return context;
 }
 
@@ -1508,27 +1496,6 @@ export function requireActionOnlyRuntime(snapshot, validation) {
     "invalid_native_change",
     "An action-only native command must be active with onStart=false and sync=false.",
     "get_native_change_contract",
-  );
-}
-
-export function isLiteralActionOnlyBlock(data) {
-  return (
-    isRecord(data) &&
-    Array.isArray(data.targets) &&
-    data.targets.length > 0 &&
-    data.targets.every(
-      (target) =>
-        isRecord(target) &&
-        target.type === "service" &&
-        Array.isArray(target.characteristics) &&
-        target.characteristics.length > 0 &&
-        target.characteristics.every(
-          (action) =>
-            isRecord(action) &&
-            action.type === "set" &&
-            typeof action.value === "string",
-        ),
-    )
   );
 }
 

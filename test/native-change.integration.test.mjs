@@ -11210,12 +11210,12 @@ test("an edit that removes the last trigger is refused and a new BLOCK still nee
       {
         isError: true,
         message:
-          "Unsupported BLOCK data at /targets: at least one trigger is required: trigger=true or a time_trigger cron.",
+          "Unsupported BLOCK data at /targets: at least one trigger is required: trigger=true or a time_trigger cron; a scene run by hand has actions only, without if.",
         problems: [
           {
             pointer: "/targets",
             message:
-              "at least one trigger is required: trigger=true or a time_trigger cron",
+              "at least one trigger is required: trigger=true or a time_trigger cron; a scene run by hand has actions only, without if",
           },
         ],
       },
