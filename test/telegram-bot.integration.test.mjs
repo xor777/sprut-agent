@@ -3195,6 +3195,84 @@ test("an old remote works after a restart, and a forgotten one says so", async (
   await waitFor(() => bot.texts(1001).some((text) => /\[thr_1\]/.test(text)));
 });
 
+test("ready values asked for are buttons of the remote and leave nothing on the hub", async (t) => {
+  const bot = await startRemoteBot(t);
+  const temperature = pointRef(17, 18);
+  const brightness = pointRef(17, 15);
+  const home = () =>
+    [bot.hub.state.accessories, bot.hub.state.scenarios].map(
+      (all) => all.length,
+    );
+  const before = home();
+  const result = await bot.show({
+    title: "Лента",
+    rows: [
+      {
+        label: "Лента",
+        refs: [pointRef(17, 14), brightness, temperature],
+        presets: [
+          { ref: temperature, label: "Самый тёплый", value: 400 },
+          { ref: temperature, label: "Тёплый", value: 370 },
+          { ref: temperature, label: "Холодный", value: 200 },
+          { ref: temperature, label: "Самый холодный", value: 153 },
+          { ref: brightness, label: "Ночь", value: 10 },
+          { ref: brightness, label: "День", value: 100 },
+        ],
+      },
+    ],
+  });
+  assert.equal(result.success, true, JSON.stringify(result));
+  assert.deepEqual(bot.lines(), [
+    "Лента",
+    "Лента, яркость 100 %",
+    "Выкл|Ночь|День",
+    // The bare number of a colour temperature says nothing.
+    "Самый тёплый|Тёплый",
+    "Холодный|Самый холодный",
+    "Обновить",
+  ]);
+  const lit = () =>
+    [...bot.html().matchAll(/style="success"[^>]*>([^<]*)</g)].map(
+      ([, text]) => text,
+    );
+  assert.deepEqual(lit(), ["День", "Тёплый"]);
+
+  await bot.press(1001, bot.button("Самый холодный"));
+  await waitFor(() => lit().includes("Самый холодный"));
+  assert.deepEqual(lit(), ["День", "Самый холодный"]);
+  // The message in the chat outlives the bot.
+  await bot.runner.stop();
+  await bot.startRunner();
+  await bot.press(1001, bot.button("Ночь"));
+  await waitFor(() => lit().includes("Ночь"));
+  assert.deepEqual(lit(), ["Ночь", "Самый холодный"]);
+  assert.deepEqual(bot.commands(), [
+    ["17.18", 153],
+    ["17.15", 10],
+  ]);
+  assert.deepEqual(home(), before);
+});
+
+test("a ready value the device cannot take is told to the model, not sent to the chat", async (t) => {
+  const bot = await startRemoteBot(t);
+  const [on, brightness] = CHANDELIER.refs;
+  for (const [preset, complaint] of [
+    [{ ref: brightness, label: "Ярче", value: 120 }, /«Ярче».*0.*100/s],
+    [{ ref: on, label: "Включить", value: 1 }, /«Включить»/],
+    [{ ref: FLOOR_LAMP.refs[1], label: "Торшер", value: 10 }, /«Торшер»/],
+    [{ ref: brightness, value: 10 }, /presets/],
+    [{ ref: brightness, label: "Ночь", value: "10" }, /presets/],
+  ]) {
+    const result = await bot.show({
+      title: "Свет",
+      rows: [{ ...CHANDELIER, presets: [preset] }],
+    });
+    assert.equal(result.success, false, JSON.stringify(preset));
+    assert.match(result.contentItems[0].text, complaint);
+  }
+  assert.deepEqual(bot.richCalls(), []);
+});
+
 test("the model is told which rows to fix, and nothing goes to the chat", async (t) => {
   const bot = await startRemoteBot(t);
   bot.hub.state.scenarios.find(({ index }) => index === "9").predefined = true;
@@ -3385,6 +3463,11 @@ test("what the home has to say comes to each owner as it is and in order, the sa
   // The web client's own operations report through the same event.
   bot.hub.emit({ server: { message: { text: "Готово", level: "SUCCESS" } } });
   bot.hub.emit({ server: { message: { text: " ", icon: "fas fa-scroll" } } });
+  // The hub's own word on devices, also those the bot itself adds
+  // (2026-12-22-notifications N5).
+  for (const text of ["Добавлен - Лампа «Кухня»", "Удалён - Лампа «Кухня»"]) {
+    bot.hub.emit({ server: { message: { text, icon: "shs shs-sprut" } } });
+  }
   bot.hub.notify(text);
   bot.hub.notify(text);
   bot.hub.notify("Дверь закрыта");
