@@ -1,7 +1,7 @@
 import { catalogChangeName, isCatalogChangeKind } from "./catalog-changes.mjs";
 import { valuesEqual } from "./change-contracts.mjs";
 import { nativeChangeNext } from "./change-refs.mjs";
-import { publicCandidates } from "./change-write.mjs";
+import { compareApplication, publicCandidates } from "./change-write.mjs";
 import {
   dashboardChangeName,
   dashboardSummaryValue,
@@ -20,6 +20,27 @@ import {
 } from "./room-service-order.mjs";
 import { SprutHubError } from "./spruthub-client.mjs";
 import { WINDOW_BUTTON } from "./window-buttons.mjs";
+
+// Newest first, so a later change of a target is undone before the one it
+// built on. Of device commands in a row the levels of lamps go last: only a
+// lamp that is on once its on/off is back gets its level.
+export function undoOrder(changes) {
+  const ordered = [];
+  const levels = [];
+  for (const change of changes.toSorted((left, right) =>
+    compareApplication(right, left),
+  )) {
+    if (change.lamp_level === true) {
+      levels.push(change);
+      continue;
+    }
+    if (change.kind !== "characteristic_value") {
+      ordered.push(...levels.splice(0));
+    }
+    ordered.push(change);
+  }
+  return [...ordered, ...levels];
+}
 
 export function restoreIntentTime(change) {
   return change.write_intent?.direction === "restore" &&
@@ -216,11 +237,13 @@ export function restoreItem(change, result, before) {
 // A device command's undo write with no confirmation while the device still
 // shows the agent's value: undo does not resend a command by itself (the
 // first write may still be on its way), so the item offers the explicit
-// resend of the previous value, as a held send_device_commands item does.
+// resend of the previous value, as a held send_device_commands item does. Not
+// for lamps: undoing again reads them and writes only what is still needed.
 export function restoreResendNext(change, result) {
   if (
     change.kind !== "characteristic_value" ||
     change.lamps ||
+    change.lamp_level ||
     !result.observed_value ||
     !valuesEqual(result.observed_value, change.requested_value)
   ) {
@@ -279,6 +302,7 @@ export function restoreChangesResult(homeRef, results) {
       summary.restored === summary.total &&
       !results.some(
         (result) =>
+          result.levels_left ||
           result.skipped_widgets ||
           result.skipped_shortcuts ||
           result.settings_not_restored,
@@ -289,8 +313,8 @@ export function restoreChangesResult(homeRef, results) {
     summary,
     results,
     limitations: [
-      "Results are in the order the changes were undone: newest first. Each item was checked against the home right before its own write.",
-      "skipped changed_since: the value or configuration changed after the agent's change (by hand, in the app or by a scenario) and was left as it is; already_previous=true means it is already as before. later_change: undo later_change_ref first, or together. device_unavailable: the device is offline; try again when it is back. lamp_level_not_restored: undo puts back only a lamp's on/off, never its brightness, hue, saturation or color temperature, as on the hub's lamps a brightness write switches an off lamp on; a lamp is any service with On and such a level.",
+      "Results are in the order the changes were undone: newest first, a lamp's on/off before its level. Each item was checked against the home right before its own write.",
+      "skipped changed_since: the value or configuration changed after the agent's change (by hand, in the app or by a scenario) and was left as it is; already_previous=true means it is already as before. later_change: undo later_change_ref first, or together. device_unavailable: the device is offline; try again when it is back. lamp_level_not_restored: the lamp is off, and a brightness or color written to it would switch it on, so it keeps the one the agent set; levels_left names such lamps of a group. Tell the owner; undone again once the lamp is on, it is put back.",
       "A device command is put back as a value; what happened meanwhile (light, movement, a scenario it triggered) is not undone. Scenario runs, window button presses, sent notifications and HTTP requests cannot be undone.",
     ],
   };
@@ -383,6 +407,7 @@ const TOLD_FIELDS = new Set([
   "restored_catalog_ref",
   "not_restored",
   "settings_not_restored",
+  "levels_left",
   "skipped_widgets",
   "skipped_shortcuts",
   "dashboard_widgets",

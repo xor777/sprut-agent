@@ -860,20 +860,7 @@ export function generalNativeValueContractFields(operation) {
 
 export async function nativeValueContractFields(service, kind, input) {
   const state = await kind.inspect(service, input);
-  const { target } = state.fields;
-  // A lamp's level is told as prepare tells it; the accessory is read only
-  // for a level command.
-  const lampLevel =
-    kind.command &&
-    LIGHT_LEVEL_TYPES.has(state.contract.type) &&
-    lightLevelOnTarget(
-      await readTargetAccessory(service, target.aId),
-      target,
-      state.contract.type,
-    );
-  const restoration = lampLevel
-    ? LAMP_LEVEL_RESTORATION
-    : kind.restoration(state.contract, state.value);
+  const restoration = kind.restoration(state.contract, state.value);
   return {
     ...(kind.optionKey ? { option_key: input.option_key } : {}),
     contract: state.contract,
@@ -923,20 +910,12 @@ export const LIGHT_LEVEL_TYPES = new Set([
 ]);
 
 // With «Связь включения и уровня», which the owner's hub assigns to every
-// dimmable lamp, a brightness write switches a lamp that is off on
-// (2026-10-13-lamp-logic-undo). So undo never writes a level of a lamp (a
-// service with On, lightLevelOnTarget), whether or not the logic is
-// assigned to it, and a command's record says so (lamp_level).
-export const LAMP_LEVEL_LIMITATION = {
-  code: "lamp_level_not_restored",
-  message:
-    "On the hub's lamps a brightness write switches an off lamp on, so undo puts back only a lamp's on/off, not its brightness or color.",
-};
-
-export const LAMP_LEVEL_RESTORATION = {
-  supported: false,
-  limitation: LAMP_LEVEL_LIMITATION,
-};
+// dimmable lamp, a brightness or a new color switches a lamp that is off on
+// (2026-10-13-lamp-logic-undo, 2026-12-23-lamp-levels). So undo writes a
+// level of a lamp (a service with On, lightLevelOnTarget) only while the lamp
+// is on, whether or not the logic is assigned to it.
+export const LAMP_LEVEL_UNDO =
+  "Undo writes a lamp's brightness or color back only while the lamp is on, as written to an off lamp it switches it on.";
 
 export function lightLevelOnTarget(accessory, { aId, sId }, type) {
   if (!LIGHT_LEVEL_TYPES.has(type)) return null;
@@ -2045,8 +2024,8 @@ export function restoreGoesOn({ direction, outcome }) {
     : outcome === "expected_missing";
 }
 
-// A setting goes on as restoreGoesOn says, and so does a lamp group: only the
-// lamps that still show its command are written. Another device command's
+// A setting goes on as restoreGoesOn says, and so do lamps: only those that
+// still show the command are written. Another device command's
 // undo is not sent again by itself, as its first write may still be on its
 // way; its item offers the resend instead (restoreResendNext).
 export function valueRestoreGoesOn(change, pending) {
@@ -2054,6 +2033,7 @@ export function valueRestoreGoesOn(change, pending) {
     restoreGoesOn(pending) &&
     (pending.direction === "apply" ||
       Boolean(change.lamps) ||
+      change.lamp_level === true ||
       isRetryableNativeValueChange(change))
   );
 }

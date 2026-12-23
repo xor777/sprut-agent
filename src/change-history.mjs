@@ -115,12 +115,7 @@ export function summaryRestoreSupported(change) {
     return isConflict ? !scenarioConflictAsksForNewPrepare(change) : true;
   }
   if (isNativeValueChange(change)) {
-    if (
-      change.lamp_level === true ||
-      !nativeValueRestoration(change).supported
-    ) {
-      return false;
-    }
+    if (!nativeValueRestoration(change).supported) return false;
     return isConflict
       ? change.applied_value_observed === true &&
           !manualValueChangeObserved(change)

@@ -12,6 +12,7 @@ import {
 import {
   GROUP_LAMPS_UNREAD,
   isDeviceCommandRejection,
+  lightLevelOnTarget,
 } from "./native-values.mjs";
 import {
   characteristicRef,
@@ -179,11 +180,7 @@ export function deviceCommandRuns(items, { asked, devices }) {
     lampLevels.has(serviceKey(draft.fields.target));
   const runs = new Map();
   for (const item of items) {
-    const { onTarget } = item;
-    item.lampKeptOff =
-      Boolean(onTarget) &&
-      asked.get(nativeTargetKey(onTarget)) === false &&
-      lampOnState(devices.get(onTarget.aId), onTarget)?.value.value === false;
+    item.lampKeptOff = isLampKeptOff(item.onTarget, { asked, devices });
     const run = runs.get(item.draft.fields.target.aId) ?? [];
     run.push(item);
     runs.set(item.draft.fields.target.aId, run);
@@ -192,6 +189,15 @@ export function deviceCommandRuns(items, { asked, devices }) {
     aId,
     items: [...run.filter((item) => !lampOff(item)), ...run.filter(lampOff)],
   }));
+}
+
+// Whether the lamp with this On is off and the call asks for it to be.
+export function isLampKeptOff(onTarget, { asked, devices }) {
+  return (
+    Boolean(onTarget) &&
+    asked.get(nativeTargetKey(onTarget)) === false &&
+    lampOnState(devices.get(onTarget.aId), onTarget)?.value.value === false
+  );
 }
 
 export function isLampLevelZero(draft) {
@@ -251,20 +257,73 @@ export function characteristicRefOf(serial, { aId, sId, cId }) {
   return characteristicRef(serial, aId, sId, cId);
 }
 
-// A lamp of a group as its device read shows it; not read, or without such a
-// characteristic, what it shows is unknown (no value).
-export function groupLamp(serial, { accessory }, target) {
+// A lamp as its device read shows it, for a command of this type; not read,
+// or without such a characteristic, what it shows is unknown (no value).
+// isLit: whether it is on, for a level. isOtherColor: it shines by the color
+// control this type is not of.
+export function shownAsLamp(serial, { accessory }, target, type) {
   let value;
   try {
     ({ value } = inspectedCommandValue(accessory, target).value);
   } catch {}
+  const onTarget = lightLevelOnTarget(accessory, target, type);
+  const mode = colorMode(accessory, target);
   return {
     target,
     ref: characteristicRefOf(serial, target),
     name: deviceCommandName(accessory, target),
     offline: accessory?.online === false,
     value,
+    isLit: onTarget && lampOnState({ accessory }, onTarget)?.value.value,
+    isOtherColor:
+      Boolean(mode) && isLampColor(type) && mode !== COLOR_MODES[type],
   };
+}
+
+// The hub sets a lamp's C_ColorMode by which of its color controls was
+// written last, and keeps the values of the other one
+// (2026-12-23-lamp-levels); 0 is unknown.
+const COLOR_MODES = { Hue: 1, Saturation: 1, ColorTemperature: 2 };
+
+export function isLampColor(type) {
+  return Object.hasOwn(COLOR_MODES, type);
+}
+
+function colorMode(accessory, target) {
+  return lampControl(accessory, target, "C_ColorMode")?.value.value;
+}
+
+function lampControl(accessory, { aId, sId }, type) {
+  const found = accessory?.services
+    ?.find((service) => service.sId === sId)
+    ?.characteristics?.find(({ control }) => control?.type === type);
+  if (!found) return undefined;
+  try {
+    return {
+      target: { aId, sId, cId: found.cId },
+      value: typedNativeValue(found.control.value),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+// The light a color command of this type takes from a lamp that shone by its
+// other color control: that control's values, which undo writes last.
+export function colorBefore(serial, { accessory }, target, type) {
+  const mode = colorMode(accessory, target);
+  if (!mode || !isLampColor(type) || mode === COLOR_MODES[type]) {
+    return undefined;
+  }
+  const controls = Object.keys(COLOR_MODES)
+    .filter((other) => COLOR_MODES[other] === mode)
+    .map((other) => lampControl(accessory, target, other));
+  return controls.length > 0 && controls.every(Boolean)
+    ? controls.map((control) => ({
+        ref: characteristicRefOf(serial, control.target),
+        value: control.value,
+      }))
+    : undefined;
 }
 
 export function deviceCommandsNext(homeRef, commands, reason) {
@@ -377,7 +436,7 @@ export function deviceCommandsResult(homeRef, results, groupReference) {
     results,
     limitations: [
       "observed_value is a read of the device after its commands; it cannot prove the command caused it.",
-      "restore_native_change with group_ref puts back the previous values of this call's commands, each only while its device still shows the value sent; past physical effects are not undone.",
+      "restore_native_change with group_ref puts back the previous values of this call's commands, each only while its device still shows the value sent, and a lamp's level or color only while the lamp is on; past physical effects are not undone.",
     ],
   };
 }

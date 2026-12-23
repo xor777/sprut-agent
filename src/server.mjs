@@ -325,7 +325,7 @@ registerTool(
   {
     title: "Send direct commands to SprutHub devices",
     description:
-      "Writes to the hub. One-shot commands (on/off, brightness, position, setpoint) for one or many devices in one call, with characteristic refs from find_devices. All are checked first: if any is invalid, nothing is sent and each invalid one is listed. Each item reports applied, already_desired, uncertain, conflict, rejected (the hub's reason in rejection) or not_sent, with previous_value. uncertain is not proof that nothing happened: follow that item's next. A lamp group's on/off reaches each of its lamps; lamp_group.unconfirmed names those that did not take it. A command to an offline device (device_offline) is uncertain: tell the owner. group_ref names the whole call: restore_native_change with it puts the previous values back, for a lamp only its on/off.",
+      "Writes to the hub. One-shot commands (on/off, brightness, position, setpoint) for one or many devices in one call, with characteristic refs from find_devices. All are checked first: if any is invalid, nothing is sent and each invalid one is listed. Each item reports applied, already_desired, uncertain, conflict, rejected (the hub's reason in rejection) or not_sent, with previous_value. uncertain is not proof that nothing happened: follow that item's next. A lamp group's command reaches each of its lamps; lamp_group.unconfirmed names those that did not take it. A command to an offline device (device_offline) is uncertain: tell the owner. group_ref names the whole call: restore_native_change with it puts the previous values back, a lamp's level only while it is on.",
     inputSchema: {
       home_ref: z.string().min(1).describe("From home_overview."),
       commands: z

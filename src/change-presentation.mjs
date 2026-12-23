@@ -26,7 +26,7 @@ import {
 } from "./logic-changes.mjs";
 import {
   isNativeValueChange,
-  LAMP_LEVEL_RESTORATION,
+  LAMP_LEVEL_UNDO,
   manualValueChangeObserved,
   nativeIntentDirection,
   nativeValueKind,
@@ -867,13 +867,7 @@ function describedChange(
           },
         }
       : undefined;
-  // A record without lamp_level (from before it, or whose device read was
-  // refused) keeps the answer of its type and baseline: telling a lamp
-  // needs the accessory, which is not read here.
-  const restoration =
-    change.lamp_level === true
-      ? LAMP_LEVEL_RESTORATION
-      : nativeValueRestoration(change);
+  const restoration = nativeValueRestoration(change);
   return {
     status: change.status,
     change_ref: `spruthub-change://native/${change.id}`,
@@ -941,6 +935,9 @@ function describedChange(
     ...(change.lamp_group && !["prepared", "restored"].includes(change.status)
       ? { lamp_group: structuredClone(change.lamp_group) }
       : {}),
+    ...(change.levels_left?.length > 0 && change.status === "restored"
+      ? { levels_left: structuredClone(change.levels_left) }
+      : {}),
     ...unconfirmedLamps(change),
     ...(optionChange
       ? {
@@ -962,6 +959,7 @@ function describedChange(
           : "Restoration is allowed only while the current setting still matches this change."
         : (restoration.limitation?.message ??
           "A runtime command does not provide rollback of physical effects."),
+      ...(change.lamp_level === true ? [LAMP_LEVEL_UNDO] : []),
       // What a write leaves unproven says nothing before it is sent.
       ...(change.status === "prepared"
         ? []
@@ -986,7 +984,7 @@ function describedChange(
 }
 
 // The lamps of a group that did not take its command or its undo: those
-// online can still be sent an on/off themselves.
+// online can still be sent the value themselves.
 function unconfirmedLamps(change) {
   const { unconfirmed = [] } = change.lamp_group ?? {};
   if (change.conflict_reason !== "group_members_not_converged") return {};
@@ -1001,7 +999,7 @@ function unconfirmedLamps(change) {
   const commands = unconfirmed
     .filter((lamp) => !lamp.device_offline)
     .map(({ target_ref }) => ({ target_ref, value }));
-  return change.contract.type === "On" && commands.length > 0
+  return commands.length > 0
     ? { next: deviceCommandsNext(change.home_ref, commands, change.reason) }
     : {};
 }
