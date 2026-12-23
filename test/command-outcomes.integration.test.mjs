@@ -973,6 +973,23 @@ test("a color a lamp keeps but does not shine by is not taken for a color it got
   );
 });
 
+test("undo brings back the white of the lamps that took a color, though one lamp missed it", async (t) => {
+  // Two lamps keep the saturation asked for, so only their light changes.
+  const { hub, client } = await setup(
+    t,
+    shining(2, { ...COLORS, Saturation: [60, 60, 100] }),
+    LAMP_LOGIC,
+  );
+  const before = light(hub);
+  loseWrite(hub, 43, "Saturation");
+  const sent = await send(client, [[groupOf("Saturation"), 60]]);
+  hub.settle();
+  assert.equal(sent.status, "incomplete", JSON.stringify(sent));
+  await undo(client, sent);
+  hub.settle();
+  assert.deepEqual(light(hub), before);
+});
+
 test("«люстру синей, а вторую тёплой» gives each lamp only its own color", async (t) => {
   const { hub, client } = await setup(t, shining(2), LAMP_LOGIC);
   const before = light(hub);
