@@ -49,6 +49,7 @@ const EXPECTED_PREPARE_SCHEMA_KEYS = [
   "position",
   "reason",
   "room_ref",
+  "room_refs",
   "source",
   "sync",
   "target_ref",

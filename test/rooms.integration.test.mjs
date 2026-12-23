@@ -1,0 +1,647 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import {
+  loadHomeFixture,
+  startSimulatedHub,
+} from "./support/simulated-hub.mjs";
+
+// Rooms of the home as the owner asks for them: deleting one with devices in
+// it, the order of the rooms, hiding one, and all of it back.
+
+const projectRoot = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+);
+const HOME_REF = "spruthub://hub/sim-apartment-01";
+const ROOM = {
+  hallway: 1,
+  corridor: 2,
+  living: 3,
+  kitchen: 4,
+  bedroom: 5,
+  nursery: 6, // where the hub puts the devices of a deleted room
+  study: 7,
+  bathroom: 8,
+  balcony: 30,
+};
+const roomRef = (id) => `${HOME_REF}/room/${id}`;
+const accessoryRef = (id) => `${HOME_REF}/accessory/${id}`;
+
+async function setup(t, mutateFixture) {
+  const fixture = await loadHomeFixture("apartment");
+  mutateFixture?.(fixture);
+  const hub = await startSimulatedHub(fixture);
+  const stateDirectory = await mkdtemp(
+    path.join(tmpdir(), "sprut-agent-rooms-"),
+  );
+  const client = new Client({ name: "rooms-test", version: "1.0.0" });
+  await client.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: ["src/server.mjs"],
+      cwd: projectRoot,
+      env: {
+        PATH: process.env.PATH,
+        ...hub.connectionEnv(),
+        SPRUTHUB_TIMEOUT_MS: "1000",
+        SPRUT_AGENT_STATE_DIR: stateDirectory,
+      },
+      stderr: "pipe",
+    }),
+  );
+  t.after(async () => {
+    await client.close();
+    await hub.close();
+    await rm(stateDirectory, { recursive: true, force: true });
+  });
+  return { hub, client };
+}
+
+async function callRaw(client, name, args) {
+  const result = await client.callTool({ name, arguments: args });
+  return {
+    isError: result.isError === true,
+    body: result.structuredContent ?? JSON.parse(result.content[0].text),
+  };
+}
+
+async function call(client, name, args) {
+  const { isError, body } = await callRaw(client, name, args);
+  assert.equal(isError, false, JSON.stringify(body));
+  return body;
+}
+
+async function callError(client, name, args) {
+  const { isError, body } = await callRaw(client, name, args);
+  assert.equal(isError, true, JSON.stringify(body));
+  return body;
+}
+
+const prepare = (client, input) =>
+  call(client, "prepare_native_change", {
+    reason: "Владелец попросил",
+    ...input,
+  });
+const apply = (client, { change_ref: changeRef }) =>
+  call(client, "apply_native_change", { change_ref: changeRef });
+const undo = (client, { change_ref: changeRef }, extra = {}) =>
+  call(client, "restore_native_change", { change_ref: changeRef, ...extra });
+
+async function make(client, input) {
+  const applied = await apply(client, await prepare(client, input));
+  assert.equal(applied.status, "applied", JSON.stringify(applied));
+  return applied;
+}
+
+// The home as the owner sees it: rooms in their order, with their devices.
+function rooms(hub) {
+  return hub.state.rooms
+    .toSorted((left, right) => left.order - right.order)
+    .map(({ id, name, order, visible }) => ({
+      name,
+      order,
+      visible,
+      devices: hub.state.accessories
+        .filter(({ roomId }) => roomId === id)
+        .map(({ name: device }) => device)
+        .toSorted(),
+    }));
+}
+
+const names = (hub) => rooms(hub).map(({ name }) => name);
+const devicesIn = (hub, id) =>
+  hub.state.accessories.filter(({ roomId }) => roomId === id);
+const roomNamed = (hub, name) =>
+  hub.state.rooms.find((room) => room.name === name);
+const sent = (hub, method) =>
+  hub.requests.filter((request) => request.method === method);
+
+const deleteStudy = {
+  operation: "room_delete",
+  target_ref: roomRef(ROOM.study),
+};
+
+test("the overview lists rooms in the owner's order and tells which are hidden", async (t) => {
+  const { client } = await setup(t, (fixture) => {
+    fixture.rooms = fixture.rooms.map((room, index, all) => ({
+      ...room,
+      order: all.length - index,
+      visible: room.id !== ROOM.bathroom,
+    }));
+  });
+  const { rooms: listed } = await call(client, "home_overview", {
+    home_ref: HOME_REF,
+  });
+  assert.deepEqual(
+    listed.map(({ name }) => name),
+    [
+      "Балкон",
+      "Ванная",
+      "Кабинет",
+      "Детская спальня",
+      "Спальня",
+      "Кухня",
+      "Гостиная",
+      "Коридор",
+      "Прихожая",
+    ],
+  );
+  assert.deepEqual(
+    listed.filter(({ hidden }) => hidden).map(({ name }) => name),
+    ["Ванная"],
+  );
+  const bathroom = await call(client, "get_entity", {
+    entity_ref: roomRef(ROOM.bathroom),
+  });
+  assert.equal(bathroom.entity.hidden, true);
+});
+
+test("rooms named are put first in that order, the rest keep theirs, and undo returns the former order", async (t) => {
+  const { hub, client } = await setup(t, (fixture) => {
+    fixture.rooms.find(({ id }) => id === ROOM.corridor).visible = false;
+  });
+  const before = rooms(hub);
+  const prepared = await prepare(client, {
+    operation: "room_order",
+    target_ref: HOME_REF,
+    room_refs: [roomRef(ROOM.kitchen), roomRef(ROOM.living)],
+  });
+  assert.equal(prepared.status, "prepared");
+  assert.deepEqual(hub.writes(), []);
+  const applied = await apply(client, prepared);
+  assert.equal(applied.status, "applied");
+  // As the hub's own web client numbers them: hidden rooms come last.
+  const wanted = [
+    "Кухня",
+    "Гостиная",
+    "Прихожая",
+    "Спальня",
+    "Детская спальня",
+    "Кабинет",
+    "Ванная",
+    "Балкон",
+    "Коридор",
+  ];
+  assert.deepEqual(names(hub), wanted);
+  assert.deepEqual(
+    applied.rooms_after.map(({ name }) => name),
+    wanted,
+  );
+  assert.equal(sent(hub, "room.orders").length, 1);
+
+  const again = await prepare(client, {
+    operation: "room_order",
+    target_ref: HOME_REF,
+    room_refs: [roomRef(ROOM.living)],
+    position: 1,
+  });
+  assert.equal(again.status, "already_desired");
+
+  const undone = await undo(client, applied);
+  assert.equal(undone.status, "restored");
+  assert.deepEqual(rooms(hub), before);
+});
+
+test("an order the owner has changed since is left, and a later change of the agent is undone first", async (t) => {
+  const { hub, client } = await setup(t);
+  const first = await make(client, {
+    operation: "room_order",
+    target_ref: HOME_REF,
+    room_refs: [roomRef(ROOM.balcony)],
+  });
+  const second = await make(client, {
+    operation: "room_order",
+    target_ref: HOME_REF,
+    room_refs: [roomRef(ROOM.kitchen)],
+  });
+  const early = await undo(client, first);
+  assert.equal(early.status, "conflict");
+  assert.equal(early.conflict_reason, "later_owned_change");
+  assert.equal(early.restore_first_change_ref, second.change_ref);
+  assert.equal((await undo(client, second)).status, "restored");
+
+  roomNamed(hub, "Балкон").order = 2;
+  roomNamed(hub, "Прихожая").order = 1;
+  const byHand = rooms(hub);
+  const late = await undo(client, first);
+  assert.equal(late.status, "conflict");
+  assert.equal(late.conflict_reason, "manual_change");
+  assert.deepEqual(rooms(hub), byHand);
+});
+
+test("an order prepared before the owner moved the rooms is not written over theirs", async (t) => {
+  const { hub, client } = await setup(t);
+  const prepared = await prepare(client, {
+    operation: "room_order",
+    target_ref: HOME_REF,
+    room_refs: [roomRef(ROOM.balcony)],
+  });
+  roomNamed(hub, "Кухня").order = 5;
+  roomNamed(hub, "Спальня").order = 4;
+  const applied = await apply(client, prepared);
+  assert.equal(applied.status, "conflict");
+  assert.equal(applied.conflict_reason, "rooms_changed_since");
+  assert.deepEqual(hub.writes(), []);
+});
+
+test("a room is hidden and shown again", async (t) => {
+  const { hub, client } = await setup(t);
+  const hidden = await make(client, {
+    operation: "room_visible",
+    target_ref: roomRef(ROOM.study),
+    value: false,
+  });
+  assert.equal(roomNamed(hub, "Кабинет").visible, false);
+  const { rooms: listed } = await call(client, "home_overview", {
+    home_ref: HOME_REF,
+  });
+  assert.deepEqual(
+    listed.filter((room) => room.hidden).map(({ name }) => name),
+    ["Кабинет"],
+  );
+  assert.equal((await undo(client, hidden)).status, "restored");
+  assert.equal(roomNamed(hub, "Кабинет").visible, true);
+  assert.equal(roomNamed(hub, "Кабинет").name, "Кабинет");
+});
+
+test("a room is deleted with its devices put where the owner said, and undo brings back both", async (t) => {
+  const { hub, client } = await setup(t, (fixture) => {
+    fixture.rooms.find(({ id }) => id === ROOM.study).visible = false;
+  });
+  const before = rooms(hub);
+  const inStudy = devicesIn(hub, ROOM.study).map(({ name }) => name);
+  assert.ok(inStudy.length > 1);
+
+  const prepared = await prepare(client, {
+    ...deleteStudy,
+    room_ref: roomRef(ROOM.bathroom),
+  });
+  assert.equal(prepared.status, "prepared");
+  assert.equal(prepared.next?.tool, "apply_native_change");
+  assert.deepEqual(prepared.devices.map(({ name }) => name).toSorted(), [
+    ...inStudy.toSorted(),
+  ]);
+  assert.equal(prepared.devices_go_to.name, "Ванная");
+  assert.deepEqual(hub.writes(), []);
+
+  const applied = await apply(client, prepared);
+  assert.equal(applied.status, "applied", JSON.stringify(applied));
+  assert.equal(roomNamed(hub, "Кабинет"), undefined);
+  const inBathroom = devicesIn(hub, ROOM.bathroom).map(({ name }) => name);
+  for (const name of inStudy) assert.ok(inBathroom.includes(name), name);
+  assert.ok(applied.devices.every(({ room }) => room.name === "Ванная"));
+
+  const undone = await undo(client, applied);
+  assert.equal(undone.status, "restored", JSON.stringify(undone));
+  assert.deepEqual(rooms(hub), before);
+  assert.equal(undone.recreated_room.name, "Кабинет");
+  assert.equal(
+    undone.recreated_room.ref,
+    roomRef(roomNamed(hub, "Кабинет").id),
+  );
+  const writes = hub.writes().length;
+  assert.equal((await undo(client, applied)).status, "restored");
+  assert.equal(hub.writes().length, writes);
+});
+
+test("without a room named for the devices the owner hears of it first, and the answer tells where the hub put them", async (t) => {
+  const { hub, client } = await setup(t);
+  const before = rooms(hub);
+  const inStudy = devicesIn(hub, ROOM.study);
+  const prepared = await prepare(client, deleteStudy);
+  assert.equal(prepared.status, "prepared");
+  assert.equal(prepared.next, undefined);
+  assert.match(prepared.tell_owner, /room_ref/);
+  const applied = await apply(client, prepared);
+  assert.equal(applied.status, "applied");
+  assert.equal(applied.devices.length, inStudy.length);
+  assert.ok(
+    applied.devices.every(({ room }) => room.name === "Детская спальня"),
+  );
+  assert.deepEqual(sent(hub, "accessory.update"), []);
+  assert.equal((await undo(client, applied)).status, "restored");
+  assert.deepEqual(rooms(hub), before);
+});
+
+test("an empty room is deleted at once", async (t) => {
+  const { hub, client } = await setup(t, (fixture) => {
+    fixture.accessories = fixture.accessories.filter(
+      ({ roomId }) => roomId !== ROOM.balcony,
+    );
+  });
+  const prepared = await prepare(client, {
+    operation: "room_delete",
+    target_ref: roomRef(ROOM.balcony),
+  });
+  assert.equal(prepared.tell_owner, undefined);
+  assert.equal(prepared.next?.tool, "apply_native_change");
+  assert.equal((await apply(client, prepared)).status, "applied");
+  assert.equal(roomNamed(hub, "Балкон"), undefined);
+});
+
+test("undo leaves a device the owner has moved since and names it", async (t) => {
+  const { hub, client } = await setup(t);
+  const [first] = devicesIn(hub, ROOM.study);
+  const applied = await make(client, {
+    ...deleteStudy,
+    room_ref: roomRef(ROOM.bathroom),
+  });
+  first.roomId = ROOM.kitchen;
+  const undone = await undo(client, applied);
+  assert.equal(undone.status, "restored");
+  assert.equal(first.roomId, ROOM.kitchen);
+  assert.deepEqual(
+    undone.devices_left.map(({ ref, reason, room }) => ({
+      ref,
+      reason,
+      room: room.name,
+    })),
+    [
+      {
+        ref: accessoryRef(first.id),
+        reason: "changed_since",
+        room: "Кухня",
+      },
+    ],
+  );
+});
+
+test("a room that got a device, or another name, since the deletion was prepared is not deleted", async (t) => {
+  const { hub, client } = await setup(t);
+  const withNewDevice = await prepare(client, deleteStudy);
+  devicesIn(hub, ROOM.hallway)[0].roomId = ROOM.study;
+  const refused = await apply(client, withNewDevice);
+  assert.equal(refused.status, "conflict");
+  assert.equal(refused.conflict_reason, "room_changed_since");
+
+  const renamed = await prepare(client, deleteStudy);
+  roomNamed(hub, "Кабинет").name = "Мастерская";
+  assert.equal((await apply(client, renamed)).status, "conflict");
+  assert.deepEqual(hub.writes(), []);
+});
+
+test("a deletion that cannot be is refused with what to give", async (t) => {
+  const { hub, client } = await setup(t);
+  const missing = await callError(client, "prepare_native_change", {
+    operation: "room_delete",
+    target_ref: roomRef(999),
+    reason: "Нет такой",
+  });
+  assert.equal(missing.error.code, "room_not_found");
+  const itself = await callError(client, "prepare_native_change", {
+    ...deleteStudy,
+    room_ref: roomRef(ROOM.study),
+    reason: "Туда же",
+  });
+  assert.equal(itself.error.code, "invalid_native_value");
+  assert.ok(itself.contract);
+  const nowhere = await callError(client, "prepare_native_change", {
+    ...deleteStudy,
+    room_ref: roomRef(999),
+    reason: "В никуда",
+  });
+  assert.equal(nowhere.error.code, "room_not_found");
+  const twice = await callError(client, "prepare_native_change", {
+    operation: "room_order",
+    target_ref: HOME_REF,
+    room_refs: [roomRef(ROOM.study), roomRef(ROOM.study)],
+    reason: "Дважды",
+  });
+  assert.equal(twice.error.code, "invalid_native_value");
+  assert.deepEqual(hub.writes(), []);
+});
+
+test("a deletion whose answer or whose moves are lost is finished by the same call", async (t) => {
+  const { hub, client } = await setup(t);
+  const inStudy = devicesIn(hub, ROOM.study).map(({ id }) => id);
+  const prepared = await prepare(client, {
+    ...deleteStudy,
+    room_ref: roomRef(ROOM.bathroom),
+  });
+  // The request never reached the hub: nothing changed, and it says so.
+  hub.loseNext("room.delete");
+  const lost = await apply(client, prepared);
+  assert.equal(lost.status, "uncertain");
+  assert.ok(roomNamed(hub, "Кабинет"));
+  assert.equal(lost.next.tool, "apply_native_change");
+
+  // Done with the answer lost, then a move lost.
+  hub.state.faults.droppedReply.push({ method: "room.delete" });
+  hub.loseNext("accessory.update");
+  const partly = await apply(client, prepared);
+  assert.equal(partly.status, "uncertain", JSON.stringify(partly));
+  assert.equal(partly.next.tool, "apply_native_change");
+  assert.equal(partly.devices_left.length, 1);
+  assert.equal(sent(hub, "room.delete").length, 2);
+
+  const read = await call(client, "get_native_change", {
+    change_ref: prepared.change_ref,
+  });
+  assert.equal(read.status, "uncertain");
+  assert.equal(sent(hub, "accessory.update").length, inStudy.length);
+
+  const done = await apply(client, prepared);
+  assert.equal(done.status, "applied");
+  assert.equal(sent(hub, "room.delete").length, 2);
+  for (const id of inStudy) {
+    assert.equal(
+      hub.state.accessories.find((device) => device.id === id).roomId,
+      ROOM.bathroom,
+    );
+  }
+});
+
+test("an undo stopped half way is finished by the same call, and never makes two rooms", async (t) => {
+  const { hub, client } = await setup(t);
+  const before = rooms(hub);
+  const applied = await make(client, {
+    ...deleteStudy,
+    room_ref: roomRef(ROOM.bathroom),
+  });
+  // The hub made the room, its answer was lost: it may be the owner's own.
+  hub.state.faults.droppedReply.push({ method: "room.create" });
+  const unknown = await undo(client, applied);
+  assert.equal(unknown.status, "uncertain");
+  assert.equal(unknown.candidate_rooms.length, 1);
+  assert.equal(unknown.candidate_rooms[0].name, "Кабинет");
+  assert.equal((await undo(client, applied)).status, "uncertain");
+  assert.equal(sent(hub, "room.create").length, 1);
+
+  // The room is not there after all: asked on purpose, it is made again.
+  hub.state.rooms = hub.state.rooms.filter(({ name }) => name !== "Кабинет");
+  assert.equal((await undo(client, applied)).status, "uncertain");
+  hub.loseNext("accessory.update");
+  const partly = await undo(client, applied, { resend_unconfirmed: true });
+  assert.equal(partly.status, "uncertain", JSON.stringify(partly));
+  assert.equal(partly.next.tool, "restore_native_change");
+  assert.equal(sent(hub, "room.create").length, 2);
+  const done = await undo(client, applied);
+  assert.equal(done.status, "restored", JSON.stringify(done));
+  assert.equal(sent(hub, "room.create").length, 2);
+  assert.deepEqual(rooms(hub), before);
+});
+
+test("a deletion stopped after the room went is undone too", async (t) => {
+  const { hub, client } = await setup(t);
+  const before = rooms(hub);
+  const prepared = await prepare(client, {
+    ...deleteStudy,
+    room_ref: roomRef(ROOM.bathroom),
+  });
+  hub.loseNext("accessory.update");
+  assert.equal((await apply(client, prepared)).status, "uncertain");
+  const undone = await undo(client, prepared);
+  assert.equal(undone.status, "restored", JSON.stringify(undone));
+  assert.deepEqual(rooms(hub), before);
+});
+
+test("a refused deletion changes nothing, a device the hub refuses to move is named", async (t) => {
+  const { hub, client } = await setup(t);
+  const before = rooms(hub);
+  const prepared = await prepare(client, {
+    ...deleteStudy,
+    room_ref: roomRef(ROOM.bathroom),
+  });
+  hub.refuseNext("room.delete", { code: -32000, message: "busy" });
+  const refused = await callError(client, "apply_native_change", {
+    change_ref: prepared.change_ref,
+  });
+  assert.equal(refused.hub_effect, "not_applied");
+  assert.deepEqual(rooms(hub), before);
+
+  hub.refuseNext("accessory.update", { code: -32000, message: "busy" });
+  const applied = await apply(client, prepared);
+  assert.equal(applied.status, "applied");
+  assert.equal(applied.devices_left.length, 1);
+  assert.equal(applied.devices_left[0].reason, "hub_refused");
+  assert.equal(applied.devices_left[0].room.name, "Детская спальня");
+});
+
+test("a request that moved the devices, then deleted the room is undone as a whole", async (t) => {
+  const { hub, client } = await setup(t);
+  const before = rooms(hub);
+  const reason = "Кабинета больше нет, всё в ванную";
+  const refs = [];
+  const step = async (input) =>
+    refs.push((await make(client, { reason, ...input })).change_ref);
+  await step({
+    operation: "room_name",
+    target_ref: roomRef(ROOM.study),
+    value: "Мастерская",
+  });
+  await step({
+    operation: "room_order",
+    target_ref: HOME_REF,
+    room_refs: [roomRef(ROOM.study)],
+  });
+  for (const { id } of devicesIn(hub, ROOM.study)) {
+    await step({
+      operation: "accessory_placement",
+      target_ref: accessoryRef(id),
+      room_ref: roomRef(ROOM.bathroom),
+    });
+  }
+  await step({ ...deleteStudy });
+  const undone = await call(client, "restore_native_change", {
+    change_refs: refs,
+  });
+  assert.equal(undone.status, "ok", JSON.stringify(undone));
+  assert.deepEqual(rooms(hub), before);
+});
+
+test("a move out of a room that the agent has deleted since names the deletion to undo first", async (t) => {
+  const { hub, client } = await setup(t);
+  const [device] = devicesIn(hub, ROOM.study);
+  const moved = await make(client, {
+    operation: "accessory_placement",
+    target_ref: accessoryRef(device.id),
+    room_ref: roomRef(ROOM.kitchen),
+  });
+  const deleted = await make(client, {
+    ...deleteStudy,
+    room_ref: roomRef(ROOM.bathroom),
+  });
+  const early = await undo(client, moved);
+  assert.equal(early.status, "conflict");
+  assert.equal(early.conflict_reason, "later_owned_change");
+  assert.equal(early.restore_first_change_ref, deleted.change_ref);
+});
+
+test("a room the agent created is still deleted by undo after it was moved in the order or hidden", async (t) => {
+  const { hub, client } = await setup(t);
+  const created = await make(client, {
+    operation: "room_create",
+    target_ref: HOME_REF,
+    name: "Мастерская",
+  });
+  const room = roomNamed(hub, "Мастерская");
+  await make(client, {
+    operation: "room_order",
+    target_ref: HOME_REF,
+    room_refs: [roomRef(room.id)],
+  });
+  room.visible = false;
+  assert.equal(
+    (
+      await call(client, "get_native_change", {
+        change_ref: created.change_ref,
+      })
+    ).status,
+    "applied",
+  );
+  assert.equal((await undo(client, created)).status, "restored");
+  assert.equal(roomNamed(hub, "Мастерская"), undefined);
+});
+
+test("a saved point of the home takes back a hidden and a deleted room", async (t) => {
+  const { hub, client } = await setup(t);
+  const before = rooms(hub);
+  const point = await call(client, "configuration_point", {
+    scope: "home",
+    note: "До комнат",
+  });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  await make(client, { ...deleteStudy, room_ref: roomRef(ROOM.bathroom) });
+  roomNamed(hub, "Кухня").visible = false;
+  const { restore_plan: plan } = await call(client, "configuration_point", {
+    point_ref: point.point_ref,
+    compare: true,
+    plan_restore: true,
+    max_bytes: 32_768,
+  });
+  assert.deepEqual(plan.not_restorable, []);
+  for (const { tool, arguments: args } of plan.undo_agent_changes) {
+    assert.equal((await call(client, tool, args)).status, "ok");
+  }
+  for (const { arguments: args } of plan.reapply_from_point) {
+    await make(client, args);
+  }
+  assert.deepEqual(rooms(hub), before);
+});
+
+test("history names what was done to which room", async (t) => {
+  const { client } = await setup(t);
+  await make(client, { ...deleteStudy, room_ref: roomRef(ROOM.bathroom) });
+  await make(client, {
+    operation: "room_order",
+    target_ref: HOME_REF,
+    room_refs: [roomRef(ROOM.kitchen)],
+  });
+  const { changes } = await call(client, "get_native_change", {
+    entity_ref: roomRef(ROOM.study),
+  });
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].name, "Кабинет");
+  assert.equal(changes[0].restore_supported, true);
+  const all = await call(client, "get_native_change", {});
+  assert.deepEqual(
+    all.changes.map(({ operation }) => operation),
+    ["room_order", "room_delete"],
+  );
+});

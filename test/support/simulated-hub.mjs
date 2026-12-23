@@ -97,11 +97,15 @@ export const METHOD_EVIDENCE = {
   ],
   "room.delete": [
     OBSERVED,
-    "2026-09-24-live-conformance-2: an empty created room deleted, its absence read back",
+    "2026-09-24-live-conformance-2: an empty created room deleted, its absence read back; 2026-12-23-rooms: the devices of a deleted room move to room 6, the other rooms keep their order",
   ],
   "room.update": [
     OBSERVED,
-    "{id, name}: a rename and its restore read back (2026-09-24-live-conformance-3, step 1b); {id, visible} is sent by the web client (2026-09-24-web-client-evidence) and was not sent live",
+    "{id, name}: a rename and its restore read back (2026-09-24-live-conformance-3, step 1b); {id, visible}: 2026-12-23-rooms, without an event",
+  ],
+  "room.orders": [
+    OBSERVED,
+    "2026-12-23-rooms: only the rooms sent change, an unknown id is passed over, no event",
   ],
   "accessory.list": [
     OBSERVED,
@@ -1986,7 +1990,7 @@ const HANDLERS = {
     const room = {
       id: nextId(state.rooms.map(({ id }) => id)),
       name: storedName(name, "Room name is required"),
-      order: state.rooms.length + 1,
+      order: Math.max(0, ...state.rooms.map(({ order }) => order ?? 0)) + 1,
       visible: true,
     };
     state.rooms.push(room);
@@ -1995,10 +1999,41 @@ const HANDLERS = {
   },
   "room.delete": (state, { id }) => {
     const at = state.rooms.findIndex((room) => room.id === id);
-    if (at < 0) throw notFound(`Room ${id}`);
+    if (at < 0) throw notFound("Комната уже не существует");
+    const moved = state.accessories.filter(({ roomId }) => roomId === id);
+    const fallback = state.rooms.find(
+      (room) => room.id === VIRTUAL_FALLBACK_ROOM_ID && room.id !== id,
+    );
+    if (moved.length > 0 && !fallback) {
+      // Where the hub would put them then was not tried.
+      throw new SimulatorError(-32601, "Unmodelled room deletion");
+    }
     state.rooms.splice(at, 1);
+    for (const accessory of moved) accessory.roomId = fallback.id;
+    if (moved.length > 0) {
+      state.emitAfterReply?.({
+        accessory: {
+          event: "EVENT_UPDATE",
+          accessories: moved.map((accessory) => ({
+            id: accessory.id,
+            roomId: fallback.id,
+          })),
+        },
+      });
+      emitRooms(state, "EVENT_UPDATE", [fallback]);
+    }
     emitRooms(state, "EVENT_REMOVE", [{ id }]);
     return {};
+  },
+  "room.orders": (state, { orders }) => {
+    const applied = [];
+    for (const { id, order } of orders) {
+      const room = state.rooms.find((candidate) => candidate.id === id);
+      if (!room) continue;
+      room.order = order;
+      applied.push({ id, order });
+    }
+    return applied.length > 0 ? { orders: applied } : { orders: {} };
   },
   // RoomUpdateRequest {id, name, visible}: only the sent fields change.
   "room.update": (state, input) => {
@@ -2015,7 +2050,7 @@ const HANDLERS = {
       }
       room.visible = input.visible;
     }
-    emitRooms(state, "EVENT_UPDATE", [room]);
+    if (Object.hasOwn(input, "name")) emitRooms(state, "EVENT_UPDATE", [room]);
     return {};
   },
 
