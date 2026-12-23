@@ -973,6 +973,31 @@ test("a color a lamp keeps but does not shine by is not taken for a color it got
   );
 });
 
+test("«люстру синей, а вторую тёплой» gives each lamp only its own color", async (t) => {
+  const { hub, client } = await setup(t, shining(2), LAMP_LOGIC);
+  const before = light(hub);
+  const warm = lampOn(42).replace(
+    /\d+$/,
+    LAMP_CHARACTERISTICS.ColorTemperature,
+  );
+  const sent = await send(client, [
+    [warm, 400],
+    [groupOf("Hue"), 240],
+    [groupOf("Saturation"), 60],
+  ]);
+  hub.settle();
+  assert.equal(sent.status, "ok", JSON.stringify(sent));
+  assert.deepEqual(light(hub), [
+    [240, 60, 370, 1],
+    [...before[1].slice(0, 2), 400, 2],
+    [240, 60, 300, 1],
+  ]);
+  const restored = await undo(client, sent);
+  hub.settle();
+  assert.equal(restored.status, "ok", JSON.stringify(restored));
+  assert.deepEqual(light(hub), before);
+});
+
 test("the color of a lamp undo left off can be put back once it is on", async (t) => {
   const { hub, client } = await setup(t, shining(2), LAMP_LOGIC);
   const before = light(hub);
