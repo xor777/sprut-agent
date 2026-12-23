@@ -835,6 +835,18 @@ test("undo of a group's brightness turns off the lamps it lit and dims back the 
     "Лампа люстры 1 / Свет",
     "Лампа люстры 3 / Свет",
   ]);
+
+  // This undo is over, so what they had is for the agent to send once the
+  // owner turns them on.
+  const { levels_left: left } = restored.results.find(
+    (item) => item.levels_left,
+  );
+  for (const aId of [41, 43]) setLamp(hub, aId, true);
+  await send(
+    client,
+    left.map(({ target_ref, previous_value }) => [target_ref, previous_value]),
+  );
+  assert.deepEqual(lampValues(hub, "Brightness"), [80, 80, 80]);
 });
 
 test("undo of a group's brightness does not light the lamp the owner has turned off since", async (t) => {
