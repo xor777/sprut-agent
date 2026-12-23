@@ -3231,6 +3231,7 @@ test("ready values asked for are buttons of the remote and leave nothing on the 
     "Холодный|Самый холодный",
     "Обновить",
   ]);
+  assert.doesNotMatch(bot.html(), /<p><\/p>/, "no empty line in between");
   const lit = () =>
     [...bot.html().matchAll(/style="success"[^>]*>([^<]*)</g)].map(
       ([, text]) => text,
