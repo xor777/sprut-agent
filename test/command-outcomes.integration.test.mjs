@@ -944,13 +944,13 @@ for (const [name, mode, commands] of [
   });
 }
 
-test("a color undo whose answer was lost midway is finished by undoing again", async (t) => {
+test("a color undo the hub lost for a lamp is finished by undoing again", async (t) => {
   for (const target of [groupOf("Hue"), lampColor(41, "Hue")]) {
     const { hub, client } = await setup(t, shining(2), LAMP_LOGIC);
     const before = light(hub);
     const sent = await send(client, [[target, 240]]);
     hub.settle();
-    loseWrite(hub, 41, "Hue", { applied: true });
+    loseWrite(hub, 41, "ColorTemperature");
     const first = await undo(client, sent);
     hub.settle();
     assert.equal(first.status, "incomplete", JSON.stringify(first));

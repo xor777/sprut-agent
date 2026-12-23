@@ -3,6 +3,7 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rm,
   writeFile,
@@ -1331,45 +1332,32 @@ test("query uses whole-word fallback for stopwords/single chars and preserves nu
 });
 
 test("applied_only includes synthetic lamp-On conflict and excludes restored hub-refused not_owned records", async (t) => {
-  const { hub, client } = await setup(t, {
-    faults: { lampLogic: [{ aId: 15, sId: 13 }] },
-  });
+  const { hub, client, stateDirectory } = await setup(t);
 
-  // 1. Switch lamp 15 off, then set Brightness=60 so the lamp switches On
-  //    (creating a synthetic caused_by_change_id record with native_write_sent=false).
-  await callOk(client, "send_device_commands", {
+  // 1. A lamp's On that a level switched, as journals up to 0.14.0 hold it: a
+  //    record of its own, for which no command was sent.
+  const lampOnCmd = await callOk(client, "send_device_commands", {
     home_ref: HOME_REF,
     commands: [
       {
         target_ref: `${HOME_REF}/accessory/15/service/13/characteristic/14`,
-        value: false,
-      },
-    ],
-    reason: "Выключить люстру перед яркостью",
-  });
-  const brightnessCmd = await callOk(client, "send_device_commands", {
-    home_ref: HOME_REF,
-    commands: [
-      {
-        target_ref: `${HOME_REF}/accessory/15/service/13/characteristic/15`,
-        value: 60,
+        value: true,
       },
     ],
     reason: "Задать яркость выключенной люстре",
   });
-  const brightnessRef = brightnessCmd.results[0].change_ref;
-
-  // Locate the synthetic lamp-On change caused by the brightness write.
-  const allAfterLamp = await callOk(client, "get_native_change", { limit: 50 });
-  const syntheticOnSummary = allAfterLamp.changes.find(
-    (entry) =>
-      entry.operation === "characteristic_value" &&
-      entry.target_ref ===
-        `${HOME_REF}/accessory/15/service/13/characteristic/14` &&
-      entry.change_ref !== brightnessRef &&
-      entry.reason === "Задать яркость выключенной люстре",
+  const syntheticOnSummary = lampOnCmd.results[0];
+  const syntheticId = syntheticOnSummary.change_ref.split("/").at(-1);
+  const [journalName] = (await readdir(stateDirectory)).filter((file) =>
+    file.endsWith(".json"),
   );
-  assert.ok(syntheticOnSummary, "expected synthetic lamp-On change in journal");
+  const journalFile = path.join(stateDirectory, journalName);
+  const journal = JSON.parse(await readFile(journalFile, "utf8"));
+  Object.assign(journal.changes[syntheticId], {
+    native_write_sent: false,
+    caused_by_change_id: "0123456789abcdef01234567",
+  });
+  await writeFile(journalFile, JSON.stringify(journal));
 
   // Apply a later command to the same On characteristic, then attempt restore on the synthetic record.
   await callOk(client, "send_device_commands", {
