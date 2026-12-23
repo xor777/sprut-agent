@@ -363,6 +363,12 @@ function assertLevelLeft(item) {
   assert.equal(item.next, undefined);
 }
 
+// A lamp a level was sent to while it was off: off again, at that level.
+function assertLitLampOff(item) {
+  assert.equal(item.status, "restored", JSON.stringify(item));
+  assert.equal(item.levels_left?.length, 1, JSON.stringify(item));
+}
+
 test("«приглуши торшер и прикрой шторы», then «верни как было», puts back the curtains and the lamp's level", async (t) => {
   const { hub, client } = await setup(t, LAMP_LOGIC);
   const sent = await command(
@@ -710,12 +716,7 @@ test("a level alone that switched an off lamp on is undone to off, its level lef
   const restored = await call(client, "restore_native_change", {
     change_ref: sent.group_ref,
   });
-  assert.equal(restored.summary.total, 2);
-  assertLevelLeft(itemFor(restored, sent.results[0].change_ref));
-  const on = restored.results.find(({ type }) => type === "On");
-  assert.equal(on.status, "restored", JSON.stringify(on));
-  assert.equal(on.sent, true);
-  assert.deepEqual(on.value, { from: true, to: false });
+  assertLitLampOff(itemFor(restored, sent.results[0].change_ref));
   assert.deepEqual(valueWritesSince(hub, before), [["17.14", false]]);
   assert.equal(currentValue(hub, STRIP_ON), false);
   assert.equal(currentValue(hub, STRIP_LEVEL), 40);
@@ -736,7 +737,7 @@ test("a level stored on an off lamp without lamp logic is not written back", asy
   const restored = await call(client, "restore_native_change", {
     change_ref: sent.group_ref,
   });
-  assertLevelLeft(itemFor(restored, sent.results[0].change_ref));
+  assertLitLampOff(itemFor(restored, sent.results[0].change_ref));
   assert.deepEqual(valueWritesSince(hub, before), []);
   assert.equal(currentValue(hub, STRIP_ON), false);
   assert.equal(currentValue(hub, STRIP_LEVEL), 40);

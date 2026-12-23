@@ -880,15 +880,25 @@ function shining(mode, values = COLORS) {
     return fixture;
   };
 }
+// What each lamp shines by and at; it also keeps the other control's values.
 const light = (hub) =>
-  LAMPS.map((aId) =>
-    [
-      LAMP_CHARACTERISTICS.Hue,
-      LAMP_CHARACTERISTICS.Saturation,
-      LAMP_CHARACTERISTICS.ColorTemperature,
-      COLOR_MODE,
-    ].map((cId) => shown(hub, aId, cId)),
-  );
+  LAMPS.map((aId) => {
+    const mode = shown(hub, aId, COLOR_MODE);
+    const types = mode === 1 ? ["Hue", "Saturation"] : ["ColorTemperature"];
+    return [
+      mode,
+      ...types.map((type) => shown(hub, aId, LAMP_CHARACTERISTICS[type])),
+    ];
+  });
+const lampColor = (aId, type) =>
+  `${homeRef}/accessory/${aId}/service/13/characteristic/${LAMP_CHARACTERISTICS[type]}`;
+const byHand = (hub, aId, type, value) =>
+  hub.changeByHand({
+    aId,
+    sId: 13,
+    cId: LAMP_CHARACTERISTICS[type],
+    value: { [type === "Hue" ? "doubleValue" : "intValue"]: value },
+  });
 // The hub loses the write of this value to a lamp, or only its answer.
 function loseWrite(hub, aId, type, { applied = false } = {}) {
   hub.state.faults.droppedReply.push({
@@ -923,7 +933,7 @@ for (const [name, mode, commands] of [
     hub.settle();
     assert.equal(sent.status, "ok", JSON.stringify(sent));
     assert.deepEqual(
-      light(hub).map((values) => values[3]),
+      light(hub).map(([shinesBy]) => shinesBy),
       LAMPS.map(() => 3 - mode),
     );
 
@@ -935,10 +945,7 @@ for (const [name, mode, commands] of [
 }
 
 test("a color undo whose answer was lost midway is finished by undoing again", async (t) => {
-  for (const target of [
-    groupOf("Hue"),
-    lampOn(41).replace(/\d+$/, LAMP_CHARACTERISTICS.Hue),
-  ]) {
+  for (const target of [groupOf("Hue"), lampColor(41, "Hue")]) {
     const { hub, client } = await setup(t, shining(2), LAMP_LOGIC);
     const before = light(hub);
     const sent = await send(client, [[target, 240]]);
@@ -989,21 +996,17 @@ test("undo brings back the white of the lamps that took a color, though one lamp
 test("«люстру синей, а вторую тёплой» gives each lamp only its own color", async (t) => {
   const { hub, client } = await setup(t, shining(2), LAMP_LOGIC);
   const before = light(hub);
-  const warm = lampOn(42).replace(
-    /\d+$/,
-    LAMP_CHARACTERISTICS.ColorTemperature,
-  );
   const sent = await send(client, [
-    [warm, 400],
+    [lampColor(42, "ColorTemperature"), 400],
     [groupOf("Hue"), 240],
     [groupOf("Saturation"), 60],
   ]);
   hub.settle();
   assert.equal(sent.status, "ok", JSON.stringify(sent));
   assert.deepEqual(light(hub), [
-    [240, 60, 370, 1],
-    [...before[1].slice(0, 2), 400, 2],
-    [240, 60, 300, 1],
+    [1, 240, 60],
+    [2, 400],
+    [1, 240, 60],
   ]);
   const restored = await undo(client, sent);
   hub.settle();
@@ -1049,17 +1052,32 @@ test("a group's undo that lost a lamp is finished by undoing again, also when th
   assert.deepEqual(lampValues(hub, "Brightness"), own);
 });
 
-test("a lamp turned off after a command nobody could check is not lit by its undo", async (t) => {
-  const { hub, client } = await setup(t, levels({ Brightness: [80, 20, 55] }), {
-    faults: { ...LAMP_LOGIC.faults, droppedReply: [] },
-  });
+// What a result offers, as an agent follows it: the check first, then what
+// the check offers.
+async function follow(hub, client, { next }) {
+  for (let step = 0; next && step < 3; step += 1) {
+    const answer = await call(client, next.tool, next.arguments);
+    hub.settle();
+    next = answer.next ?? answer.results?.[0].next;
+  }
+}
+
+// A command to lamp 41 whose answer and read back both fail.
+async function sendUnread(hub, client, wanted) {
   loseWrite(hub, 41, "Brightness", { applied: true });
-  const sending = send(client, [[lampLevel(41), 30]]);
+  const sending = send(client, [wanted]);
   while (!valueWrites(hub).includes(41)) {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   hub.refuseNext("accessory.get", { code: -32603, message: "busy" });
-  const sent = await sending;
+  return sending;
+}
+
+test("a lamp turned off after a command nobody could check is not lit by its undo", async (t) => {
+  const { hub, client } = await setup(t, levels({ Brightness: [80, 20, 55] }), {
+    faults: { ...LAMP_LOGIC.faults, droppedReply: [] },
+  });
+  const sent = await sendUnread(hub, client, [lampLevel(41), 30]);
   assert.equal(sent.results[0].status, "uncertain", JSON.stringify(sent));
 
   setLamp(hub, 41, false);
@@ -1067,6 +1085,109 @@ test("a lamp turned off after a command nobody could check is not lit by its und
   hub.settle();
   assert.deepEqual(lampsOn(hub), [false, true, true]);
   assert.equal(restored.status, "incomplete", JSON.stringify(restored));
+});
+
+test("a lamp lit by a level nobody could check is turned off by its undo", async (t) => {
+  const { hub, client } = await setup(t, chandelier({ group: false }), {
+    faults: { ...LAMP_LOGIC.faults, droppedReply: [] },
+  });
+  const sent = await sendUnread(hub, client, [lampLevel(41), 30]);
+  assert.equal(shown(hub, 41, LAMP_CHARACTERISTICS.On), true);
+  await undo(client, sent);
+  hub.settle();
+  assert.deepEqual(lampsOn(hub), [false, false, false]);
+});
+
+test("a second undo touches only the lamps the first left off", async (t) => {
+  const { hub, client } = await setup(
+    t,
+    levels({ Brightness: [80, 20, 55] }),
+    LAMP_LOGIC,
+  );
+  const sent = await send(client, [[groupOf("Brightness"), 30]]);
+  hub.settle();
+  setLamp(hub, 41, false);
+  await undo(client, sent);
+  hub.settle();
+  byHand(hub, 42, "Brightness", 30);
+  setLamp(hub, 41, true);
+  await undo(client, sent);
+  hub.settle();
+  assert.deepEqual(lampValues(hub, "Brightness"), [80, 30, 55]);
+});
+
+test("a color the owner picks after the agent's stays, though the lamp kept it before", async (t) => {
+  const { hub, client } = await setup(t, shining(2), LAMP_LOGIC);
+  const sent = await send(client, [[lampColor(41, "Hue"), 240]]);
+  byHand(hub, 41, "Hue", 30);
+  await undo(client, sent);
+  hub.settle();
+  assert.deepEqual(light(hub)[0], [1, 30, 100]);
+});
+
+test("undo brings back the white of a lamp that took only the second half of a color", async (t) => {
+  const { hub, client } = await setup(t, shining(2), LAMP_LOGIC);
+  const before = light(hub);
+  loseWrite(hub, 41, "Hue");
+  const sent = await send(client, [
+    [lampColor(41, "Hue"), 240],
+    [lampColor(41, "Saturation"), 60],
+  ]);
+  hub.settle();
+  await undo(client, sent);
+  hub.settle();
+  assert.deepEqual(light(hub), before);
+});
+
+test("a lamp left in a color it kept before is still told as left", async (t) => {
+  const { hub, client } = await setup(t, shining(2), LAMP_LOGIC);
+  const sent = await send(client, [[lampColor(41, "Hue"), 30]]);
+  setLamp(hub, 41, false);
+  const restored = await undo(client, sent);
+  assert.equal(restored.status, "incomplete", JSON.stringify(restored));
+});
+
+test("a prepared command is undone to the light the lamp had when it was applied", async (t) => {
+  const { hub, client } = await setup(t, shining(2), LAMP_LOGIC);
+  const prepared = await call(client, "prepare_native_change", {
+    operation: "characteristic_value",
+    target_ref: groupOf("Hue"),
+    value: 240,
+    reason: "Синий",
+  });
+  byHand(hub, 41, "ColorTemperature", 250);
+  await call(client, "apply_native_change", {
+    change_ref: prepared.change_ref,
+  });
+  hub.settle();
+  assert.equal(light(hub)[0][0], 1);
+  await call(client, "restore_native_change", {
+    change_ref: prepared.change_ref,
+  });
+  hub.settle();
+  assert.deepEqual(light(hub)[0], [2, 250]);
+});
+
+test("a level sent again beside the lamp's off is not offered in a way that lights it", async (t) => {
+  for (const [target, off] of [
+    [groupOf("Brightness"), GROUP_ON],
+    [lampLevel(42), lampOn(42)],
+  ]) {
+    const { hub, client } = await setup(
+      t,
+      levels({ Brightness: [80, 20, 55] }),
+      LAMP_LOGIC,
+    );
+    loseWrite(hub, 42, "Brightness");
+    await send(client, [[target, 30]]);
+    const sent = await send(client, [
+      [target, 30],
+      [off, false],
+    ]);
+    hub.settle();
+    await follow(hub, client, sent.results[0]);
+    assert.equal(shown(hub, 42, LAMP_CHARACTERISTICS.On), false);
+  }
 });
 
 test("the call offered for a lamp that missed a level does not light the lamp the owner asked off", async (t) => {
@@ -1087,13 +1208,7 @@ test("the call offered for a lamp that missed a level does not light the lamp th
     group.lamp_group.unconfirmed.map(({ name }) => name),
     ["Лампа люстры 2 / Свет"],
   );
-  // As an agent follows it: the check first, then what the check offers.
-  let { next } = group;
-  for (let step = 0; next && step < 3; step += 1) {
-    const answer = await call(client, next.tool, next.arguments);
-    hub.settle();
-    next = answer.next ?? answer.results?.[0].next;
-  }
+  await follow(hub, client, group);
   assert.deepEqual(lampsOn(hub), [true, false, true]);
 });
 
@@ -1145,13 +1260,16 @@ test("undo of a prepared brightness turns off the lamps it lit", async (t) => {
     assert.deepEqual(lampsOn(hub), [false, on.includes(42), false]);
     assert.equal(shown(hub, 42, LAMP_CHARACTERISTICS.Brightness), 80);
 
-    setLamp(hub, 41, true);
-    await call(client, "restore_native_change", {
-      change_ref: applied.change_ref,
-    });
-    hub.settle();
-    assert.equal(shown(hub, 41, LAMP_CHARACTERISTICS.On), true);
-    assert.equal(shown(hub, 41, LAMP_CHARACTERISTICS.Brightness), 80);
+    // On again one after another, they are the owner's: they stay on.
+    for (const aId of target === lampLevel(41) ? [41] : [41, 43]) {
+      setLamp(hub, aId, true);
+      await call(client, "restore_native_change", {
+        change_ref: applied.change_ref,
+      });
+      hub.settle();
+      assert.equal(shown(hub, aId, LAMP_CHARACTERISTICS.On), true);
+      assert.equal(shown(hub, aId, LAMP_CHARACTERISTICS.Brightness), 80);
+    }
   }
 });
 
