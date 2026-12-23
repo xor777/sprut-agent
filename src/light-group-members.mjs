@@ -212,10 +212,11 @@ export function lampGroupState(change, lamps, shown) {
 // The same for the undo of a command to the lamps of a group, or of a lamp's
 // own level: what each lamp still needs to be as before. A level is written
 // back only to a lamp that is on, as it would light one that is off
-// (levelsLeft). A color is back once the lamp shines again by the control it
-// had (color_before); one that shines by the other control now has been
-// changed since. A lamp not read may still have the command: writing back an
-// on/off it has already changes nothing.
+// (levelsLeft: once the others are back, only its previous_value is told). A
+// color is back once the lamp shines again by the control it had
+// (color_before); one that shines by the other control now has been changed
+// since. A lamp not read may still have the command: writing back an on/off
+// it has already changes nothing.
 export function lampUndoState(change, lamps, shown) {
   const { type } = change.contract;
   const requested = change.requested_value;
@@ -247,7 +248,10 @@ export function lampUndoState(change, lamps, shown) {
         lamp.before !== undefined &&
         (type === "On" || lamp.isLit === true),
     ),
-    levelsLeft: levelsLeft.map((lamp) => shownLamp(lamp, lamp.value)),
+    levelsLeft: levelsLeft.map((lamp) => ({
+      ...shownLamp(lamp, lamp.value),
+      previous_value: lamp.before,
+    })),
     lamp_group: publicLamps(
       lamps,
       rest.filter((lamp) => lamp.offline || !isBack(lamp)),
