@@ -812,7 +812,6 @@ test("«включи люстру на 40%, кроме второй» leaves the
   assert.deepEqual(lampsOn(hub), [false, false, false]);
 });
 
-const asCommand = ({ target_ref, value }) => [target_ref, value];
 const leftLamps = ({ results }) =>
   results.flatMap(({ levels_left: left = [] }) => left.map(({ name }) => name));
 
@@ -837,16 +836,13 @@ test("undo of a group's brightness turns off the lamps it lit and dims back the 
     "Лампа люстры 3 / Свет",
   ]);
 
-  // This undo is over, so what they had is for the agent to send once the
-  // owner turns them on.
-  const { levels_left: left } = restored.results.find(
-    (item) => item.levels_left,
-  );
+  // On again, they are the owner's: undoing again leaves them on and puts
+  // back what they had.
   for (const aId of [41, 43]) setLamp(hub, aId, true);
-  await send(
-    client,
-    left.flatMap(({ put_back: back }) => back.map(asCommand)),
-  );
+  const again = await undo(client, sent);
+  hub.settle();
+  assert.equal(again.status, "ok", JSON.stringify(again));
+  assert.deepEqual(lampsOn(hub), [true, true, true]);
   assert.deepEqual(lampValues(hub, "Brightness"), [80, 80, 80]);
 });
 
@@ -1024,16 +1020,15 @@ test("the color of a lamp undo left off can be put back once it is on", async (t
   ]);
   hub.settle();
   setLamp(hub, 41, false);
-  const restored = await undo(client, sent);
+  assert.deepEqual(leftLamps(await undo(client, sent)), [
+    "Лампа люстры 1 / Свет",
+    "Лампа люстры 1 / Свет",
+  ]);
   hub.settle();
   setLamp(hub, 41, true);
-  await send(
-    client,
-    restored.results.flatMap(({ levels_left: left = [] }) =>
-      left.flatMap(({ put_back: back }) => back.map(asCommand)),
-    ),
-  );
+  const again = await undo(client, sent);
   hub.settle();
+  assert.equal(again.status, "ok", JSON.stringify(again));
   assert.deepEqual(light(hub), before);
 });
 
@@ -1149,6 +1144,14 @@ test("undo of a prepared brightness turns off the lamps it lit", async (t) => {
     assert.equal(restored.status, "restored", JSON.stringify(restored));
     assert.deepEqual(lampsOn(hub), [false, on.includes(42), false]);
     assert.equal(shown(hub, 42, LAMP_CHARACTERISTICS.Brightness), 80);
+
+    setLamp(hub, 41, true);
+    await call(client, "restore_native_change", {
+      change_ref: applied.change_ref,
+    });
+    hub.settle();
+    assert.equal(shown(hub, 41, LAMP_CHARACTERISTICS.On), true);
+    assert.equal(shown(hub, 41, LAMP_CHARACTERISTICS.Brightness), 80);
   }
 });
 
