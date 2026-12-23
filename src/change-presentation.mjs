@@ -938,6 +938,9 @@ function describedChange(
     ...(change.levels_left?.length > 0 && change.status === "restored"
       ? { levels_left: structuredClone(change.levels_left) }
       : {}),
+    ...(change.lamps && change.lamps_kept?.length > 0
+      ? { lamps_kept: structuredClone(change.lamps_kept) }
+      : {}),
     ...unconfirmedLamps(change),
     ...(optionChange
       ? {

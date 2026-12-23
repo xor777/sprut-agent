@@ -123,6 +123,7 @@ import {
 import {
   characteristicRefOf,
   colorBefore,
+  colorPair,
   commandCharacteristic,
   commandDevice,
   DEVICE_COMMAND_CONCURRENCY,
@@ -137,6 +138,7 @@ import {
   isCommandRefusal,
   isLampKeptOff,
   isLampLevelZero,
+  isLaterColor,
   isOtherLampColor,
   LAMP_KEPT_OFF_NOTE,
   LAMP_LEVEL_ZERO_NOTE,
@@ -3370,7 +3372,8 @@ export class AutomationService {
 
   // Puts into the draft of a level the light each lamp has right before it, for
   // its undo (lampUndoState): the color it shines by, if by the other control,
-  // and that it is off, unless the call sends it an on/off of its own (asked).
+  // with what the other half of the new color may be then (color_with), and
+  // that it is off, unless the call sends it an on/off of its own (asked).
   #keepLight({ fields, contract }, devices, asked) {
     const { type } = contract;
     const lamps = fields.lamps?.map((lamp) => [
@@ -3380,7 +3383,17 @@ export class AutomationService {
     for (const [lamp, target] of fields.lamps === null ? [] : lamps) {
       const read = devices.get(target.aId) ?? {};
       const color = colorBefore(this.hubSerial, read, target, type);
-      if (color) lamp.color_before = color;
+      if (color) {
+        lamp.color_before = color;
+        const pair = colorPair(read, target, type);
+        if (pair) {
+          const value = asked.get(nativeTargetKey(pair.target));
+          lamp.color_with = [
+            pair.value.value,
+            ...(value === undefined ? [] : [value]),
+          ];
+        }
+      }
       const on = lightLevelOnTarget(read.accessory, target, type);
       if (
         on &&
@@ -3465,15 +3478,17 @@ export class AutomationService {
           ref: change.target_ref,
           before: change.baseline_value.value,
           color_before: change.color_before,
+          color_with: change.color_with,
           off_before: change.off_before,
         },
       ];
     }
     if (isUndo && change.undo_left) {
-      // Only what the undo before left, now as the owner has turned it on.
-      recorded = recorded
-        .filter(({ ref }) => change.undo_left.includes(ref))
-        .map((lamp) => ({ ...lamp, off_before: undefined }));
+      recorded = recorded.map((lamp) => {
+        const left = change.undo_left.find(({ ref }) => ref === lamp.ref);
+        if (!left) return { ...lamp, isPutBack: true };
+        return { ...lamp, off_before: left.off ? lamp.off_before : undefined };
+      });
     }
     if (recorded) {
       const lamps = await mapWithConcurrency(
@@ -3485,14 +3500,21 @@ export class AutomationService {
           return {
             ...shownAsLamp(this.hubSerial, read, target, type),
             before: lamp.before,
+            isPutBack: lamp.isPutBack,
             color_before: lamp.color_before,
             off_before: lamp.off_before,
+            color_with: lamp.color_with,
+            colorPair: colorPair(read, target, type)?.value.value,
           };
         },
       );
       const judge = isUndo ? lampUndoState : lampGroupState;
       Object.assign(state, judge(change, lamps, state.value));
-      if (isUndo) change.levels_left = state.levelsLeft;
+      if (isUndo) {
+        change.undo_left = state.undoLeft;
+        change.levels_left = state.levelsLeft;
+        change.lamps_kept = state.lampsKept;
+      }
     }
     if (change.lamps) {
       change.lamp_group = state.lamp_group;
@@ -3941,10 +3963,13 @@ export class AutomationService {
       };
       change.requested_value = current;
     }
-    // A group may have shown the value asked for before the command too.
-    const isLampMissing =
-      direction === "restore" && state.toRestore?.length > 0;
-    if (storedAs || (valuesEqual(current, expected) && !isLampMissing)) {
+    // Lamps say themselves whether an undo is through: the value asked for
+    // may be the former one of some.
+    const { progress } = state;
+    if (
+      storedAs ||
+      (progress ? progress === "done" : valuesEqual(current, expected))
+    ) {
       const completedStatus = state.undelivered
         ? "uncertain"
         : direction === "restore"
@@ -3969,12 +3994,13 @@ export class AutomationService {
       };
     }
     if (
-      !valuesEqual(current, change.baseline_value) &&
-      !valuesEqual(current, change.requested_value)
+      progress === "kept" ||
+      (!valuesEqual(current, change.baseline_value) &&
+        !valuesEqual(current, change.requested_value))
     ) {
       // A value the agent's own later change of this setting set is no
       // change by hand, as for a settled change (laterOwnedValueChange).
-      const later = await this.#laterOwnedValueChange(change, current);
+      const later = await this.#laterOwnedValueChange(change, state);
       if (later) {
         return {
           direction,
@@ -3984,7 +4010,7 @@ export class AutomationService {
           result: await this.#finishHiddenByLaterChange(change, later, current),
         };
       }
-      if (hasKnownSettingSemantics(change)) {
+      if (progress === "kept" || hasKnownSettingSemantics(change)) {
         return {
           direction,
           outcome: "conflict",
@@ -7157,9 +7183,8 @@ export class AutomationService {
     const lifecycle = nativeValueLifecycle(change);
     let currentState;
     if (lifecycle.phase === "restore_completed") {
-      if (!change.levels_left?.length) return publicStoredNativeChange(change);
+      if (!change.undo_left?.length) return publicStoredNativeChange(change);
       // Lamps it left off may be on by now.
-      change.undo_left = change.levels_left.map(({ target_ref: ref }) => ref);
       currentState = await this.#readNativeValueState(change, {
         requireWrite: true,
         isUndo: true,
@@ -7185,17 +7210,17 @@ export class AutomationService {
         }
       }
     }
+    currentState ??= await this.#readNativeValueState(change, {
+      requireWrite: true,
+      isUndo: true,
+    });
     const {
       value: current,
       contract,
       accessory,
       toRestore,
-      levelsLeft,
-    } = currentState ??
-    (await this.#readNativeValueState(change, {
-      requireWrite: true,
-      isUndo: true,
-    }));
+      progress,
+    } = currentState;
     const restoration = nativeValueRestoration({ ...change, contract });
     if (!restoration.supported) {
       throw new SprutHubError(
@@ -7234,10 +7259,13 @@ export class AutomationService {
         },
       };
     }
-    const later = await this.#laterOwnedValueChange(change, current);
+    const later = await this.#laterOwnedValueChange(change, currentState);
     if (later) return this.#finishLaterOwnedValueChange(change, later, current);
-    // A group may have shown the value asked for while its lamps did not.
-    if (valuesEqual(current, change.baseline_value) && !toRestore?.length) {
+    if (
+      progress
+        ? progress === "done"
+        : valuesEqual(current, change.baseline_value)
+    ) {
       return this.#finishNative(change, "restored", current, {
         last_verification: freshVerification("baseline_value_observed"),
         ...(nativeIntentDirection(change) === "restore"
@@ -7245,7 +7273,7 @@ export class AutomationService {
           : {}),
       });
     }
-    if (toRestore?.length === 0 && levelsLeft.length > 0) {
+    if (progress === "left") {
       return {
         ...publicNativeChange(change, current),
         restore_outcome: {
@@ -7253,11 +7281,22 @@ export class AutomationService {
           reason: "lamp_level_not_restored",
           message:
             "Nothing was written: the lamp is off, and a brightness or color written to it would switch it on. It keeps the one the agent set; undo again once it is on, or tell the owner.",
-          ...(change.lamps ? { levels_left: levelsLeft } : {}),
+          ...(change.lamps ? { levels_left: change.levels_left } : {}),
         },
       };
     }
-    if (!valuesEqual(current, change.requested_value)) {
+    const isFormerUnknown = ({ reason }) => reason === "former_value_unknown";
+    if (progress === "kept" && change.lamps_kept.some(isFormerUnknown)) {
+      return {
+        ...publicNativeChange(change, current),
+        restore_outcome: {
+          status: "skipped",
+          reason: "former_value_unknown",
+          lamps_kept: change.lamps_kept,
+        },
+      };
+    }
+    if (progress === "kept" || !valuesEqual(current, change.requested_value)) {
       return this.#finishNative(change, "conflict", current, {
         conflict_reason: "manual_change",
         manual_change_observed: true,
@@ -7287,7 +7326,7 @@ export class AutomationService {
     const { value: current } = state;
     const isUndelivered = commandUndelivered(change) && state.undelivered;
     if (!valuesEqual(current, change.requested_value) && !isUndelivered) {
-      const later = await this.#laterOwnedValueChange(change, current);
+      const later = await this.#laterOwnedValueChange(change, state);
       if (later) {
         return this.#finishLaterOwnedValueChange(change, later, current);
       }
@@ -7319,19 +7358,23 @@ export class AutomationService {
 
   // The agent's own later change of the same setting that set the value
   // seen now: this change is governed by it, which is no manual change and
-  // costs this change no restore right. The newest such change is named.
-  async #laterOwnedValueChange(change, current) {
+  // costs this change no restore right. The newest such change is named. The
+  // two halves of a color are one setting to a lamp's undo (progress).
+  async #laterOwnedValueChange(change, { value: current, progress }) {
     const key = valueTargetKey(change);
+    const isSet = (candidate) =>
+      (valueTargetKey(candidate) === key &&
+        valuesEqual(current, candidate.requested_value)) ||
+      (progress === "kept" && isLaterColor(candidate, change));
     let latest;
     for (const candidate of await this.store.list()) {
       if (
         candidate.id === change.id ||
         candidate.home_ref !== change.home_ref ||
         !isNativeValueChange(candidate) ||
-        valueTargetKey(candidate) !== key ||
+        !isSet(candidate) ||
         !changeStillInEffect(candidate) ||
-        compareApplication(candidate, change) <= 0 ||
-        !valuesEqual(current, candidate.requested_value)
+        compareApplication(candidate, change) <= 0
       ) {
         continue;
       }

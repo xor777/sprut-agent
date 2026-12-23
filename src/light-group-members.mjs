@@ -185,17 +185,19 @@ export function isPassedOnByHub({ lamps, group_behind: isBehind }) {
 
 // What a command to a lamp group comes to by the lamps recorded for it, each
 // with what it showed before the call (before) and shows now. Only the lamps
-// it had to change tell whether it is in effect: value is then the one asked
-// for, and the one before once none of them shows it. unconfirmed: the lamps
-// not known to have the command.
+// it had to change, or has lit, tell whether it is in effect: value is then
+// the one asked for, and the one before once none of them shows it.
+// unconfirmed: the lamps not known to have the command.
 export function lampGroupState(change, lamps, shown) {
   const { type } = change.contract;
   const requested = change.requested_value;
   const has = ({ value, isOtherColor }) =>
     lampTook(value, requested.value, type) && !isOtherColor;
   const moved = lamps.filter(
-    ({ before, color_before: color }) =>
-      color || !lampTook(before, requested.value, type),
+    ({ before, color_before: color, off_before: off, isLit }) =>
+      color ||
+      (off && isLit === true) ||
+      !lampTook(before, requested.value, type),
   );
   const judged = moved.length > 0 ? moved : lamps;
   return {
@@ -206,7 +208,7 @@ export function lampGroupState(change, lamps, shown) {
           levelOfLamps(change, judged, shown)),
     lamps,
     lamp_group: publicLamps(
-      lamps,
+      lamps.length,
       lamps.filter((lamp) => lamp.offline || !has(lamp)),
     ),
   };
@@ -215,72 +217,115 @@ export function lampGroupState(change, lamps, shown) {
 // The same for the undo of a command to the lamps of a group, or of a lamp's
 // own level, by the light each lamp had, recorded before the command was sent:
 // its value (before), the color control it shone by if not this one
-// (color_before) and its On if it was off (off_before). toRestore: the writes
-// each lamp still needs. One that was off is turned off. A level is written
-// only to a lamp that is on, as it would light one that is off: those keep
-// it (levelsLeft) until an undo finds them on. A lamp shines by the color
-// control written last, so its former color is back with that control. A lamp
-// not read may still have the command: writing back an on/off it has already
-// changes nothing.
+// (color_before) and its On if it was off (off_before).
+// progress: whether a lamp still needs the undo (pending), all are as it
+// leaves them (done), or there is nothing it can do: they are off with the
+// agent's level (left) or not the agent's to put back (kept).
+// toRestore: the writes the pending lamps need now. undoLeft: the lamps not
+// back yet, off: still to be turned off. A later undo goes on with those
+// only: one it has put back (isPutBack) is the owner's again.
 export function lampUndoState(change, lamps, shown) {
-  const { type } = change.contract;
-  const { kind, value: requested } = change.requested_value;
-  const has = ({ value, isOtherColor }) =>
-    value === undefined || (lampTook(value, requested, type) && !isOtherColor);
-  const isLevelBack = ({ value, before, color_before: color, isOtherColor }) =>
-    color
-      ? isOtherColor
-      : value !== undefined &&
-        lampTook(value, before, type) &&
-        (value !== requested || before === requested);
-  const isBack = (lamp) =>
-    lamp.off_before ? lamp.isLit === false : isLevelBack(lamp);
-  const moved = lamps.filter(
-    ({ before, color_before: color, off_before: off }) =>
-      before !== requested || color || off,
-  );
-  const levelsLeft = moved.filter(
-    (lamp) => lamp.isLit === false && !isLevelBack(lamp) && has(lamp),
-  );
-  const rest = moved.filter(
-    (lamp) => lamp.off_before || !levelsLeft.includes(lamp),
-  );
-  const missing = rest.filter((lamp) => !isBack(lamp));
-  const judged = rest.length > 0 ? missing : levelsLeft;
-  let value = oppositeOnOff(change, judged) ?? shown;
-  if (judged.length === 0) value = change.baseline_value;
-  else if (judged.some(has)) value = change.requested_value;
+  const { kind } = change.requested_value;
+  const steps = lamps
+    .map((lamp) => ({ lamp, step: lampUndoStep(change, lamp) }))
+    .filter(({ step }) => step !== "untouched");
+  const those = (...wanted) =>
+    steps.filter(({ step }) => wanted.includes(step)).map(({ lamp }) => lamp);
+  const kept = those("changed_since", "former_value_unknown");
+  const left = those("left");
+  const pending = those("restore", "unread");
+  const isAnyBack =
+    those("back").length > 0 || left.some((lamp) => lamp.off_before);
+  let progress = "done";
+  if (pending.length > 0) progress = "pending";
+  else if (!isAnyBack && left.length > 0) progress = "left";
+  else if (!isAnyBack && kept.length > 0) progress = "kept";
+  const value = {
+    pending: change.requested_value,
+    left: change.requested_value,
+    kept: shown,
+    done: change.baseline_value,
+  }[progress];
+  // An offline lamp shows its last known light.
+  const isUnproven = ({ lamp, step }) =>
+    pending.includes(lamp) ||
+    (lamp.offline &&
+      !lamp.isPutBack &&
+      (step === "back" || Boolean(lamp.off_before)));
   return {
     value,
+    progress,
     lamps,
-    toRestore: missing
-      .filter(
-        (lamp) =>
-          has(lamp) &&
-          lamp.before !== undefined &&
-          (type === "On" || lamp.isLit === true),
-      )
-      .map((lamp) => {
-        if (lamp.off_before) {
-          return [
-            {
-              ref: lamp.off_before,
-              value: { kind: "boolValue", value: false },
-            },
-          ];
-        }
-        return (
-          lamp.color_before ?? [
-            { ref: lamp.ref, value: { kind, value: lamp.before } },
-          ]
-        );
-      }),
-    levelsLeft: levelsLeft.map((lamp) => shownLamp(lamp, lamp.value)),
+    toRestore: those("restore").map((lamp) => {
+      if (lamp.off_before) {
+        return [
+          { ref: lamp.off_before, value: { kind: "boolValue", value: false } },
+        ];
+      }
+      return (
+        lamp.color_before ?? [
+          { ref: lamp.ref, value: { kind, value: lamp.before } },
+        ]
+      );
+    }),
+    undoLeft: steps
+      .filter((entry) => entry.step !== "back" || isUnproven(entry))
+      .map(({ lamp, step }) => ({
+        ref: lamp.ref,
+        off: Boolean(lamp.off_before) && step !== "left",
+      })),
+    levelsLeft: left.map((lamp) => shownLamp(lamp, lamp.value)),
+    lampsKept: steps
+      .filter(({ lamp }) => kept.includes(lamp))
+      .map(({ lamp, step }) => ({
+        ...shownLamp(lamp, lamp.value),
+        reason: step,
+      })),
     lamp_group: publicLamps(
-      lamps,
-      rest.filter((lamp) => lamp.offline || !isBack(lamp)),
+      lamps.length,
+      steps.filter(isUnproven).map(({ lamp }) => lamp),
     ),
   };
+}
+
+// What undo has left to do for a lamp. A level is written only to a lamp that
+// is on, as it would light one that is off: that one keeps it (left). A lamp
+// that no longer shows the command, by its value or by the color control it
+// shines by, is as someone else has set it since.
+function lampUndoStep(
+  { contract: { type }, requested_value: requested },
+  lamp,
+) {
+  const { value, before, isLit, isOtherColor, colorPair: pair } = lamp;
+  const { color_before: color, color_with: known, off_before: off } = lamp;
+  // Neither as the command found the other half of its color nor as its call
+  // set it.
+  const isPairSetSince =
+    known !== undefined &&
+    pair !== undefined &&
+    !known.some((half) =>
+      lampTook(pair, half, type === "Hue" ? "Saturation" : "Hue"),
+    );
+  const has =
+    value === undefined ||
+    (lampTook(value, requested.value, type) &&
+      !isOtherColor &&
+      !isPairSetSince);
+  if (before === requested.value && !color && !off) return "untouched";
+  if (lamp.isPutBack) return "back";
+  if (before === undefined) {
+    return has ? "former_value_unknown" : "changed_since";
+  }
+  if (value === undefined) return "unread";
+  const isLevelBack = color
+    ? isOtherColor
+    : lampTook(value, before, type) &&
+      (value !== requested.value || before === requested.value);
+  if (off && isLit === false) return isLevelBack || !has ? "back" : "left";
+  if (!off && isLevelBack) return "back";
+  if (!has) return "changed_since";
+  if (type === "On" || isLit === true) return "restore";
+  return isLit === false ? "left" : "unread";
 }
 
 // The group may show another level than its lamps do: the one asked for that
@@ -303,10 +348,10 @@ function oppositeOnOff({ contract, requested_value: requested }, lamps) {
     : undefined;
 }
 
-function publicLamps(lamps, unconfirmed) {
+function publicLamps(count, unconfirmed) {
   return {
-    lamps: lamps.length,
-    confirmed: lamps.length - unconfirmed.length,
+    lamps: count,
+    confirmed: count - unconfirmed.length,
     ...(unconfirmed.length > 0
       ? {
           unconfirmed: unconfirmed.map((lamp) => ({

@@ -335,6 +335,23 @@ export function colorBefore(serial, { accessory }, target, type) {
     : undefined;
 }
 
+// The other half of a color of Hue and Saturation.
+export function colorPair({ accessory }, target, type) {
+  const other = { Hue: "Saturation", Saturation: "Hue" }[type];
+  return other && lampControl(accessory, target, other);
+}
+
+// Another call's later command to the color of the same lamp or group.
+export function isLaterColor(candidate, change) {
+  return (
+    isLampColor(candidate.contract?.type) &&
+    isLampColor(change.contract?.type) &&
+    Boolean(candidate.target && change.target) &&
+    serviceKey(candidate.target) === serviceKey(change.target) &&
+    (candidate.group_id === undefined || candidate.group_id !== change.group_id)
+  );
+}
+
 export function deviceCommandsNext(homeRef, commands, reason) {
   return {
     tool: "send_device_commands",

@@ -306,6 +306,7 @@ export function restoreChangesResult(homeRef, results) {
       !results.some(
         (result) =>
           result.levels_left ||
+          result.lamps_kept ||
           result.skipped_widgets ||
           result.skipped_shortcuts ||
           result.settings_not_restored,
@@ -317,7 +318,7 @@ export function restoreChangesResult(homeRef, results) {
     results,
     limitations: [
       "Results are in the order the changes were undone: newest first, a lamp's on/off before its level. Each item was checked against the home right before its own write.",
-      "skipped changed_since: the value or configuration changed after the agent's change (by hand, in the app or by a scenario) and was left as it is; already_previous=true means it is already as before. later_change: undo later_change_ref first, or together. device_unavailable: the device is offline; try again when it is back. lamp_level_not_restored: the lamp is off, and a brightness or color written to it would switch it on, so it keeps the one the agent set. levels_left: the same for lamps of a change otherwise undone. Tell the owner; undone again once the lamp is on, it is put back.",
+      "skipped changed_since: the value or configuration changed after the agent's change (by hand, in the app or by a scenario) and was left as it is; already_previous=true means it is already as before. later_change: undo later_change_ref first, or together. device_unavailable: the device is offline; try again when it is back. lamp_level_not_restored: the lamp is off, and a brightness or color written to it would switch it on, so it keeps the one the agent set. levels_left: the same for lamps of a change otherwise undone. Tell the owner; undone again once the lamp is on, it is put back. lamps_kept: lamps the undo leaves as they are, changed_since or, as their light before the command could not be read, former_value_unknown; tell the owner which.",
       "A device command is put back as a value; what happened meanwhile (light, movement, a scenario it triggered) is not undone. Scenario runs, window button presses, sent notifications and HTTP requests cannot be undone.",
     ],
   };
@@ -411,6 +412,7 @@ const TOLD_FIELDS = new Set([
   "not_restored",
   "settings_not_restored",
   "levels_left",
+  "lamps_kept",
   "skipped_widgets",
   "skipped_shortcuts",
   "dashboard_widgets",
