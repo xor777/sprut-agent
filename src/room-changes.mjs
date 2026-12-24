@@ -403,6 +403,9 @@ async function applyRoomDelete(ctx, change) {
     destination &&
     (await ctx.client.getRoom(destination.room_id))?.name !== destination.name
   ) {
+    if (change.devices.some(isMoved)) {
+      throw new RoomGoneError(new Set([destination.room_id]));
+    }
     return finishConflict(ctx, change, "destination_room_missing");
   }
   const inRoom = new Set(
@@ -904,38 +907,63 @@ export function unfinishedRoomReturn(change, taken, stored) {
   ]);
 }
 
-// Whether a room the change names is gone since it was prepared or last sent:
-// its id may be of another room by now. Asked before each write of an apply,
-// as a refused or a lost one is repeated.
-export async function isRoomGone(change, store) {
+// The rooms the change names whose ids are not theirs any more: since it was
+// prepared or last sent the room went, or the id was given to a new one. Asked
+// before each write of an apply, as a refused or a lost one is repeated.
+export async function goneRooms(change, store) {
   const named = new Set([
     change.destination?.room_id,
     ...roomParts(change).map(([, part, field]) => part[field]),
     ...(change.kind === ROOM_DELETE ? [change.room_id] : []),
   ]);
   named.delete(undefined);
-  if (named.size === 0) return false;
-  return departedRooms(await store.list(), change.home_ref).some(
-    ({ change: { id }, room_id: gone, at }) =>
-      id !== change.id && named.has(gone) && at > applicationTime(change),
+  if (named.size === 0) return named;
+  const others = (await store.list()).filter(
+    ({ id, home_ref: home }) => id !== change.id && home === change.home_ref,
   );
+  const since = applicationTime(change);
+  const lost = new Set(
+    [...departedRooms(others, change.home_ref), ...others.map(madeRoom)]
+      .filter((room) => room?.at > since)
+      .map(({ room_id: id }) => id),
+  );
+  return named.intersection(lost);
 }
 
-export class RoomGoneError extends Error {}
+// The room a change made, by a creation or the undo of a deletion.
+function madeRoom(change) {
+  const { recreated_room_id: again, created_room_id: made } = change;
+  if (again !== undefined) {
+    return { room_id: again, at: change.write_intent?.at };
+  }
+  return change.kind === "room_create" && made !== undefined
+    ? { room_id: made, at: applicationTime(change) }
+    : undefined;
+}
 
-// Nothing of a change stopped by that is in effect, and its undo has nothing
-// to do, except to bring back the devices a deletion has moved already.
-export function goneRoomOutcome(change) {
+export class RoomGoneError extends Error {
+  constructor(rooms) {
+    super("A room the change names is gone.");
+    this.rooms = rooms;
+  }
+}
+
+// How a change stopped by that ends. Nothing of it is in effect, and its undo
+// has nothing to do; but a deletion that was sent may have moved devices, and
+// brings them back while its own room is there.
+export function goneRoomOutcome(change, gone) {
   const told = {
     conflict_reason: "room_deleted_since",
     last_verification: freshVerification("room_deleted_since"),
   };
-  return change.kind === ROOM_DELETE && change.devices.some(isMoved)
-    ? ["uncertain", told]
-    : [
-        "conflict",
-        { ...told, native_write_sent: false, write_intent: undefined },
-      ];
+  if (change.kind === ROOM_DELETE && changeStillInEffect(change)) {
+    if (gone.has(change.room_id)) return ["conflict", told];
+    if (change.devices.some(isMoved)) return ["uncertain", told];
+  }
+  return [
+    "conflict",
+    { ...told, native_write_sent: false, write_intent: undefined },
+  ];
 }
 
 // The deletion in effect that moved the device to where it is after this
@@ -975,7 +1003,7 @@ const CONFLICT_MESSAGES = {
   destination_room_missing:
     "The room its devices were to go to is no longer there. Nothing was written; prepare the deletion again with another room_ref.",
   room_deleted_since:
-    "A room it names was deleted since this was prepared, and another room may have its number. Nothing was written; read home_overview and prepare a new change.",
+    "A room it names was deleted since this was prepared, and another room may have its number. This call wrote nothing; read home_overview and prepare a new change.",
   room_name_in_use:
     "A room of this name is there again, so no second one was created. Move the devices to it with accessory_placement; or rename it and restore this change again.",
 };

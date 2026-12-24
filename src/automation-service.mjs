@@ -269,8 +269,8 @@ import {
   followRecreatedRooms,
   getRoomChange,
   goneRoomOutcome,
+  goneRooms,
   isRoomChangeKind,
-  isRoomGone,
   laterRoomDeletion,
   prepareRoomChange,
   RoomGoneError,
@@ -2939,13 +2939,14 @@ export class AutomationService {
       return await this.#applyByKind(change);
     } catch (error) {
       if (!(error instanceof RoomGoneError)) throw error;
-      const [status, told] = goneRoomOutcome(change);
+      const [status, told] = goneRoomOutcome(change, error.rooms);
       return this.#finishNative(change, status, undefined, told);
     }
   }
 
   async #refuseGoneRoom(change) {
-    if (await isRoomGone(change, this.store)) throw new RoomGoneError();
+    const gone = await goneRooms(change, this.store);
+    if (gone.size > 0) throw new RoomGoneError(gone);
   }
 
   async #applyByKind(change) {
