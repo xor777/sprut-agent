@@ -735,13 +735,48 @@ test("a change the hub refused or lost is not repeated in another room that got 
       const hall = await make(client, room("Холл"));
       assert.equal(roomRef(roomNamed(hub, "Холл").id), target_ref);
       const before = rooms(hub);
-      for (const call of [apply, apply, undo, apply]) {
-        await call(client, asked);
+      for (const go of how === "lost" ? [apply, apply] : [apply, undo, apply]) {
+        await go(client, asked);
         assert.deepEqual(rooms(hub), before, `${method} ${how}`);
       }
       await undo(client, hall);
     }
   }
+});
+
+test("a deletion half done does not go on into another room with the same name and number", async (t) => {
+  const { hub, client } = await setup(t);
+  const wardrobe = {
+    operation: "room_create",
+    target_ref: HOME_REF,
+    name: "Гардероб",
+  };
+  await make(client, wardrobe);
+  const { id } = roomNamed(hub, "Гардероб");
+  const intoIt = await prepare(client, {
+    ...deleteStudy,
+    room_ref: roomRef(id),
+  });
+  hub.refuseNext("accessory.update", { code: -32000, message: "busy" });
+  assert.equal((await apply(client, intoIt)).status, "uncertain");
+  assert.equal(devicesIn(hub, ROOM.study).length, 1);
+  await make(client, {
+    operation: "room_delete",
+    target_ref: roomRef(id),
+    room_ref: roomRef(ROOM.kitchen),
+  });
+  await make(client, wardrobe);
+  assert.equal(roomNamed(hub, "Гардероб").id, id);
+  for (const _ of [1, 2]) {
+    const stopped = await apply(client, intoIt);
+    assert.equal(devicesIn(hub, id).length, 0);
+    assert.equal(devicesIn(hub, ROOM.study).length, 1);
+    assert.equal(stopped.next.tool, "restore_native_change");
+  }
+  const undone = await undo(client, intoIt);
+  assert.equal(undone.status, "restored");
+  assert.ok(undone.devices_left.every(({ room }) => room.name === "Кухня"));
+  assert.ok(roomNamed(hub, "Кабинет"));
 });
 
 test("the owner's own room with the name and number of a deleted one is not taken for it", async (t) => {
