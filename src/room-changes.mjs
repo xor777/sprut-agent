@@ -505,13 +505,15 @@ async function restoreRoomDelete(ctx, change) {
     if (change.last_verification?.fresh !== true) return settled;
     if (isPendingApplyIntent(change)) {
       if (!isRoomLeft(change)) return finishNotApplied(ctx, change);
-      // Not deleted: the devices go back to the room itself.
-      change.recreated_room_id = change.room_id;
-      forgetOutcomes(change);
-      return writeChange(ctx, change, "restore", {
-        send: async () => {},
-        settle: () => settleRoomReturn(ctx, change, { send: true }),
-      });
+      // Not deleted: the devices go back to the room itself, while it is there.
+      if (!(await goneRooms(change, ctx.store)).has(change.room_id)) {
+        change.recreated_room_id = change.room_id;
+        forgetOutcomes(change);
+        return writeChange(ctx, change, "restore", {
+          send: async () => {},
+          settle: () => settleRoomReturn(ctx, change, { send: true }),
+        });
+      }
     }
   }
   const settled = await settleSentUndo(ctx, change, () =>
@@ -699,7 +701,7 @@ function departedRooms(stored, homeRef) {
     .flatMap((change) => {
       const { recreated_room_id: became, write_intent: intent } = change;
       if (change.kind === ROOM_DELETE) {
-        return became !== undefined || changeStillInEffect(change)
+        return isRoomMadeAnew(change) || changeStillInEffect(change)
           ? [
               {
                 change,
@@ -724,6 +726,11 @@ function departedRooms(stored, homeRef) {
         compareApplication(left.change, right.change),
     );
 }
+
+// The undo of a deletion that only began finds the room still there.
+const isRoomMadeAnew = (change) =>
+  change.recreated_room_id !== undefined &&
+  change.rooms_before_undo !== undefined;
 
 // The id the room has now, since when, the changes that took it on the way,
 // and the one it is gone with, if it is.
@@ -923,7 +930,10 @@ export async function goneRooms(change, store) {
   );
   const since = applicationTime(change);
   const lost = new Set(
-    [...departedRooms(others, change.home_ref), ...others.map(madeRoom)]
+    [
+      ...departedRooms(seenDeleted(others), change.home_ref),
+      ...others.map(madeRoom),
+    ]
       .filter((room) => room?.at > since)
       .map(({ room_id: id }) => id),
   );
@@ -933,7 +943,7 @@ export async function goneRooms(change, store) {
 // The room a change made, by a creation or the undo of a deletion.
 function madeRoom(change) {
   const { recreated_room_id: again, created_room_id: made } = change;
-  if (again !== undefined) {
+  if (isRoomMadeAnew(change)) {
     return { room_id: again, at: change.write_intent?.at };
   }
   return change.kind === "room_create" && made !== undefined
