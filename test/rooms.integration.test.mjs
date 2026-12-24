@@ -689,10 +689,58 @@ test("a prepared change is never made to another room that got the number since"
       const stopped = await apply(client, prepared);
       assert.equal(stopped.status, "conflict", `${how}: ${stopped.status}`);
       assert.equal(stopped.native_write_sent, false);
+      assert.equal((await undo(client, prepared)).status, "not_owned");
     }
     assert.ok(roomNamed(hub, "Кабинет"));
     assert.equal(roomNamed(hub, "Холл").visible, true);
     await undo(client, hall);
+  }
+});
+
+test("a change the hub refused or lost is not repeated in another room that got the number since", async (t) => {
+  const changes = {
+    "room.update": (target_ref) => ({
+      operation: "room_visible",
+      target_ref,
+      value: false,
+    }),
+    "accessory.update": (room_ref) => ({
+      operation: "accessory_placement",
+      target_ref: accessoryRef(33),
+      room_ref,
+    }),
+    "room.delete": (target_ref) => ({ operation: "room_delete", target_ref }),
+    "room.orders": (first) => ({
+      operation: "room_order",
+      target_ref: HOME_REF,
+      room_refs: [first],
+      position: 1,
+    }),
+  };
+  const { hub, client } = await setup(t);
+  for (const [method, input] of Object.entries(changes)) {
+    for (const how of ["refused", "lost"]) {
+      const room = (name) => ({
+        operation: "room_create",
+        target_ref: HOME_REF,
+        name,
+      });
+      await make(client, room("Гардероб"));
+      const target_ref = roomRef(roomNamed(hub, "Гардероб").id);
+      const asked = await prepare(client, input(target_ref));
+      if (how === "lost") hub.loseNext(method);
+      else hub.refuseNext(method, { code: -32000, message: "busy" });
+      await callRaw(client, "apply_native_change", asked.next.arguments);
+      await make(client, { operation: "room_delete", target_ref });
+      const hall = await make(client, room("Холл"));
+      assert.equal(roomRef(roomNamed(hub, "Холл").id), target_ref);
+      const before = rooms(hub);
+      for (const call of [apply, apply, undo, apply]) {
+        await call(client, asked);
+        assert.deepEqual(rooms(hub), before, `${method} ${how}`);
+      }
+      await undo(client, hall);
+    }
   }
 });
 
