@@ -904,24 +904,38 @@ export function unfinishedRoomReturn(change, taken, stored) {
   ]);
 }
 
-// Whether a room that a change not made yet names is gone since: its id may be
-// of another room by now, however often the change is asked for.
-export async function roomDeletedSince(change, store) {
-  if (
-    !["prepared", "conflict", "not_applied"].includes(change.status) ||
-    changeStillInEffect(change)
-  ) {
-    return false;
-  }
+// Whether a room the change names is gone since it was prepared or last sent:
+// its id may be of another room by now. Asked before each write of an apply,
+// as a refused or a lost one is repeated.
+export async function isRoomGone(change, store) {
   const named = new Set([
     change.destination?.room_id,
     ...roomParts(change).map(([, part, field]) => part[field]),
     ...(change.kind === ROOM_DELETE ? [change.room_id] : []),
   ]);
+  named.delete(undefined);
+  if (named.size === 0) return false;
   return departedRooms(await store.list(), change.home_ref).some(
     ({ change: { id }, room_id: gone, at }) =>
       id !== change.id && named.has(gone) && at > applicationTime(change),
   );
+}
+
+export class RoomGoneError extends Error {}
+
+// Nothing of a change stopped by that is in effect, and its undo has nothing
+// to do, except to bring back the devices a deletion has moved already.
+export function goneRoomOutcome(change) {
+  const told = {
+    conflict_reason: "room_deleted_since",
+    last_verification: freshVerification("room_deleted_since"),
+  };
+  return change.kind === ROOM_DELETE && change.devices.some(isMoved)
+    ? ["uncertain", told]
+    : [
+        "conflict",
+        { ...told, native_write_sent: false, write_intent: undefined },
+      ];
 }
 
 // The deletion in effect that moved the device to where it is after this
@@ -1040,9 +1054,17 @@ export function publicRoomChange(change, options = {}) {
           restore_first_change_ref: `spruthub-change://native/${change.restore_first_change_id}`,
         }
       : {}),
-    ...unsettledWriteNext(change, verification, {
-      goesOn: true,
-    }),
+    ...(change.status === "uncertain" &&
+    change.conflict_reason === "room_deleted_since"
+      ? {
+          message:
+            "The room its devices were going to was deleted meanwhile, and another one may have its number, so no more of them were moved and the room is not deleted. Restore this change, which brings back those it moved, and prepare the deletion again.",
+          next: {
+            tool: "restore_native_change",
+            arguments: { change_ref: `spruthub-change://native/${change.id}` },
+          },
+        }
+      : unsettledWriteNext(change, verification, { goesOn: true })),
     restore_supported: roomChangeRestoreSupported(change),
     limitations:
       change.kind === ROOM_DELETE ? DELETE_LIMITATIONS : ORDER_LIMITATIONS,

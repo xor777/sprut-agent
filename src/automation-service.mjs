@@ -268,12 +268,14 @@ import {
   applyRoomChange,
   followRecreatedRooms,
   getRoomChange,
+  goneRoomOutcome,
   isRoomChangeKind,
+  isRoomGone,
   laterRoomDeletion,
   prepareRoomChange,
+  RoomGoneError,
   restoreRoomChange,
   roomChangeContract,
-  roomDeletedSince,
   unfinishedRoomReturn,
 } from "./room-changes.mjs";
 import {
@@ -2924,12 +2926,29 @@ export class AutomationService {
   }
 
   async #applyNative(change) {
-    if (await roomDeletedSince(change, this.store)) {
-      return this.#finishNative(change, "conflict", undefined, {
-        conflict_reason: "room_deleted_since",
-        last_verification: freshVerification("room_deleted_since"),
-      });
+    try {
+      // One not in effect is told so before anything is read.
+      if (
+        ["prepared", "conflict", "not_applied", "not_owned"].includes(
+          change.status,
+        ) &&
+        !changeStillInEffect(change)
+      ) {
+        await this.#refuseGoneRoom(change);
+      }
+      return await this.#applyByKind(change);
+    } catch (error) {
+      if (!(error instanceof RoomGoneError)) throw error;
+      const [status, told] = goneRoomOutcome(change);
+      return this.#finishNative(change, status, undefined, told);
     }
+  }
+
+  async #refuseGoneRoom(change) {
+    if (await isRoomGone(change, this.store)) throw new RoomGoneError();
+  }
+
+  async #applyByKind(change) {
     if (change.kind === "accessory_placement") {
       return this.#applyAccessoryPlacement(change);
     }
@@ -5156,6 +5175,7 @@ export class AutomationService {
         });
       }
       refuseRedactedChangeTexts(change);
+      await this.#refuseGoneRoom(change);
       await this.#validateVirtualLightPreparation(change);
       await this.#validatePhysicalLinkBaselines(change);
       await this.#persistVirtualLightStep(
@@ -7708,7 +7728,10 @@ export class AutomationService {
   async #persistNativeIntent(change, status, direction) {
     // Every apply write but a virtual light group's records its intent here
     // first; a change prepared by an earlier version may carry the mark.
-    if (direction === "apply") refuseRedactedChangeTexts(change);
+    if (direction === "apply") {
+      refuseRedactedChangeTexts(change);
+      await this.#refuseGoneRoom(change);
+    }
     const now = new Date().toISOString();
     // A save that fails leaves the change as the journal holds it: the write
     // did not go, and the call's answer must see that.
