@@ -779,6 +779,132 @@ test("a deletion half done does not go on into another room with the same name a
   assert.ok(roomNamed(hub, "Кабинет"));
 });
 
+test("a number given to another room stops a change also when the old room is back, or its end was not seen", async (t) => {
+  let loseReadAfterDeletion = false;
+  const { hub, client } = await setup(t, undefined, {
+    onRequest: ({ method }) => {
+      if (method !== "room.delete" || !loseReadAfterDeletion) return;
+      loseReadAfterDeletion = false;
+      hub.loseNext("room.get");
+    },
+  });
+  const room = (name) => ({
+    operation: "room_create",
+    target_ref: HOME_REF,
+    name,
+  });
+  const created = await make(client, room("Гардероб"));
+  const { id } = roomNamed(hub, "Гардероб");
+  const target_ref = roomRef(id);
+
+  // Back under another number.
+  const device = await prepare(client, {
+    operation: "virtual_device",
+    target_ref: HOME_REF,
+    room_ref: target_ref,
+    name: "Режим",
+    value: "Switch",
+  });
+  const deleted = await make(client, { operation: "room_delete", target_ref });
+  const hall = await make(client, room("Холл"));
+  assert.equal(roomNamed(hub, "Холл").id, id);
+  await undo(client, deleted);
+  for (const go of [apply, undo, apply]) await go(client, device);
+  assert.equal(devicesIn(hub, id).length, 0);
+  await undo(client, hall);
+
+  // Its creation undone, and the read after that lost.
+  await undo(client, created);
+  const again = await make(client, room("Гардероб"));
+  const ref = roomRef(roomNamed(hub, "Гардероб").id);
+  const hiding = await prepare(client, {
+    operation: "room_visible",
+    target_ref: ref,
+    value: false,
+  });
+  loseReadAfterDeletion = true;
+  assert.equal((await undo(client, again)).status, "uncertain");
+  const next = await make(client, room("Холл"));
+  assert.equal(roomRef(roomNamed(hub, "Холл").id), ref);
+  assert.equal((await apply(client, hiding)).status, "conflict");
+  assert.equal(roomNamed(hub, "Холл").visible, true);
+  await undo(client, next);
+
+  // Deleted by the change itself, and made anew by the owner's word.
+  await make(client, room("Гардероб"));
+  const deletion = await prepare(client, {
+    operation: "room_delete",
+    target_ref: ref,
+  });
+  loseReadAfterDeletion = true;
+  assert.equal((await apply(client, deletion)).status, "uncertain");
+  await make(client, room("Гардероб"));
+  assert.equal(roomRef(roomNamed(hub, "Гардероб").id), ref);
+  for (const _ of [1, 2]) {
+    assert.equal((await apply(client, deletion)).status, "conflict");
+  }
+  assert.ok(roomNamed(hub, "Гардероб"));
+});
+
+test("a deletion half done is undone after its other room came back, and never into another room", async (t) => {
+  const { hub, client } = await setup(t);
+  const half = async (room_ref, name = "Кабинет") => {
+    const change = await prepare(client, {
+      operation: "room_delete",
+      target_ref: roomRef(roomNamed(hub, name).id),
+      room_ref,
+    });
+    hub.refuseNext("accessory.update", { code: -32000, message: "busy" });
+    assert.equal((await apply(client, change)).status, "uncertain");
+    return change;
+  };
+  const room = (name) => ({
+    operation: "room_create",
+    target_ref: HOME_REF,
+    name,
+  });
+  const before = rooms(hub);
+  const wardrobe = await make(client, room("Гардероб"));
+  const { id } = roomNamed(hub, "Гардероб");
+  const intoIt = await half(roomRef(id));
+  const away = await make(client, {
+    operation: "room_delete",
+    target_ref: roomRef(id),
+    room_ref: roomRef(ROOM.kitchen),
+  });
+  const hall = await make(client, room("Холл"));
+  await undo(client, away);
+  assert.equal((await apply(client, intoIt)).status, "uncertain");
+  assert.equal((await undo(client, intoIt)).status, "restored");
+  await undo(client, hall);
+  await undo(client, wardrobe);
+  assert.deepEqual(rooms(hub), before);
+
+  // The room itself deleted by another change, and one like it made.
+  await make(client, room("Мастерская"));
+  const workshop = () => roomNamed(hub, "Мастерская").id;
+  const room_ref = roomRef(workshop());
+  for (const { id: device } of devicesIn(hub, ROOM.study).slice(0, 2)) {
+    await make(client, {
+      operation: "accessory_placement",
+      target_ref: accessoryRef(device),
+      room_ref,
+    });
+  }
+  const from = await half(roomRef(ROOM.kitchen), "Мастерская");
+  await make(client, {
+    operation: "room_delete",
+    target_ref: room_ref,
+    room_ref: roomRef(ROOM.bathroom),
+  });
+  await make(client, room("Мастерская"));
+  assert.equal(roomRef(workshop()), room_ref);
+  for (const go of [apply, undo, apply, undo]) {
+    assert.equal((await go(client, from)).status, "conflict");
+    assert.equal(devicesIn(hub, workshop()).length, 0);
+  }
+});
+
 test("the owner's own room with the name and number of a deleted one is not taken for it", async (t) => {
   const { hub, client } = await setup(t);
   const hall = { operation: "room_create", target_ref: HOME_REF, name: "Холл" };
