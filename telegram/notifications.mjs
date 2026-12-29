@@ -19,12 +19,18 @@ const NOT_SET_UP = new Set([
 // has just done (2026-12-22-notifications N5).
 const isAboutDevices = ({ text, icon }) =>
   icon === "shs shs-sprut" && /^(Добавлен|Удалён) - /.test(text);
+// A new lamp brings a dozen of these: its settings, its firmware (owner's hub,
+// 2026-12-29-zigbee-network N7). A scenario's text never comes from here.
+const isAboutZigbeeUpkeep = ({ text, icon }) =>
+  icon !== "fas fa-scroll" &&
+  /^ZigBee - (Найдено новое устройство|Обновлен|.*: Настройка,)/.test(text);
 // A message with a level is how the web client reports its own operations.
 const isForOwner = ({ text, level, icon }) =>
   typeof text === "string" &&
   text.trim() !== "" &&
   level == null &&
-  !isAboutDevices({ text, icon });
+  !isAboutDevices({ text, icon }) &&
+  !isAboutZigbeeUpkeep({ text, icon });
 
 export class Notifications {
   #bot;

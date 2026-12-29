@@ -206,6 +206,8 @@ export class TelegramBotRunner {
   #typingIntervalMs;
   #retryDelayMs;
   #progressDelayMs;
+  // The chats with a turn that runs now (#joinTurn).
+  #working = new Map();
   #progressEditIntervalMs;
   #now;
   #offsetFile;
@@ -412,7 +414,12 @@ export class TelegramBotRunner {
 
     const chatKey = String(msg.chat.id);
     const previous = this.#chatQueues.get(chatKey) ?? Promise.resolve();
-    const run = previous.then(() => this.#handleAuthorizedMessage(msg));
+    // Written while the bot works, it goes into that very answer; what the turn
+    // does not take waits for its own, in the order written.
+    const joined = this.#joinTurn(chatKey, msg);
+    const run = previous.then(async () => {
+      if (!(await joined)) await this.#handleAuthorizedMessage(msg);
+    });
 
     const tracked = run
       .catch((error) => {
@@ -562,6 +569,66 @@ export class TelegramBotRunner {
     return isNo;
   }
 
+  async #joinTurn(chatKey, msg) {
+    const working = this.#working.get(chatKey);
+    if (!working || String(msg.text ?? "").startsWith("/")) return false;
+    // One after another: two messages in a row reach the turn as written.
+    working.joining = working.joining.then(async () => {
+      try {
+        const input = await this.#readInput(msg);
+        if (input === null) return true;
+        const news = this.#notifications.newsFor(msg.chat.id);
+        input.push(...news.input);
+        if (!(await this.#sessions.steerTurn(chatKey, input))) return false;
+        news.markKnown();
+        await working.standBelow();
+        return true;
+      } catch (error) {
+        this.#logger(
+          `[telegram] message not joined to the turn: ${error?.message ?? String(error)}`,
+        );
+        return false;
+      }
+    });
+    return working.joining;
+  }
+
+  // The message as input for the model; null when it cannot be one, which the
+  // owner is told.
+  async #readInput(msg) {
+    const chatId = msg.chat.id;
+    if (Array.isArray(msg.photo) && msg.photo.length > 0) {
+      const photo = pickBestPhoto(msg.photo, MAX_TELEGRAM_PHOTO_BYTES);
+      if (!photo) {
+        await this.#safeSendMessage(
+          chatId,
+          "Фото больше 5 МБ не открою, пришли поменьше.",
+        );
+        return null;
+      }
+      const url = await this.#api.downloadPhotoAsDataUrl(photo.file_id, {
+        signal: this.#abortController?.signal,
+      });
+      const caption = typeof msg.caption === "string" ? msg.caption.trim() : "";
+      return [
+        {
+          type: "text",
+          text: caption || "Посмотри на это фото и помоги по нему.",
+        },
+        { type: "image", url },
+      ];
+    }
+    const text = typeof msg.text === "string" ? msg.text.trim() : "";
+    if (text.length === 0) {
+      await this.#safeSendMessage(
+        chatId,
+        "Понимаю только текст и фото. Напиши словами.",
+      );
+      return null;
+    }
+    return [{ type: "text", text }];
+  }
+
   async #handleAuthorizedMessage(msg) {
     if (this.#stopped) return;
     const chatId = msg.chat.id;
@@ -592,54 +659,27 @@ export class TelegramBotRunner {
       }
     }
 
-    let chosenPhoto = null;
-    if (hasPhoto) {
-      chosenPhoto = pickBestPhoto(msg.photo, MAX_TELEGRAM_PHOTO_BYTES);
-      if (!chosenPhoto) {
-        await this.#safeSendMessage(
-          chatId,
-          "Фото больше 5 МБ не открою, пришли поменьше.",
-        );
-        return;
-      }
-    } else if (text.length === 0) {
-      await this.#safeSendMessage(
-        chatId,
-        "Понимаю только текст и фото. Напиши словами.",
-      );
-      return;
-    }
-
     let stopTyping = this.#startTypingLoop(chatId);
     let progress = null;
     try {
-      let input;
-      if (chosenPhoto) {
-        const dataUrl = await this.#api.downloadPhotoAsDataUrl(
-          chosenPhoto.file_id,
-          { signal: this.#abortController?.signal },
-        );
-        if (this.#stopped) {
-          stopTyping();
-          return;
-        }
-        const caption =
-          typeof msg.caption === "string" ? msg.caption.trim() : "";
-        input = [
-          {
-            type: "text",
-            text: caption || "Посмотри на это фото и помоги по нему.",
-          },
-          { type: "image", url: dataUrl },
-        ];
-      } else {
-        input = [{ type: "text", text }];
+      const input = await this.#readInput(msg);
+      if (input === null || this.#stopped) {
+        stopTyping();
+        return;
       }
-
       const news = this.#notifications.newsFor(chatId);
       input.push(...news.input);
 
       progress = this.#createProgressTracker(chatId);
+      this.#working.set(String(chatId), {
+        joining: Promise.resolve(),
+        // What the bot says next stands below what the owner has just written.
+        standBelow: () => {
+          const above = progress;
+          progress = this.#createProgressTracker(chatId);
+          return above.finish();
+        },
+      });
       const reply = await this.#sessions.sendTurn(chatId, input, {
         onProgress: (commentary) => progress.update(commentary),
         onQuestion: async (question, options) => {
@@ -673,6 +713,8 @@ export class TelegramBotRunner {
         `[telegram] error handling chat ${chatId}: ${error?.message ?? String(error)}`,
       );
       await this.#safeSendMessage(chatId, this.#formatUserError(error));
+    } finally {
+      this.#working.delete(String(chatId));
     }
   }
 

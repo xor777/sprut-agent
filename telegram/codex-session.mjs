@@ -80,10 +80,20 @@ export class CodexTurnError extends Error {
   }
 }
 
-export function selectFinalAgentMessage(messages, deltaFallback = "") {
+// A turn the owner wrote into may answer more than once: isSteered gives all
+// its answers.
+export function selectFinalAgentMessage(
+  messages,
+  deltaFallback = "",
+  { isSteered = false } = {},
+) {
   const nonEmpty = messages.filter(
     (item) => typeof item?.text === "string" && item.text.trim().length > 0,
   );
+  const answers = nonEmpty.filter(({ phase }) => phase === "final_answer");
+  if (isSteered && answers.length > 1) {
+    return answers.map(({ text }) => text.trim()).join("\n\n");
+  }
   for (let i = nonEmpty.length - 1; i >= 0; i -= 1) {
     if (nonEmpty[i].phase === "final_answer") {
       return nonEmpty[i].text.trim();
@@ -184,6 +194,8 @@ function buildCodexConfigToml({
   ].join("\n");
 }
 
+const STEER_TIMEOUT_MS = 10_000;
+
 // The time limit of a turn. It stands still while the owner is asked: their
 // thinking is not the turn's work.
 class TurnClock {
@@ -196,6 +208,15 @@ class TurnClock {
   start(ms, onExpire) {
     this.#remainingMs = ms;
     this.#onExpire = onExpire;
+    this.#run();
+  }
+
+  // Gives the turn its whole time anew.
+  extend(ms) {
+    if (!this.#onExpire) return;
+    clearTimeout(this.#timer);
+    this.#timer = null;
+    this.#remainingMs = ms;
     this.#run();
   }
 
@@ -366,6 +387,8 @@ class CodexAppServerClient {
       messages: [],
       deltaBuffer: "",
       settled: false,
+      isSteered: false,
+      timeoutMs,
       onProgress: typeof onProgress === "function" ? onProgress : null,
       onQuestion: typeof onQuestion === "function" ? onQuestion : null,
       onTool,
@@ -451,7 +474,11 @@ class CodexAppServerClient {
       if (outcome.status === "interrupted") {
         throw new CodexTurnTimeoutError("Codex turn was interrupted");
       }
-      return selectFinalAgentMessage(turnCtx.messages, turnCtx.deltaBuffer);
+      return selectFinalAgentMessage(
+        turnCtx.messages,
+        turnCtx.deltaBuffer,
+        turnCtx,
+      );
     } catch (error) {
       turnCtx.clock.stop();
       if (timedOut) {
@@ -465,6 +492,31 @@ class CodexAppServerClient {
       this.#endTurn(threadId, turnCtx);
       throw error;
     }
+  }
+
+  // Adds the owner's words to the turn that runs; false when none does or it
+  // has just ended, and they are then a turn of their own.
+  async steerTurn(threadId, input) {
+    const turn = this.#activeTurns.get(threadId);
+    if (!turn?.turnId || turn.settled) return false;
+    try {
+      await this.request(
+        "turn/steer",
+        { threadId, expectedTurnId: turn.turnId, input },
+        { timeoutMs: STEER_TIMEOUT_MS },
+      );
+    } catch (error) {
+      this.#logger(
+        redactTelegramSecrets(
+          `[telegram] turn/steer not taken: ${error?.message ?? String(error)}`,
+          this.#token,
+        ),
+      );
+      return false;
+    }
+    turn.isSteered = true;
+    turn.clock.extend(turn.timeoutMs);
+    return true;
   }
 
   #endTurn(threadId, turnCtx) {
@@ -1131,6 +1183,14 @@ export class CodexSessionManager {
       await this.#rememberThread(chatKey, threadId);
       return reply;
     });
+  }
+
+  // What the owner writes while a turn runs goes into it, so the model hears it
+  // before its next step; resolves to whether the turn took it.
+  async steerTurn(chatId, input) {
+    const { threadId } = this.#sessions.get(String(chatId)) ?? {};
+    if (!threadId || !this.#client || this.#client.closed) return false;
+    return this.#client.steerTurn(threadId, input);
   }
 
   // After the turns before it, and not while the thread is being opened.
