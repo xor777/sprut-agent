@@ -569,20 +569,25 @@ export class TelegramBotRunner {
     return isNo;
   }
 
+  // Whether the turn that runs took the message. Two in a row reach it as
+  // written, and after one that waits (/new, a refusal) the next wait too.
   async #joinTurn(chatKey, msg) {
     const working = this.#working.get(chatKey);
-    if (!working || String(msg.text ?? "").startsWith("/")) return false;
-    // One after another: two messages in a row reach the turn as written.
-    working.joining = working.joining.then(async () => {
+    if (!working) return false;
+    const isCommand = String(msg.text ?? "").startsWith("/");
+    working.joining = working.joining.then(async (isOpen) => {
+      if (!isOpen || isCommand) return false;
       try {
         const input = await this.#readInput(msg);
         if (input === null) return true;
         const news = this.#notifications.newsFor(msg.chat.id);
         input.push(...news.input);
-        if (!(await this.#sessions.steerTurn(chatKey, input))) return false;
-        news.markKnown();
-        await working.standBelow();
-        return true;
+        // Before the turn hears it: its next words may come with the answer.
+        const settled = working.standBelow();
+        const isTaken = await this.#sessions.steerTurn(chatKey, input);
+        if (isTaken) news.markKnown();
+        await settled;
+        return isTaken;
       } catch (error) {
         this.#logger(
           `[telegram] message not joined to the turn: ${error?.message ?? String(error)}`,
@@ -672,7 +677,7 @@ export class TelegramBotRunner {
 
       progress = this.#createProgressTracker(chatId);
       this.#working.set(String(chatId), {
-        joining: Promise.resolve(),
+        joining: Promise.resolve(true),
         // What the bot says next stands below what the owner has just written.
         standBelow: () => {
           const above = progress;
