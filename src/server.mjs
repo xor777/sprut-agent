@@ -1280,6 +1280,7 @@ function toToolError(error) {
           "connection_failed",
           "invalid_message",
           "authentication_delayed",
+          "home_changing",
           "timeout",
           "state_storage_busy",
         ].includes(error.code),
