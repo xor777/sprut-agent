@@ -800,6 +800,12 @@ rl.on("line", async (line) => {
         });
       say("commentary", "Ищу лампу");
       if (prompt.includes("[ANSWERED]")) say("final_answer", "Лампа нашлась.");
+      if (prompt.includes("[SHORT]")) {
+        setTimeout(() => {
+          say("final_answer", "Не нашлась.");
+          finish("completed");
+        }, 400);
+      }
       state.onSteer = (more) => {
         say("commentary", "Слышу тебя");
         setTimeout(() => {
@@ -3506,6 +3512,17 @@ test("an answer that was ready when the owner wrote again is not lost", async (t
     bot.texts(1001).at(-1)?.includes("Ответ и на это: и ещё одну"),
   );
   assert.match(bot.texts(1001).at(-1), /^Лампа нашлась\./);
+});
+
+test("what is written after /new belongs to the new conversation, though the bot still works", async (t) => {
+  const bot = await startOwnerQuestionBot(t, { progressDelayMs: 20 });
+  bot.write(1001, "[SEARCHING] [SHORT] подключи лампу");
+  await waitFor(() => bot.texts(1001).includes("Ищу лампу"));
+  bot.write(1001, "/new");
+  bot.write(1001, "привет");
+  await waitFor(() => /привет/.test(bot.texts(1001).at(-1)));
+  assert.equal(bot.texts(1001).at(-1), "Ответ[thr_2]: привет");
+  assert.ok(bot.texts(1001).includes("Не нашлась."));
 });
 
 test("/new forgets the conversation that a press is just bringing back", async (t) => {
