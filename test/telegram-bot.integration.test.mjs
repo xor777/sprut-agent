@@ -677,7 +677,9 @@ rl.on("line", async (line) => {
       });
       return;
     }
-    send({ jsonrpc: "2.0", id: msg.id, result: { turnId: expectedTurnId } });
+    const taken = { jsonrpc: "2.0", id: msg.id, result: { turnId: expectedTurnId } };
+    if (active.isSteerSlow) setTimeout(() => send(taken), 500);
+    else send(taken);
     active.onSteer(input);
     return;
   }
@@ -806,7 +808,9 @@ rl.on("line", async (line) => {
           finish("completed");
         }, 400);
       }
+      state.isSteerSlow = prompt.includes("[SLOW_STEER]");
       state.onSteer = (more) => {
+        if (prompt.includes("[STEER_CRASH]")) process.exit(1);
         say("commentary", "Слышу тебя");
         setTimeout(() => {
           say(
@@ -3512,6 +3516,33 @@ test("an answer that was ready when the owner wrote again is not lost", async (t
     bot.texts(1001).at(-1)?.includes("Ответ и на это: и ещё одну"),
   );
   assert.match(bot.texts(1001).at(-1), /^Лампа нашлась\./);
+});
+
+test("an answer is whole though Codex confirms the added words after it", async (t) => {
+  const bot = await startOwnerQuestionBot(t, { progressDelayMs: 20 });
+  bot.write(1001, "[SEARCHING] [ANSWERED] [SLOW_STEER] подключи лампу");
+  await waitFor(() => bot.texts(1001).includes("Ищу лампу"));
+  bot.write(1001, "и ещё одну");
+  await waitFor(() =>
+    bot.texts(1001).at(-1)?.includes("Ответ и на это: и ещё одну"),
+  );
+  assert.match(bot.texts(1001).at(-1), /^Лампа нашлась\./);
+});
+
+// «Прибавь яркость» sent again would add twice.
+test("words the turn may have heard before Codex went away are not sent again", async (t) => {
+  const bot = await startOwnerQuestionBot(t, { progressDelayMs: 20 });
+  bot.write(1001, "[SEARCHING] [SLOW_STEER] [STEER_CRASH] подключи лампу");
+  await waitFor(() => bot.texts(1001).includes("Ищу лампу"));
+  bot.write(1001, "прибавь яркость на шаг");
+  await waitFor(() => bot.texts(1001).length >= 2);
+  bot.write(1001, "привет");
+  await waitFor(() => /привет/.test(bot.texts(1001).at(-1)));
+  const begun = (await bot.harness.readTrace())
+    .filter(({ event }) => event === "turn_begin")
+    .map(({ input }) => input[0].text);
+  assert.equal(begun.length, 2, begun.join(" | "));
+  assert.equal(begun[1], "привет");
 });
 
 test("what is written after /new belongs to the new conversation, though the bot still works", async (t) => {

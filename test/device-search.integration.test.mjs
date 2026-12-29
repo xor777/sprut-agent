@@ -1957,14 +1957,8 @@ test("a new device shows its maker and model beside the hub's name", async (t) =
   assert.equal(joining.new_devices[0].model, description);
 });
 
-// A lamp that fell off and is paired again keeps its entry: the agent waited
-// the whole search out though the lamp was back in five seconds (28.12.2026).
-test("a device that fell off and is paired again is reported back with its card", async (t) => {
-  const { hub, client } = await setup(t, await apartment());
-  const lamp = hub.state.accessories.find(
-    ({ extensionKey, online }) => extensionKey === ZIGBEE && online !== false,
-  );
-  lamp.online = false;
+// The device's window as the hub links it to its card; none while it joins.
+function linkCard(hub, lamp, { hasCard = true } = {}) {
   lamp.deviceWindow = `Controller/zigbee/Child/${lamp.deviceId}/`;
   hub.state.windows[lamp.deviceWindow] = {
     windowKey: lamp.deviceWindow,
@@ -1978,10 +1972,67 @@ test("a device that fell off and is paired again is reported back with its card"
         read: true,
         write: false,
         value: { intValue: 0 },
-        validValues: [{ value: { intValue: lamp.id }, name: lamp.name }],
+        validValues: hasCard
+          ? [{ value: { intValue: lamp.id }, name: lamp.name }]
+          : [],
       },
     ],
   };
+}
+
+test("a device on the network again without its card is not yet called back", async (t) => {
+  const { hub, client } = await setup(t, await apartment());
+  const lamp = hub.state.accessories.find(
+    ({ extensionKey, online }) => extensionKey === ZIGBEE && online !== false,
+  );
+  lamp.online = false;
+  linkCard(hub, lamp, { hasCard: false });
+  const started = await call(client, "device_search", {
+    extension_ref: zigbeeRef,
+  });
+  lamp.online = true;
+  const read = () =>
+    call(client, "get_device_search", {
+      search_ref: started.search_ref,
+      wait_seconds: 5,
+    });
+  const early = await read();
+  assert.equal(early.result, "waiting");
+  assert.equal(early.hints?.returned, undefined);
+  linkCard(hub, lamp);
+  assert.equal((await read()).result, "returned");
+});
+
+test("a returned device is seen among many that dropped off meanwhile", async (t) => {
+  const { hub, client } = await setup(t, await apartment());
+  const devices = hub.state.accessories.filter(
+    ({ extensionKey, virtual }) => extensionKey === ZIGBEE && !virtual,
+  );
+  const lamp = devices.at(-1);
+  for (const device of devices) device.online = device !== lamp;
+  linkCard(hub, lamp);
+  const started = await call(client, "device_search", {
+    extension_ref: zigbeeRef,
+  });
+  for (const device of devices) device.online = device === lamp;
+  const report = await call(client, "get_device_search", {
+    search_ref: started.search_ref,
+    wait_seconds: 5,
+  });
+  assert.ok(report.changed_devices_total > 10, "more than one answer lists");
+  assert.equal(report.result, "returned");
+  assert.equal(report.changed_devices[0].name, lamp.name);
+});
+
+// A lamp that fell off and is paired again keeps its entry: the agent waited
+// the whole search out though the lamp was back in five seconds (28.12.2026).
+test("a device that fell off and is paired again is reported back with its card", async (t) => {
+  const { hub, client } = await setup(t, await apartment());
+  const lamp = hub.state.accessories.find(
+    ({ extensionKey, online }) => extensionKey === ZIGBEE && online !== false,
+  );
+  lamp.online = false;
+  linkCard(hub, lamp);
   const started = await call(client, "device_search", {
     extension_ref: zigbeeRef,
   });

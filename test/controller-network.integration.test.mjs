@@ -385,6 +385,7 @@ test("the agent polls the network by the hub's own button and nothing else there
   });
   assert.equal(prepared.isError, false, JSON.stringify(prepared.data));
   assert.equal(prepared.data.button.name, "Опросить сеть");
+  assert.doesNotMatch(prepared.data.limitations.join(" "), /Telegram/);
   window.label.status = "Опрос узла: Люстра";
   window.label.progressBar = 5;
   const applied = await call(client, "apply_native_change", {
