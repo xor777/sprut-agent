@@ -269,7 +269,7 @@ export const METHOD_EVIDENCE = {
   ],
   "extensionChild.list": [
     OBSERVED,
-    "2026-09-17-extension-child-empty-list; a bridge's children, one per exportable accessory with its id, main or notConnected, also of a bridge that does not run (2026-10-13-wave4-contracts 3.2)",
+    "2026-09-17-extension-child-empty-list; a bridge's children, one per exportable accessory with its id, main or notConnected, also of a bridge that does not run (2026-10-13-wave4-contracts 3.2); description, the maker and the model, in every entry of a controller's list (2026-12-29-zigbee-network N6)",
   ],
   "extensionChild.get": [
     OBSERVED,
@@ -2745,7 +2745,7 @@ const HANDLERS = {
       .filter(({ id }) => !state.faults.unlistedChildren.has(id))
       .map((child) => {
         if (isJoining(state, child)) return child;
-        const { description: _d, status: _s, ...summary } = child;
+        const { status: _s, ...summary } = child;
         return summary;
       });
     return children.length === 0 ? {} : { children };
@@ -3522,6 +3522,7 @@ function announceJoining(state, extension, device) {
     status: "Подключение",
     progressBar: 10,
     optionsWindow: "",
+    ...(device.description ? { description: device.description } : {}),
   };
   state.joining.push(child);
   later(state, SEARCH_EVENT_DELAY_MS, () =>
@@ -5206,7 +5207,7 @@ function extensionChildren(state, extensionKey) {
       name: accessory.name,
       online: accessory.online,
       optionsWindow: accessory.deviceWindow ?? "",
-      description: `Устройство ${accessory.deviceId}`,
+      description: accessory.description ?? `Устройство ${accessory.deviceId}`,
       status: accessory.online ? "В сети" : "Не в сети",
     });
   }

@@ -1936,6 +1936,73 @@ test("devices of another controller are neither reported nor touched", async (t)
   );
 });
 
+// The hub names a new lamp after its template («Диммер»), so the agent told the
+// owner it had found a dimmer (29.12.2026): the model says what it is.
+test("a new device shows its maker and model beside the hub's name", async (t) => {
+  const description = "Philips LWG004 (Signify Netherlands B.V. LWG004)";
+  const { client } = await setup(
+    t,
+    await apartment({
+      pairing: [leakSensor({ childName: "Диммер", description })],
+    }),
+  );
+  const started = await call(client, "device_search", {
+    extension_ref: zigbeeRef,
+  });
+  const joining = await call(client, "get_device_search", {
+    search_ref: started.search_ref,
+    wait_seconds: 5,
+  });
+  assert.equal(joining.new_devices[0].name, "Диммер");
+  assert.equal(joining.new_devices[0].model, description);
+});
+
+// A lamp that fell off and is paired again keeps its entry: the agent waited
+// the whole search out though the lamp was back in five seconds (28.12.2026).
+test("a device that fell off and is paired again is reported back with its card", async (t) => {
+  const { hub, client } = await setup(t, await apartment());
+  const lamp = hub.state.accessories.find(
+    ({ extensionKey, online }) => extensionKey === ZIGBEE && online !== false,
+  );
+  lamp.online = false;
+  lamp.deviceWindow = `Controller/zigbee/Child/${lamp.deviceId}/`;
+  hub.state.windows[lamp.deviceWindow] = {
+    windowKey: lamp.deviceWindow,
+    label: { text: lamp.name },
+    options: [
+      {
+        key: "AccessoriesList",
+        name: "Аксессуары",
+        type: "GenericInteger",
+        inputType: "ACCESSORY_LIST",
+        read: true,
+        write: false,
+        value: { intValue: 0 },
+        validValues: [{ value: { intValue: lamp.id }, name: lamp.name }],
+      },
+    ],
+  };
+  const started = await call(client, "device_search", {
+    extension_ref: zigbeeRef,
+  });
+  lamp.online = true;
+
+  const report = await call(client, "get_device_search", {
+    search_ref: started.search_ref,
+    wait_seconds: 5,
+  });
+  assert.equal(report.result, "returned");
+  assert.deepEqual(report.new_devices, []);
+  const [back] = report.changed_devices;
+  assert.deepEqual(
+    back.accessories.map(({ ref, name }) => [ref, name]),
+    [[`${home}/accessory/${lamp.id}`, lamp.name]],
+  );
+  assert.equal(typeof report.hints.returned, "string");
+  assert.equal(report.active, true, "the owner may be adding more");
+  assert.equal(report.next.tool, "get_device_search");
+});
+
 test("an existing device of the controller that changes during the search is reported apart from new ones", async (t) => {
   const { hub, client } = await setup(t, await apartment());
   const started = await call(client, "device_search", {
@@ -1957,6 +2024,7 @@ test("an existing device of the controller that changes during the search is rep
       ref: `${zigbeeRef}/child/${lamp.deviceId}`,
       space_key: "main",
       name: lamp.name,
+      model: `Устройство ${lamp.deviceId}`,
       online: false,
       status: null,
       progress: null,
