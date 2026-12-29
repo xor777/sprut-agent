@@ -61,7 +61,7 @@ const DEVICE_LIMIT = 10;
 const SEARCH_REF_PART = "/device_search/";
 
 const OWNER_STEP =
-  "Tell the owner to put the new device into pairing mode now, as its manufacturer describes, close to the hub. Until ends_at the network is open: any device in pairing mode within range can join, not only the owner's. Then call next to wait for the hub to report the device. If the owner sees your messages only after your turn ends, tell them to put the device into pairing mode now, end the turn, and call get_device_search when they reply: a device that joined is still reported after the search ended.";
+  "Tell the owner to put the new device into pairing mode now, as its manufacturer describes, in the place where it will work: it joins through whatever mains-powered device of that network hears it best, so there is no need to carry it to the hub. Until ends_at the network is open: any device in pairing mode within range can join, not only the owner's. Then call next to wait for the hub to report the device. If the owner sees your messages only after your turn ends, tell them to put the device into pairing mode now, end the turn, and call get_device_search when they reply: a device that joined is still reported after the search ended.";
 
 export class DeviceSearches {
   #client;
@@ -357,12 +357,16 @@ export class DeviceSearches {
     for (const child of added.slice(0, DEVICE_LIMIT)) {
       newDevices.push(await this.#newDevice(search, child, deadline));
     }
-    const changedDevices = changed
-      .slice(0, DEVICE_LIMIT)
-      .map(({ child, fields }) => ({
+    const changedDevices = [];
+    for (const { child, fields } of changed.slice(0, DEVICE_LIMIT)) {
+      const isBack =
+        child.online === true && search.baseline.get(child.id).online === false;
+      changedDevices.push({
         ...publicChild(search, child),
         changed: fields.map((field) => PUBLIC_FIELD[field]),
-      }));
+        ...(isBack ? await this.#returnedCards(search, child, deadline) : {}),
+      });
+    }
     const active = search.ended === null && search.active === true;
     // Once this watch has ended, a run the controller shows is a later
     // search that this watch neither watches nor stops (#updateState).
@@ -482,6 +486,21 @@ export class DeviceSearches {
     } catch (error) {
       if (!isDeviceReadFailure(error)) throw error;
       return unreadable(error.code);
+    }
+  }
+
+  // The cards of a device back on the network, as it kept them.
+  async #returnedCards(search, child, deadline) {
+    try {
+      const accessories = await this.#linkedAccessories(
+        search,
+        child,
+        deadline,
+      );
+      return { returned: true, accessories: accessories ?? [] };
+    } catch (error) {
+      if (!isDeviceReadFailure(error)) throw error;
+      return { returned: true, accessories: [], read_error: error.code };
     }
   }
 
@@ -879,6 +898,10 @@ function childState(child) {
     id: child.id,
     spaceKey: typeof child.spaceKey === "string" ? child.spaceKey : null,
     name: typeof child.name === "string" ? child.name : null,
+    model:
+      typeof child.description === "string" && child.description.length > 0
+        ? child.description
+        : null,
     online: typeof child.online === "boolean" ? child.online : null,
     status:
       typeof child.status === "string" && child.status.length > 0
@@ -982,6 +1005,7 @@ function publicChild(search, child) {
     ref: extensionChildRef(search.serial, search.extensionKey, child.id),
     space_key: child.spaceKey,
     name: child.name,
+    ...(child.model ? { model: child.model } : {}),
     online: child.online,
     status: child.status,
     progress: child.progress,
@@ -1200,11 +1224,13 @@ function isDeviceReadFailure(error) {
 // What the search has brought, summed up over its new devices: waiting
 // (nothing new yet), joined (a new device has its accessory), joining (the
 // hub is still adding one), unreadable (one could not be read now), failed
-// (the hub shows an error for each) or no_new_device (ended with nothing
-// new). The hints say what to do for each outcome present.
+// (the hub shows an error for each), returned (nothing new, but a device that
+// was off the network is on it again) or no_new_device (ended with neither).
+// The hints say what to do for each outcome present.
 function searchResult(view) {
   const outcomes = deviceOutcomes(view);
   if (outcomes.size === 0) {
+    if (hasReturned(view)) return "returned";
     return view.active === false ? "no_new_device" : "waiting";
   }
   if (outcomes.has("found")) return "joined";
@@ -1212,6 +1238,9 @@ function searchResult(view) {
   if (outcomes.has("unreadable")) return "unreadable";
   return "failed";
 }
+
+const hasReturned = (view) =>
+  view.changedDevices.some(({ returned }) => returned === true);
 
 function deviceOutcomes(view) {
   return new Set(view.newDevices.map(({ accessory_status: status }) => status));
@@ -1254,7 +1283,7 @@ function reportGuidance(search, view) {
   if (view.later) {
     hints.search =
       "This search has ended, but the controller's network is open again by a later search, as one started in the SprutHub app, that this ref neither watches nor stops: any device in pairing mode within range can join. device_search with the extension_ref returns that search with its own stop. Tell the owner the network is still open.";
-  } else if (outcomes.size === 0 && !running) {
+  } else if (outcomes.size === 0 && !running && !hasReturned(view)) {
     hints.search = `The search ended and no new device is listed${
       search.startedBeforeWatch
         ? ": the search was already running when the count of new devices began, and devices that joined before that are not counted"
@@ -1263,10 +1292,13 @@ function reportGuidance(search, view) {
       view.changedTotal > 0
         ? " Earlier devices of the controller changed (changed_devices): a device paired again keeps its entry and shows there, not as new."
         : ""
-    } Tell the owner and offer to start the search again once the device is in pairing mode near the hub.`;
+    } Tell the owner and offer to start the search again once the device is in pairing mode. If the search is too short for the owner, DiscoveryTime in the home's settings window sets how long the next ones last (window_option).`;
+  }
+  if (hasReturned(view)) {
+    hints.returned = `A device that was off the network is back on it (changed_devices, returned), with its card, room and scenarios. If it is the one the owner was pairing, it is done: say so${running ? " and stop the search unless more are to be added" : ""}. It may also have only got its power back.`;
   }
   if (outcomes.has("found")) {
-    hints.found = `A new device joined. A device listed after the search ended may have been added another way, for example in the SprutHub app. Place and name only the device the owner's request covers, with prepare_native_change operation accessory_placement (target_ref, room_ref, name, reason). Keep a room or name the owner already gave it. If it still has a technical name, such as a model code, give it a name the owner recognises: what it is, with the room only if needed to tell it apart; its tile shows the service's name, so follow the rename's next or tiles (service_name). If unsure which device is the owner's, ask.${running ? " Stop the search once no other device is to be added." : ""}`;
+    hints.found = `A new device joined. Its model says what it is; the name may be the hub's template's. A device listed after the search ended may have been added another way, for example in the SprutHub app. Place and name only the device the owner's request covers, with prepare_native_change operation accessory_placement (target_ref, room_ref, name, reason). Keep a room or name the owner already gave it. If it still has a technical name, such as a model code, give it a name the owner recognises: what it is, with the room only if needed to tell it apart; its tile shows the service's name, so follow the rename's next or tiles (service_name). If unsure which device is the owner's, ask.${running ? " If the owner is adding several, keep the search open and go on with next: each shows here as it joins. Otherwise stop it." : ""}`;
   }
   if (outcomes.has("pending")) {
     hints.pending = running

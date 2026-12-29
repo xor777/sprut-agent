@@ -723,7 +723,7 @@ registerTool(
   {
     title: "Wait for devices joining a SprutHub search",
     description:
-      "Read-only. Waits up to wait_seconds and returns as soon as something changes: whether the search runs (active, ends_at, seconds_left) or how it ended, the controller's devices new since it started with the accessories they created (ref, name, room, services), and earlier devices that changed. result sums it up: joined, joining, unreadable, failed, waiting or no_new_device; hints say what to do for each outcome. A device has joined only when it is listed here.",
+      "Read-only. Waits up to wait_seconds and returns as soon as something changes: whether the search runs (active, ends_at, seconds_left) or how it ended, the controller's devices new since it started with the accessories they created (ref, name, room, services), and earlier devices that changed. result sums it up: joined, joining, unreadable, failed, returned (a device paired again is back with its card), waiting or no_new_device; hints say what to do for each outcome. A device has joined only when it is listed here.",
     inputSchema: {
       search_ref: z.string().min(1),
       wait_seconds: z.number().int().min(0).max(20).default(20),
