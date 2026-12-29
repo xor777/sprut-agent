@@ -665,6 +665,23 @@ rl.on("line", async (line) => {
     return;
   }
 
+  // As codex 0.170 has it: input for the turn that runs, refused for another.
+  if (msg.method === "turn/steer") {
+    const { threadId, expectedTurnId, input } = msg.params;
+    const active = activeTurnByThread.get(threadId);
+    if (!active?.onSteer || active.turnId !== expectedTurnId) {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32600, message: "no active turn to steer" },
+      });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { turnId: expectedTurnId } });
+    active.onSteer(input);
+    return;
+  }
+
   if (msg.method === "turn/start") {
     const { threadId, input = [] } = msg.params;
     const turnId = "turn_" + (++turnSeq);
@@ -771,6 +788,28 @@ rl.on("line", async (line) => {
 
     if (prompt.includes("[CRASH]")) {
       setTimeout(() => process.exit(1), 20);
+      return;
+    }
+
+    if (prompt.includes("[SEARCHING]")) {
+      const say = (phase, text) =>
+        send({
+          jsonrpc: "2.0",
+          method: "item/completed",
+          params: { threadId, turnId, item: { type: "agentMessage", phase, text } },
+        });
+      say("commentary", "Ищу лампу");
+      if (prompt.includes("[ANSWERED]")) say("final_answer", "Лампа нашлась.");
+      state.onSteer = (more) => {
+        say("commentary", "Слышу тебя");
+        setTimeout(() => {
+          say(
+            "final_answer",
+            "Ответ и на это: " + more.map((item) => item.text ?? item.type).join(" | "),
+          );
+          finish("completed");
+        }, 150);
+      };
       return;
     }
 
@@ -3434,6 +3473,41 @@ test("presses, turns and questions do not wait for each other", async (t) => {
   await waitFor(async () => (await bot.answers()).length === 1);
 });
 
+// The owner's «Подожди, какой диммер?» waited a minute for the search to end
+// (29.12.2026).
+test("what the owner writes while the bot works reaches it at once, in the same turn", async (t) => {
+  const bot = await startOwnerQuestionBot(t, { progressDelayMs: 20 });
+  bot.write(1001, "[SEARCHING] подключи лампу");
+  await waitFor(() => bot.texts(1001).includes("Ищу лампу"));
+  bot.write(1001, "подожди, какой диммер?");
+  await waitFor(() => bot.texts(1001).length === 3);
+  assert.deepEqual(bot.texts(1001), [
+    "Ищу лампу",
+    "Слышу тебя",
+    "Ответ и на это: подожди, какой диммер?",
+  ]);
+  assert.equal(
+    bot.tg.editedMessages(1001).length,
+    0,
+    "what is said after the owner's message stands below it",
+  );
+  const turns = (await bot.harness.readTrace()).filter(
+    ({ event }) => event === "turn_begin",
+  );
+  assert.equal(turns.length, 1);
+});
+
+test("an answer that was ready when the owner wrote again is not lost", async (t) => {
+  const bot = await startOwnerQuestionBot(t, { progressDelayMs: 20 });
+  bot.write(1001, "[SEARCHING] [ANSWERED] подключи лампу");
+  await waitFor(() => bot.texts(1001).includes("Ищу лампу"));
+  bot.write(1001, "и ещё одну");
+  await waitFor(() =>
+    bot.texts(1001).at(-1)?.includes("Ответ и на это: и ещё одну"),
+  );
+  assert.match(bot.texts(1001).at(-1), /^Лампа нашлась\./);
+});
+
 test("/new forgets the conversation that a press is just bringing back", async (t) => {
   const bot = await startRemoteBot(t);
   await bot.show({ title: "Свет", rows: [CHANDELIER] });
@@ -3513,6 +3587,15 @@ test("what the home has to say comes to each owner as it is and in order, the sa
   // (2026-12-22-notifications N5).
   for (const text of ["Добавлен - Лампа «Кухня»", "Удалён - Лампа «Кухня»"]) {
     bot.hub.emit({ server: { message: { text, icon: "shs shs-sprut" } } });
+  }
+  // And what it does to a new lamp (2026-12-29-zigbee-network N7).
+  for (const text of [
+    "ZigBee - Найдено новое устройство: 1F15",
+    "ZigBee - 0017880100000001/1F15, Лампа 1: Настройка, (11/0006_OnOff/4003_StartUpOnOff) -> (255)",
+    "ZigBee - Обновление: 0017880100000001/1F15, [492] Лампа 1, mc=4107",
+    "ZigBee - Обновлено: 0017880100000001/1F15, [492] Лампа 1, mc=4107",
+  ]) {
+    bot.hub.emit({ server: { message: { text } } });
   }
   bot.hub.notify(text);
   bot.hub.notify(text);
