@@ -1341,6 +1341,7 @@ test("a home that keeps changing during every read is not answered from those re
 
   const answer = await callError("find_devices", { query: "торшер" });
   assert.equal(answer.error.code, "home_changing");
+  assert.equal(answer.error.retryable, true, "the answer says to retry");
   assert.equal(answer.error.action, "retry");
 });
 
