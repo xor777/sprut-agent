@@ -5209,6 +5209,8 @@ function extensionChildren(state, extensionKey) {
       optionsWindow: accessory.deviceWindow ?? "",
       description: accessory.description ?? `Устройство ${accessory.deviceId}`,
       status: accessory.online ? "В сети" : "Не в сети",
+      // A known device joining again; its bar was not seen on a hub.
+      ...(accessory.rejoining ?? {}),
     });
   }
   const joining = state.joining

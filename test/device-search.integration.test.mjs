@@ -2024,6 +2024,38 @@ test("a returned device is seen among many that dropped off meanwhile", async (t
   assert.equal(report.changed_devices[0].name, lamp.name);
 });
 
+// The power is back: every lamp returns, and all but one still join.
+test("a returned device is seen among many that still join", async (t) => {
+  const { hub, client } = await setup(t, await apartment());
+  const devices = hub.state.accessories.filter(
+    ({ extensionKey, virtual }) => extensionKey === ZIGBEE && !virtual,
+  );
+  const lamp = devices.at(-1);
+  for (const device of devices) {
+    device.online = false;
+    linkCard(hub, device);
+  }
+  const started = await call(client, "device_search", {
+    extension_ref: zigbeeRef,
+  });
+  for (const device of devices) {
+    device.online = true;
+    if (device !== lamp) device.rejoining = { progressBar: 10 };
+  }
+  const report = await call(client, "get_device_search", {
+    search_ref: started.search_ref,
+    wait_seconds: 5,
+  });
+  assert.ok(report.changed_devices_total > 10, "more than one answer lists");
+  assert.equal(report.result, "returned");
+  assert.deepEqual(
+    report.changed_devices
+      .filter(({ returned }) => returned)
+      .map(({ name }) => name),
+    [lamp.name],
+  );
+});
+
 // A lamp that fell off and is paired again keeps its entry: the agent waited
 // the whole search out though the lamp was back in five seconds (28.12.2026).
 test("a device that fell off and is paired again is reported back with its card", async (t) => {
