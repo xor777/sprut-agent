@@ -669,7 +669,11 @@ rl.on("line", async (line) => {
   if (msg.method === "turn/steer") {
     const { threadId, expectedTurnId, input } = msg.params;
     const active = activeTurnByThread.get(threadId);
-    if (!active?.onSteer || active.turnId !== expectedTurnId) {
+    if (
+      !active?.onSteer ||
+      active.isDeaf ||
+      active.turnId !== expectedTurnId
+    ) {
       send({
         jsonrpc: "2.0",
         id: msg.id,
@@ -809,6 +813,7 @@ rl.on("line", async (line) => {
         }, 400);
       }
       state.isSteerSlow = prompt.includes("[SLOW_STEER]");
+      state.isDeaf = prompt.includes("[DEAF]");
       state.onSteer = (more) => {
         if (prompt.includes("[STEER_CRASH]")) process.exit(1);
         say("commentary", "Слышу тебя");
@@ -3527,6 +3532,31 @@ test("an answer is whole though Codex confirms the added words after it", async 
     bot.texts(1001).at(-1)?.includes("Ответ и на это: и ещё одну"),
   );
   assert.match(bot.texts(1001).at(-1), /^Лампа нашлась\./);
+});
+
+test("an answer that was ready reaches the owner though Codex goes away over the added words", async (t) => {
+  const bot = await startOwnerQuestionBot(t, { progressDelayMs: 20 });
+  bot.write(1001, "[SEARCHING] [ANSWERED] [STEER_CRASH] подключи лампу");
+  await waitFor(() => bot.texts(1001).includes("Ищу лампу"));
+  bot.write(1001, "и ещё одну");
+  await waitFor(() => bot.texts(1001).length === 3);
+  assert.equal(bot.texts(1001)[1], "Лампа нашлась.");
+  assert.notEqual(bot.texts(1001)[2], "Лампа нашлась.", "and what failed");
+});
+
+test("what is written after /new waits for it through the turns before it", async (t) => {
+  const bot = await startOwnerQuestionBot(t, { progressDelayMs: 20 });
+  bot.write(1001, "[SEARCHING] [SHORT] [DEAF] подключи лампу");
+  await waitFor(() => bot.texts(1001).includes("Ищу лампу"));
+  // Refused by the first turn, it has one of its own, still before /new.
+  bot.write(1001, "[SEARCHING] [SHORT] и вторую");
+  bot.write(1001, "/new");
+  await waitFor(
+    () => bot.texts(1001).filter((text) => text === "Ищу лампу").length === 2,
+  );
+  bot.write(1001, "привет");
+  await waitFor(() => /привет/.test(bot.texts(1001).at(-1)));
+  assert.equal(bot.texts(1001).at(-1), "Ответ[thr_2]: привет");
 });
 
 // «Прибавь яркость» sent again would add twice.
