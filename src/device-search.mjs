@@ -358,13 +358,19 @@ export class DeviceSearches {
       newDevices.push(await this.#newDevice(search, child, deadline));
     }
     const changedDevices = [];
+    const isBack = ({ child }) =>
+      child.online === true &&
+      child.error === null &&
+      search.baseline.get(child.id).online === false;
+    // First those back on the network: many may drop off meanwhile.
+    changed.sort((a, b) => isBack(b) - isBack(a));
     for (const { child, fields } of changed.slice(0, DEVICE_LIMIT)) {
-      const isBack =
-        child.online === true && search.baseline.get(child.id).online === false;
       changedDevices.push({
         ...publicChild(search, child),
         changed: fields.map((field) => PUBLIC_FIELD[field]),
-        ...(isBack ? await this.#returnedCards(search, child, deadline) : {}),
+        ...(isBack({ child })
+          ? await this.#returnedCards(search, child, deadline)
+          : {}),
       });
     }
     const active = search.ended === null && search.active === true;
@@ -489,7 +495,8 @@ export class DeviceSearches {
     }
   }
 
-  // The cards of a device back on the network, as it kept them.
+  // The cards of a device back on the network, as it kept them. While it still
+  // joins, or without a card of its own, it is not back yet.
   async #returnedCards(search, child, deadline) {
     try {
       const accessories = await this.#linkedAccessories(
@@ -497,10 +504,11 @@ export class DeviceSearches {
         child,
         deadline,
       );
-      return { returned: true, accessories: accessories ?? [] };
+      if (child.progress !== null || !accessories?.length) return {};
+      return { returned: true, accessories };
     } catch (error) {
       if (!isDeviceReadFailure(error)) throw error;
-      return { returned: true, accessories: [], read_error: error.code };
+      return { read_error: error.code };
     }
   }
 

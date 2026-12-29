@@ -1119,9 +1119,13 @@ export function publicWindowButtonChange(change, { verification } = {}) {
                   ? [
                       "ZigBee Repair (re-pairing/re-interviewing) runs asynchronously on the controller and device after SprutHub acknowledges the button press; window and child readback only reflects what the hub currently reports and does not prove re-interview completed.",
                     ]
-                  : [
-                      "An acknowledged Telegram Login or Logout button press triggers asynchronous hub state changes; observed_effect reflects the subsequent readback and may still be settling.",
-                    ]),
+                  : change.button_kind === "network_poll"
+                    ? [
+                        "The hub polls the routers one by one after it takes the press: about 8 minutes for 58 of them on the owner's hub. hub_status tells how far it is; read the controller with get_entity include network, whose neighbours fill in meanwhile.",
+                      ]
+                    : [
+                        "An acknowledged Telegram Login or Logout button press triggers asynchronous hub state changes; observed_effect reflects the subsequent readback and may still be settling.",
+                      ]),
             ]),
       ...readbackErrorLimitation(change),
       "An unknown outcome after a lost reply is never resent automatically; check get_native_change before preparing a new press.",

@@ -194,8 +194,6 @@ function buildCodexConfigToml({
   ].join("\n");
 }
 
-const STEER_TIMEOUT_MS = 10_000;
-
 // The time limit of a turn. It stands still while the owner is asked: their
 // thinking is not the turn's work.
 class TurnClock {
@@ -494,16 +492,19 @@ class CodexAppServerClient {
     }
   }
 
-  // Adds the owner's words to the turn that runs; false when none does or it
-  // has just ended, and they are then a turn of their own.
+  // Adds the owner's words to the turn that runs; false when none does or Codex
+  // refused them, and they are then a turn of their own. Without a reply the
+  // turn may have heard them: they are not sent again, and the turn's own
+  // failure tells the owner.
   async steerTurn(threadId, input) {
     const turn = this.#activeTurns.get(threadId);
     if (!turn?.turnId || turn.settled) return false;
+    turn.isSteered = true;
     try {
       await this.request(
         "turn/steer",
         { threadId, expectedTurnId: turn.turnId, input },
-        { timeoutMs: STEER_TIMEOUT_MS },
+        { timeoutMs: turn.timeoutMs },
       );
     } catch (error) {
       this.#logger(
@@ -512,9 +513,8 @@ class CodexAppServerClient {
           this.#token,
         ),
       );
-      return false;
+      return !(error instanceof CodexRpcError);
     }
-    turn.isSteered = true;
     turn.clock.extend(turn.timeoutMs);
     return true;
   }
