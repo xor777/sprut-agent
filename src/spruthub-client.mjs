@@ -3373,6 +3373,15 @@ export class SprutHubClient {
           accessory.deviceId,
           deadline,
         );
+        // Asked for nothing else, the device's values are not the answer.
+        if (requested.size === 1) {
+          entity.services = entity.services.map(({ ref, name, type }) => ({
+            ref,
+            name,
+            type,
+          }));
+          delete entity.options_next;
+        }
       }
       if (
         requested.has("physical_configuration") ||
