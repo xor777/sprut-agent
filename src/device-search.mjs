@@ -361,6 +361,7 @@ export class DeviceSearches {
     const isBack = ({ child }) =>
       child.online === true &&
       child.error === null &&
+      child.progress === null &&
       search.baseline.get(child.id).online === false;
     // First those back on the network: many may drop off meanwhile.
     changed.sort((a, b) => isBack(b) - isBack(a));
@@ -495,8 +496,8 @@ export class DeviceSearches {
     }
   }
 
-  // The cards of a device back on the network, as it kept them. While it still
-  // joins, or without a card of its own, it is not back yet.
+  // The cards of a device back on the network, as it kept them; without a card
+  // it is not back yet.
   async #returnedCards(search, child, deadline) {
     try {
       const accessories = await this.#linkedAccessories(
@@ -504,7 +505,7 @@ export class DeviceSearches {
         child,
         deadline,
       );
-      if (child.progress !== null || !accessories?.length) return {};
+      if (!accessories?.length) return {};
       return { returned: true, accessories };
     } catch (error) {
       if (!isDeviceReadFailure(error)) throw error;
