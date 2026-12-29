@@ -232,6 +232,30 @@ test("a device shows through which devices it reaches the hub, by name and room"
   );
 });
 
+// A socket's own values are 13 KB on the owner's hub; the question is about its
+// connection.
+test("asked only for its network, a device leaves its values out", async (t) => {
+  const { client } = await setup(t);
+  const read = async (include) =>
+    (
+      await call(client, "get_entity", {
+        entity_ref: accessoryRef(STRIP),
+        include,
+      })
+    ).data.entity;
+  const brief = await read(["network"]);
+  assert.equal(brief.name, "Светодиодная лента");
+  assert.ok("last_report_at" in brief, "whether it is heard at all");
+  assert.ok(brief.services.length > 0);
+  assert.equal(
+    brief.services.some((service) => "characteristics" in service),
+    false,
+  );
+  const whole = await read(["network", "relations"]);
+  assert.ok(whole.services[0].characteristics.length > 0);
+  assert.ok(whole.network && whole.relations);
+});
+
 test("the controller sums its network up: who carries the others, who is off, who is weak", async (t) => {
   const { client } = await setup(t);
   const network = await networkOf(client, ZIGBEE);
