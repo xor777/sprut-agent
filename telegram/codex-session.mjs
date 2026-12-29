@@ -80,6 +80,11 @@ export class CodexTurnError extends Error {
   }
 }
 
+const answersOf = (messages) =>
+  messages
+    .filter(({ phase, text }) => phase === "final_answer" && text?.trim())
+    .map(({ text }) => text.trim());
+
 // A turn the owner wrote into may answer more than once: isSteered gives all
 // its answers.
 export function selectFinalAgentMessage(
@@ -90,10 +95,8 @@ export function selectFinalAgentMessage(
   const nonEmpty = messages.filter(
     (item) => typeof item?.text === "string" && item.text.trim().length > 0,
   );
-  const answers = nonEmpty.filter(({ phase }) => phase === "final_answer");
-  if (isSteered && answers.length > 1) {
-    return answers.map(({ text }) => text.trim()).join("\n\n");
-  }
+  const answers = answersOf(nonEmpty);
+  if (isSteered && answers.length > 1) return answers.join("\n\n");
   for (let i = nonEmpty.length - 1; i >= 0; i -= 1) {
     if (nonEmpty[i].phase === "final_answer") {
       return nonEmpty[i].text.trim();
@@ -367,6 +370,7 @@ class CodexAppServerClient {
     onProgress = null,
     onQuestion = null,
     onTool = null,
+    onUnfinished = null,
   }) {
     let resolveCompletion;
     let rejectCompletion;
@@ -479,6 +483,8 @@ class CodexAppServerClient {
       );
     } catch (error) {
       turnCtx.clock.stop();
+      const ready = answersOf(turnCtx.messages);
+      if (ready.length > 0) onUnfinished?.(ready.join("\n\n"));
       if (timedOut) {
         await this.#interruptTurn(
           threadId,
@@ -1163,8 +1169,13 @@ export class CodexSessionManager {
 
   // onQuestion(message, { signal }) puts a question of sprut-agent to the owner
   // and resolves to accept, decline or cancel; onTool(args) runs show_remote
-  // and resolves to the text for the model.
-  sendTurn(chatId, input, { onProgress, onQuestion, onTool } = {}) {
+  // and resolves to the text for the model; onUnfinished(text) gets the answers
+  // that were ready when the turn failed.
+  sendTurn(
+    chatId,
+    input,
+    { onProgress, onQuestion, onTool, onUnfinished } = {},
+  ) {
     const chatKey = String(chatId);
     return this.#enqueueChat(chatKey, async () => {
       const { client, threadId } = await this.#ready(chatKey);
@@ -1179,6 +1190,7 @@ export class CodexSessionManager {
         onProgress,
         onQuestion,
         onTool,
+        onUnfinished,
       });
       await this.#rememberThread(chatKey, threadId);
       return reply;

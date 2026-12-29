@@ -206,8 +206,12 @@ export class TelegramBotRunner {
   #typingIntervalMs;
   #retryDelayMs;
   #progressDelayMs;
-  // The chats with a turn that runs now (#joinTurn).
+  // The chats with a turn that runs now, by chat (#tellTurn).
   #working = new Map();
+  // By chat, whether each message joined that turn, decided one after another,
+  // and how many now wait for a turn of their own (#joinTurn).
+  #joins = new Map();
+  #waiting = new Map();
   #progressEditIntervalMs;
   #now;
   #offsetFile;
@@ -414,11 +418,11 @@ export class TelegramBotRunner {
 
     const chatKey = String(msg.chat.id);
     const previous = this.#chatQueues.get(chatKey) ?? Promise.resolve();
-    // Written while the bot works, it goes into that very answer; what the turn
-    // does not take waits for its own, in the order written.
     const joined = this.#joinTurn(chatKey, msg);
     const run = previous.then(async () => {
-      if (!(await joined)) await this.#handleAuthorizedMessage(msg);
+      if (await joined) return;
+      this.#waiting.set(chatKey, this.#waiting.get(chatKey) - 1);
+      await this.#handleAuthorizedMessage(msg);
     });
 
     const tracked = run
@@ -569,33 +573,43 @@ export class TelegramBotRunner {
     return isNo;
   }
 
-  // Whether the turn that runs took the message. Two in a row reach it as
-  // written, and after one that waits (/new, a refusal) the next wait too.
-  async #joinTurn(chatKey, msg) {
-    const working = this.#working.get(chatKey);
-    if (!working) return false;
-    const isCommand = String(msg.text ?? "").startsWith("/");
-    working.joining = working.joining.then(async (isOpen) => {
-      if (!isOpen || isCommand) return false;
-      try {
-        const input = await this.#readInput(msg);
-        if (input === null) return true;
-        const news = this.#notifications.newsFor(msg.chat.id);
-        input.push(...news.input);
-        // Before the turn hears it: its next words may come with the answer.
-        const settled = working.standBelow();
-        const isTaken = await this.#sessions.steerTurn(chatKey, input);
-        if (isTaken) news.markKnown();
-        await settled;
-        return isTaken;
-      } catch (error) {
-        this.#logger(
-          `[telegram] message not joined to the turn: ${error?.message ?? String(error)}`,
-        );
+  // Written while the bot works, a message goes into that very answer, unless
+  // one before it still waits for its own turn: /new, or one not taken. So all
+  // are heard once and in the order written.
+  #joinTurn(chatKey, msg) {
+    const joined = (this.#joins.get(chatKey) ?? Promise.resolve()).then(
+      async () => {
+        const waiting = this.#waiting.get(chatKey) ?? 0;
+        if (waiting === 0 && (await this.#tellTurn(chatKey, msg))) return true;
+        this.#waiting.set(chatKey, waiting + 1);
         return false;
-      }
-    });
-    return working.joining;
+      },
+    );
+    this.#joins.set(chatKey, joined);
+    return joined;
+  }
+
+  // Whether the turn that runs took the message.
+  async #tellTurn(chatKey, msg) {
+    const working = this.#working.get(chatKey);
+    if (!working || String(msg.text ?? "").startsWith("/")) return false;
+    try {
+      const input = await this.#readInput(msg);
+      if (input === null) return true;
+      const news = this.#notifications.newsFor(msg.chat.id);
+      input.push(...news.input);
+      // Before the turn hears it: its next words may come with the answer.
+      const settled = working.standBelow();
+      const isTaken = await this.#sessions.steerTurn(chatKey, input);
+      if (isTaken) news.markKnown();
+      await settled;
+      return isTaken;
+    } catch (error) {
+      this.#logger(
+        `[telegram] message not joined to the turn: ${error?.message ?? String(error)}`,
+      );
+      return false;
+    }
   }
 
   // The message as input for the model; null when it cannot be one, which the
@@ -666,6 +680,7 @@ export class TelegramBotRunner {
 
     let stopTyping = this.#startTypingLoop(chatId);
     let progress = null;
+    let ready = null;
     try {
       const input = await this.#readInput(msg);
       if (input === null || this.#stopped) {
@@ -677,7 +692,6 @@ export class TelegramBotRunner {
 
       progress = this.#createProgressTracker(chatId);
       this.#working.set(String(chatId), {
-        joining: Promise.resolve(true),
         // What the bot says next stands below what the owner has just written.
         standBelow: () => {
           const above = progress;
@@ -697,6 +711,9 @@ export class TelegramBotRunner {
           return action;
         },
         onTool: (args) => this.#remotes.show(chatId, args),
+        onUnfinished: (answer) => {
+          ready = answer;
+        },
       });
       news.markKnown();
       stopTyping();
@@ -717,6 +734,7 @@ export class TelegramBotRunner {
       this.#logger(
         `[telegram] error handling chat ${chatId}: ${error?.message ?? String(error)}`,
       );
+      if (ready) await this.#safeSendMessage(chatId, ready);
       await this.#safeSendMessage(chatId, this.#formatUserError(error));
     } finally {
       this.#working.delete(String(chatId));
