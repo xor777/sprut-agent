@@ -14,7 +14,9 @@ const genericKindByType = new Map([
   ["GenericString", "stringValue"],
 ]);
 
-export const TELEGRAM_WINDOW_KEY_PATTERN = /^Notification\/(telegram_[^/]+)\/$/;
+export const CONTROLLER_WINDOW_KEY_PATTERN = /^Controller\/[^/]+\/$/;
+export const NETWORK_POLL_KEY = "MeshAction";
+const TELEGRAM_WINDOW_KEY_PATTERN = /^Notification\/(telegram_[^/]+)\/$/;
 export const TELEGRAM_SAFE_TEXT_KEYS = new Set([
   "BotApiUrl",
   "ProxyHost",
@@ -104,6 +106,7 @@ export function isAllowedWindowButtonWindowKey(windowKey) {
   return (
     typeof windowKey === "string" &&
     (TELEGRAM_WINDOW_KEY_PATTERN.test(windowKey) ||
+      CONTROLLER_WINDOW_KEY_PATTERN.test(windowKey) ||
       CONTROLLER_CHILD_WINDOW_KEY_PATTERN.test(windowKey))
   );
 }
@@ -135,6 +138,19 @@ export function matchAllowedWindowButton(windowKey, optionKey) {
       };
     }
     return null;
+  }
+  if (
+    CONTROLLER_WINDOW_KEY_PATTERN.test(windowKey) &&
+    optionKey === NETWORK_POLL_KEY
+  ) {
+    return {
+      id: "network_poll",
+      inputType: "BUTTON",
+      requiresConfirmation: false,
+      requiresTelegramToken: false,
+      extensionKey: null,
+      childId: null,
+    };
   }
   const controllerChild = parseControllerChildWindowKey(windowKey);
   if (controllerChild) {
@@ -194,6 +210,12 @@ export function matchAllowedWindowButton(windowKey, optionKey) {
 // Live wire contract (SprutHub 3.0.0 rev 20131): pressing a single BUTTON or
 // BUTTON_DANGER sends its current typed scalar envelope when read=true (C1), or
 // validValues[0].value when write=true && read!==true and validValues has length 1 (C3).
+// «Опросить сеть» (0) asks the routers whom they hear; the button's other
+// choice only redraws the map, which each read of the window gives anew.
+export function networkPollChoice(option) {
+  return option.validValues?.find(({ value }) => value?.intValue === 0);
+}
+
 export function extractButtonPayload(option) {
   if (
     !option ||
@@ -201,6 +223,9 @@ export function extractButtonPayload(option) {
     !BUTTON_INPUT_TYPES.has(option.inputType)
   ) {
     return null;
+  }
+  if (option.key === NETWORK_POLL_KEY) {
+    return networkPollChoice(option) ? { kind: "intValue", value: 0 } : null;
   }
   if (option.read === true) {
     if (Array.isArray(option.validValues) && option.validValues.length > 1) {

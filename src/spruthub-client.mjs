@@ -11,6 +11,11 @@ import {
   withShownHttpUrls,
 } from "./block-summary.mjs";
 import { ACCESSORY_ID_METHODS } from "./code-device-refs.mjs";
+import {
+  ControllerNetwork,
+  meshOption,
+  NO_NETWORK_MAP,
+} from "./controller-network.mjs";
 import { HomeState, QUIET_MS } from "./home-state.mjs";
 import {
   groupLamps,
@@ -23,6 +28,7 @@ import {
   inspectNativeOption,
   isAllowedTelegramTextOption,
   isSelectableNativeValidValue,
+  NETWORK_POLL_KEY,
   nativeScalarContract,
   publicWindowButtonNativeChange,
 } from "./native-option-contract.mjs";
@@ -3049,6 +3055,15 @@ export class SprutHubClient {
       entity = await this.#readExtensionEntity(parsed, requested, deadline);
     } else if (parsed.kind === "extension_child") {
       entity = await this.#readExtensionChildEntity(parsed, deadline);
+      if (requested.has("network")) {
+        await this.#addNetwork(
+          entity,
+          parsed.serial,
+          parsed.extensionKey,
+          parsed.childId,
+          deadline,
+        );
+      }
     } else if (parsed.kind === "window") {
       entity = await this.#readWindowEntity(parsed, requested, deadline);
     } else if (parsed.kind === "dashboard") {
@@ -3349,6 +3364,15 @@ export class SprutHubClient {
           if (!(error instanceof SprutHubError)) throw error;
           markIncludeUnread(entity, "bridges", error);
         }
+      }
+      if (requested.has("network")) {
+        await this.#addNetwork(
+          entity,
+          parsed.serial,
+          accessory.extensionKey,
+          accessory.deviceId,
+          deadline,
+        );
       }
       if (
         requested.has("physical_configuration") ||
@@ -4555,7 +4579,81 @@ export class SprutHubClient {
         markIncludeUnread(entity, "children", childrenError);
       }
     }
+    if (requested.has("network")) {
+      await this.#addNetwork(
+        entity,
+        parsed.serial,
+        parsed.extensionKey,
+        null,
+        deadline,
+      );
+    }
     return entity;
+  }
+
+  // The network a controller's radio devices form (controller-network.mjs):
+  // the place of one device in it, or with no device its summary. A map that
+  // cannot be read leaves the rest of the entity readable.
+  async #addNetwork(entity, serial, extensionKey, deviceId, deadline) {
+    const none = { available: false, reason: NO_NETWORK_MAP };
+    try {
+      if (!/^Controller:/.test(extensionKey ?? "")) {
+        entity.network = none;
+        return;
+      }
+      const { extension } = await this.nativeExtension(
+        serial,
+        extensionKey,
+        deadline,
+      );
+      const window = extension.optionsWindow
+        ? await this.nativeWindow(serial, extension.optionsWindow, deadline)
+        : null;
+      const map = meshOption(window);
+      if (!map) {
+        entity.network = none;
+        return;
+      }
+      const { catalog } = await this.homeCatalog(serial, deadline);
+      const rooms = new Map(catalog.rooms.map(({ id, name }) => [id, name]));
+      // The device's address on its network is its serial number in the hub.
+      const cards = new Map();
+      for (const accessory of catalog.byId.values()) {
+        if (accessory.serial && !cards.has(accessory.serial)) {
+          cards.set(accessory.serial, accessory);
+        }
+      }
+      const network = new ControllerNetwork(map.value.meshValue, (node) => {
+        const card = cards.get(node.id);
+        return card
+          ? {
+              name: redactSensitiveText(card.name ?? ""),
+              room: rooms.get(card.roomId) ?? null,
+              ref: accessoryRef(serial, card.id),
+            }
+          : {
+              name: redactSensitiveText(node.label ?? node.id),
+              ref: extensionChildRef(serial, extensionKey, node.id),
+            };
+      });
+      if (deviceId !== null) {
+        entity.network = {
+          controller_ref: extensionRef(serial, extensionKey),
+          ...(network.device(deviceId) ?? {
+            available: false,
+            reason: "The controller's network map does not list this device.",
+          }),
+        };
+        return;
+      }
+      entity.network = {
+        ...network.summary(),
+        ...networkPoll(serial, window),
+      };
+    } catch (error) {
+      if (!(error instanceof SprutHubError)) throw error;
+      markIncludeUnread(entity, "network", error);
+    }
   }
 
   // A bridge's children are the home's accessories: the exported ones
@@ -7333,6 +7431,7 @@ function includeWasApplied(entity, include) {
   if (include === "bridges") {
     return entity.kind === "accessory" && Array.isArray(entity.bridges);
   }
+  if (include === "network") return Object.hasOwn(entity, "network");
   if (include === "sdk") {
     return entity.kind === "home" && typeof entity.sdk === "string";
   }
@@ -7423,10 +7522,10 @@ function nextReadTowardOwner(entity, include, ownerContext) {
     };
   }
 
-  // A bridge exports an accessory; a service, characteristic or logic of it
-  // reads its bridges through the accessory.
+  // A bridge exports an accessory and a network holds a device; a service,
+  // characteristic or logic of it reads both through the accessory.
   if (
-    include === "bridges" &&
+    ["bridges", "network"].includes(include) &&
     entity.kind !== "accessory" &&
     typeof ownerContext.accessory_ref === "string"
   ) {
@@ -7534,7 +7633,7 @@ function ownerScopeReason(entity, include) {
   if (entity.kind === "home") return "catalog_required";
   if (["extension", "extension_child"].includes(entity.kind))
     return "window_scoped";
-  if (include === "bridges") return "accessory_scoped";
+  if (["bridges", "network"].includes(include)) return "accessory_scoped";
   if (include === "configuration") return "scenario_scoped";
   if (include === "options") {
     if (entity.kind === "scenario") return "window_scoped";
@@ -7626,6 +7725,16 @@ function normalizeWindow(serial, window, includeDiagnostics, observedAt) {
         window.windowKey,
         option.key,
       );
+      const controller = /^Controller\/([^/]+)\/$/.exec(window.windowKey)?.[1];
+      if (option.inputType === "MESH" && controller) {
+        return {
+          key: option.key,
+          name: redactSensitiveText(option.name ?? option.key),
+          next: entityRead(extensionRef(serial, `Controller:${controller}`), [
+            "network",
+          ]),
+        };
+      }
       const normalized = normalizeOption(option, {
         operation: "window_option",
         targetRef: windowRef(serial, window.windowKey),
@@ -7797,6 +7906,29 @@ export function windowLinkedAccessoryIds(window) {
         lists.flatMap(({ accessories }) => accessories.map(({ id }) => id)),
       ),
     ],
+  };
+}
+
+// How the hub's poll of the network goes, in its own words, and the press
+// that starts one.
+function networkPoll(serial, window) {
+  const button = window.options.find(({ key }) => key === NETWORK_POLL_KEY);
+  return {
+    poll: {
+      hub_status: redactSensitiveText(window.label?.status ?? ""),
+      ...(button
+        ? {
+            change: {
+              tool: "prepare_native_change",
+              arguments: {
+                operation: "window_button",
+                target_ref: windowRef(serial, window.windowKey),
+                option_key: NETWORK_POLL_KEY,
+              },
+            },
+          }
+        : {}),
+    },
   };
 }
 

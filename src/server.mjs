@@ -283,12 +283,13 @@ registerTool(
             "diagnostics",
             "children",
             "bridges",
+            "network",
             "sdk",
           ]),
         )
         .default([])
         .describe(
-          "Extra parts, each accounted in include_resolution: configuration (a scenario's BLOCK JSON or code), options (characteristic or logic), relations (BLOCK scenarios acting on an accessory or characteristic, code scenarios naming it, its logic and links), physical_configuration and diagnostics (device window), children (an extension's devices or a bridge's exports), bridges (whether HomeKit, Alice or Google export an accessory; window_option on a service's option_key in window_ref changes it), sdk (the home's scenario SDK, read before LOGIC code).",
+          "Extra parts, each accounted in include_resolution: configuration (a scenario's BLOCK JSON or code), options (characteristic or logic), relations (BLOCK scenarios acting on an accessory or characteristic, code scenarios naming it, its logic and links), physical_configuration and diagnostics (device window), children (an extension's devices or a bridge's exports), bridges (whether HomeKit, Alice or Google export an accessory; window_option on a service's option_key in window_ref changes it), network (a ZigBee device's or controller's: through which devices it reaches the hub, signal, neighbours; read it when a device drops off or answers late), sdk (the home's scenario SDK, read before LOGIC code).",
         ),
       ...pageInputs,
     },

@@ -13,6 +13,7 @@ import {
   isAllowedWindowButtonWindowKey,
   isZigbeeCoordinatorWindow,
   matchAllowedWindowButton,
+  networkPollChoice,
   scalarEnvelope,
   THERMOSTAT_VALVE_CALIBRATION_PATTERN,
   THERMOSTAT_VALVE_CALIBRATION_STATUS_PATTERN,
@@ -240,6 +241,13 @@ export function windowButtonContract(inspected = null) {
         buttons:
           "/<ep>/<cluster>_<name>/<attr>_ThermostatValveCalibration/<arg>",
       },
+      network_poll: {
+        window: "Controller/<id>/",
+        buttons: {
+          MeshAction:
+            "the hub asks the network's routers one by one whom they hear; minutes for dozens of devices, and it adds radio traffic meanwhile",
+        },
+      },
       zigbee_repair: {
         window: "Controller/zigbee_<id>/Child/<child>/",
         buttons: {
@@ -394,9 +402,11 @@ export async function inspectWindowButton(
     option.validValues.some(
       ({ confirm }) => typeof confirm === "string" && confirm.length > 0,
     );
+  const name =
+    rule.id === "network_poll" ? networkPollChoice(option).name : option.name;
   const buttonName =
-    typeof option.name === "string" && option.name.trim().length > 0
-      ? sanitizeNativeData(option.name)
+    typeof name === "string" && name.trim().length > 0
+      ? sanitizeNativeData(name)
       : optionKey;
   const windowName =
     typeof window.label?.text === "string" &&
@@ -811,6 +821,32 @@ export async function observeWindowButtonEffect(client, change) {
     });
   }
 
+  if (change.button_kind === "network_poll") {
+    try {
+      const { label } = await client.getWindow(change.target.windowKey);
+      return {
+        observedEffect: { hub_status: sanitizeNativeData(label?.status ?? "") },
+        verification: {
+          checked_at: checkedAt,
+          fresh: true,
+          result: "network_poll_observed",
+        },
+      };
+    } catch (error) {
+      const readbackError = readbackErrorSummary(error);
+      return {
+        observedEffect: { hub_status: null },
+        readbackError: { window: readbackError },
+        verification: {
+          checked_at: checkedAt,
+          fresh: false,
+          result: "readback_incomplete",
+          error: readbackError.code,
+        },
+      };
+    }
+  }
+
   if (change.button_kind === "zigbee_repair") {
     let window = null;
     let windowError = null;
@@ -1154,7 +1190,7 @@ export function zigbeeCoordinatorProtected(
 function unsupportedWindowButton() {
   return new SprutHubError(
     "unsupported_window_button",
-    "Only allowlisted window buttons (Telegram Login/Logout, ZigBee thermostat valve calibration, ZigBee child Repair, Xiaomi child joinButton, and ZigBee/Xiaomi controller child Remove) are supported; extension-level Remove, destructive hub/controller buttons, debug buttons, and other window buttons are refused.",
+    "Only allowlisted window buttons (Telegram Login/Logout, a controller's network poll, ZigBee thermostat valve calibration, ZigBee child Repair, Xiaomi child joinButton, and ZigBee/Xiaomi controller child Remove) are supported; extension-level Remove, destructive hub/controller buttons, debug buttons, and other window buttons are refused.",
     "get_entity",
   );
 }
